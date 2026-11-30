@@ -376,6 +376,8 @@ def serve(db_path: Path, command: str, installed: Path) -> None:
         try:
             db.migrate(conn)
             _, capture, _ = server_logs.install(db_path, db.now_iso())
+            # After log capture starts, so a refused increase reaches the warning history.
+            raise_open_files()
             stopped = mark_interrupted(conn)
             if stopped:
                 log.error("%d Codex turns lost their worker; check before continuing", stopped)
@@ -430,7 +432,6 @@ def raise_open_files() -> None:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
-    raise_open_files()
     serve(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]))
 
 
