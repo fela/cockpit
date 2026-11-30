@@ -525,6 +525,7 @@ def test_worker_raises_the_open_file_limit_its_app_server_inherits(tmp_path):
               "print(subprocess.run([sys.executable, '-c', 'import resource; "
               "print(resource.getrlimit(resource.RLIMIT_NOFILE)[0])'], capture_output=True, text=True).stdout)")
     child = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True,
+                           env={**os.environ, "PYTHONPATH": str(SRC)},
                            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard)))
     expected = codex_worker.OPEN_FILES if hard == resource.RLIM_INFINITY else min(codex_worker.OPEN_FILES, hard)
     assert int(child.stdout) == expected
