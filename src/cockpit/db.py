@@ -1847,6 +1847,22 @@ MIGRATIONS: list[str] = [
     WHERE key LIKE 'todo-%' AND instr(title, ' · ') > 1
       AND instr(summary, '(multiple agents are working on this with the exact same initial prompt') > 0;
     """,
+    # The tokens each turn of a Gemini or Grok session used (SPEC SESSION-32, acp_usage.py), from the answer to its
+    # prompt, in the kinds the Usage page counts Codex's in. One row per turn that reported its use.
+    """
+    CREATE TABLE acp_usage (
+        id INTEGER PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES acp_sessions(session_id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        at TEXT NOT NULL,
+        fresh INTEGER NOT NULL,
+        cached INTEGER NOT NULL,
+        output INTEGER NOT NULL,
+        reasoning INTEGER NOT NULL
+    );
+    CREATE INDEX acp_usage_at ON acp_usage(at);
+    """,
 ]
 
 JSON_COLUMNS = frozenset(

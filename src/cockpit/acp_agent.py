@@ -39,7 +39,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from cockpit import config, db, patterns, safe_shell
+from cockpit import acp_usage, config, db, patterns, safe_shell
 from cockpit.codex_agent import CONTROL_PLANE, CodexError
 from cockpit.sessions import SESSION_LOG_PARTS, SESSION_LOG_TEXT_MAX, Session, instruction
 
@@ -65,6 +65,9 @@ QUESTION_PREFIX = "interaction_"
 QUESTION_METHOD = "item/tool/requestUserInput"
 # The JSON-RPC error code ACP answers with when the agent is not signed in.
 AUTH_REQUIRED = -32000
+# The sign-in method Grok Build offers in its answer to `initialize`, which uses the sign-in its CLI stored
+# (AcpAgent._sign_in).
+GROK_SIGN_IN = "grok.com"
 # Antigravity can go on after a turn ended, when a task it left running finishes: those updates make a late turn of
 # their own, which its usage_update ends, or this many seconds without an update, as T3 Code waits.
 LATE_QUIET_SECONDS = 15 * 60
@@ -156,6 +159,8 @@ class Connection:
         self._waiting: dict[int, Callable[[dict[str, Any]], None]] = {}
         self.process: subprocess.Popen | None = None
         self.capabilities: dict[str, Any] = {}
+        # The ids of the sign-in methods the agent offers in its answer to `initialize`.
+        self.auth_methods: list[str] = []
         # Set once the agent's stdout ends: a process that closed it but lives on answers nothing more.
         self.closed = False
 
@@ -175,6 +180,9 @@ class Connection:
             "clientInfo": {"name": "cockpit", "title": "Cockpit", "version": "0.1.0"},
         })
         self.capabilities = answer.get("agentCapabilities") or {}
+        methods = answer.get("authMethods")
+        self.auth_methods = [each["id"] for each in methods if isinstance(each, dict) and isinstance(each.get("id"), str)] \
+            if isinstance(methods, list) else []
 
     def alive(self) -> bool:
         return self.process is not None and self.process.poll() is None and not self.closed
@@ -618,12 +626,23 @@ class AcpAgent:
             connection = Connection(args, env, cwd, self._message, self.label, temp)
             try:
                 connection.start()
+                self._sign_in(connection)
             except Exception:
                 connection.close()
                 raise
             with self._lock:
                 self._connections[key] = connection
             return connection
+
+    def _sign_in(self, connection: Connection) -> None:
+        """Grok Build refuses `session/new` and `session/load` until the client picks its sign-in with `authenticate`,
+        which then uses the sign-in its own CLI stored. Antigravity needs no such step."""
+        if self.provider != "grok" or GROK_SIGN_IN not in connection.auth_methods:
+            return
+        try:
+            connection.request("authenticate", {"methodId": GROK_SIGN_IN})
+        except AcpError as exc:
+            raise AcpError(f"{exc}; sign in by running `grok` in a terminal on this machine, then try again") from exc
 
     def start_for_message(self, message_id: int, cwd: Path, name: str, text: str, model: str, effort: str | None,
                           speed: str) -> str:
@@ -804,6 +823,7 @@ class AcpAgent:
                              (session_id, started, db.now_iso_ms(), reply[:12000]))
             finally:
                 conn.close()
+        self._count_use(session_id, answer)
         with self._ended:
             self._active.pop(session_id, None)
             self._reply.pop(session_id, None)
@@ -819,6 +839,25 @@ class AcpAgent:
                 on.write({"id": pending["request_id"], "result": {"outcome": {"outcome": "cancelled"}}})
             except AcpError:
                 log.warning("%s ended before its request %s was cancelled", self.label, pending["id"])
+
+    def _count_use(self, session_id: str, answer: dict[str, Any]) -> None:
+        """Keep the tokens the prompt's answer reports for the Usage page (acp_usage.py), on the model it names, else
+        the session's model option. A failed count is logged and never fails the turn."""
+        counted = acp_usage.tokens_of(answer.get("result") or {}) if isinstance(answer.get("result"), dict) else None
+        if counted is None:
+            return
+        tokens, model = counted
+        try:
+            conn = self._db()
+            try:
+                if model is None:
+                    found = conn.execute("SELECT model FROM acp_sessions WHERE session_id = ?", (session_id,)).fetchone()
+                    model = found["model"] if found else "default"
+                acp_usage.record(conn, session_id, self.provider, model, db.now_iso(), tokens)
+            finally:
+                conn.close()
+        except Exception:
+            log.exception("counting %s session %s's use failed", self.label, session_id)
 
     def _begin_late(self, connection: Connection, session_id: str) -> bool:
         """Start a late turn: Antigravity replies by itself, with no prompt open, when a command or scheduled wake it

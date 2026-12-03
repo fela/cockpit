@@ -89,7 +89,7 @@ const ui = {
   lineOn: false,
   tablesDirty: true,
   sort: { models: "value", origins: "value", session_kinds: "value", sessions: "value", skills: "value" },
-  all: { models: false, origins: false, session_kinds: false, top: false, sessions: false, skills: false, codex: false, other: false },
+  all: { models: false, origins: false, session_kinds: false, top: false, sessions: false, skills: false, codex: false, other: false, agents: false },
   // The rows whose breakdown is open, and the day whose figures show under the charts; a poll's redraw keeps them.
   opened: new Set(), day: null,
 };
@@ -596,7 +596,21 @@ function renderWhere(data) {
       card("Codex", rankList(data.codex.sessions.slice(0, RANK_ROWS).map((row) => ({
         value: row.week_percent, figure: percent(row.week_percent), exact: exactValue(row.week_percent, "%"), name: folder(row.cwd) || row.session_id,
         key: `where-codex:${row.session_id}`, more: codexTitle(row), meta: `${codexAccount(data.codex, row)}${CODEX_SOURCES[row.source] || row.source || "unknown start"}, ${row.calls} calls, from ${moment(row.first)}`,
-      })), "Choose a longer period to find Codex use"), "spend-codex", "codex")));
+      })), "Choose a longer period to find Codex use"), "spend-codex", "codex"),
+      agentsCard(data)));
+}
+
+// The Gemini and Grok card of "Where it went": their sessions ranked by tokens (acp_usage.py), when the setup enables
+// either or the period has their use.
+function agentsCard(data) {
+  const agents = data.agents || [];
+  if (!agents.length) return null;
+  const rows = agents.flatMap((agent) => agent.sessions.map((row) => ({ agent, row, total: agentTotal(row.tokens) })))
+    .sort((a, b) => b.total - a.total);
+  return card(agents.map((agent) => agent.name).join(" and "), rankList(rows.slice(0, RANK_ROWS).map(({ agent, row, total }) => ({
+    value: total, figure: tokens(total), exact: `${total.toLocaleString("en-US")} tokens`, name: row.name || folder(row.cwd) || row.session_id,
+    key: `where-agent:${row.session_id}`, more: agentTitle(agent, row), meta: `${agent.name}, ${turnWords(row.turns)}, from ${moment(row.first)}`,
+  })), `Choose a longer period to find ${agents.map((agent) => agent.name).join(" or ")} use`), "spend-agents", "agents");
 }
 
 // What a cache miss is, in the words spend.py counts it by.
@@ -1064,6 +1078,63 @@ function otherModelUse(other) {
   ];
 }
 
+// Gemini's and Grok's use (SPEC SESSION-32): the tokens each turn reported in the answer to its prompt, per session.
+// Cockpit has no price for their models and no meter of their weekly limits to share out, so it shows in tokens.
+const AGENT_KINDS = CODEX_KINDS;
+
+function agentTotal(counts) {
+  return counts.fresh + counts.cached + counts.output;
+}
+
+function turnWords(turns) {
+  return turns === 1 ? "1 turn" : `${turns.toLocaleString("en-US")} turns`;
+}
+
+// A Gemini or Grok session's breakdown: where it ran, on which models, and its tokens.
+function agentTitle(agent, row) {
+  return [
+    row.cwd, row.session_id, `${agent.name} · ${row.models.join(", ")}`, `First turn ${moment(row.first)}, last ${moment(row.last)}`, "",
+    ...AGENT_KINDS.map(([kind, label]) => `${label}: ${tokens(row.tokens[kind])} tokens`),
+  ].join("\n");
+}
+
+function renderAgents(data) {
+  const agents = data.agents || [];
+  if (!agents.length) {
+    fill("spend-agents");
+    return;
+  }
+  const names = agents.map((agent) => agent.name).join(" and ");
+  fill("spend-agents",
+    head("agents-title", names, `Counted apart from Claude and Codex, from the tokens each turn reported to Cockpit. Only sessions Cockpit runs count, and a reply sent after a turn ended is not counted. Cockpit has no price for these models, so their use shows in tokens.`),
+    agents.map((agent) => {
+      const sessions = agent.sessions;
+      const rows = ui.all.agents ? sessions : sessions.slice(0, TOP_ROWS);
+      const mostTurns = Math.max(0, ...sessions.map((row) => row.turns));
+      const most = Object.fromEntries(AGENT_KINDS.map(([kind]) => [kind, Math.max(0, ...sessions.map((row) => row.tokens[kind]))]));
+      return [
+        h("h3", { class: "card-title other-title", text: agent.name }),
+        agent.turns
+          ? [
+              h("p", { class: "spend-count", text: `${turnWords(agent.turns)} in ${sessions.length === 1 ? "1 session" : `${sessions.length} sessions`}; `
+                + `${shareOf(agent.total.cached, agent.total.fresh + agent.total.cached)} of the input read from the cache, ${tokens(agent.total.output)} tokens out.` }),
+              h("div", { class: "table-scroll" },
+                h("table", { class: "spend-table codex-table" },
+                  h("thead", {}, h("tr", {}, h("th", { scope: "col", class: "name-col", text: "Session" }),
+                    h("th", { scope: "col", text: "Turns" }),
+                    AGENT_KINDS.map(([, label, meaning], at) => h("th", at === 0 ? { scope: "col", "aria-sort": "descending", title: meaning, text: label } : { scope: "col", title: meaning, text: label })))),
+                  h("tbody", {}, rows.map((row) => openRow(`agent:${row.session_id}`, AGENT_KINDS.length + 2, agentTitle(agent, row),
+                    [h("span", { class: "row-name", text: row.name || folder(row.cwd) || row.session_id }),
+                      h("span", { class: "row-meta", text: `${folder(row.cwd)} · ${row.models.join(", ")} · last turn ${moment(row.last)}` })],
+                    [heatCell(String(row.turns), row.turns, mostTurns, false),
+                      AGENT_KINDS.map(([kind], at) => heatCell(tokens(row.tokens[kind]), row.tokens[kind], most[kind], at === 0))]))))),
+            ]
+          : h("p", { class: "note", text: `Choose a longer period to find ${agent.name} use` }),
+      ];
+    }).flat(Infinity),
+    showAll("agents", Math.max(0, ...agents.map((agent) => agent.sessions.length)), TOP_ROWS));
+}
+
 function renderCodex(data) {
   const codex = data.codex;
   const rows = ui.all.codex ? codex.sessions : codex.sessions.slice(0, TOP_ROWS);
@@ -1149,6 +1220,7 @@ function renderTables() {
   renderSessionKinds(data);
   renderTop(data);
   renderCodex(data);
+  renderAgents(data);
   ui.tablesDirty = false;
 }
 
