@@ -5,7 +5,7 @@ description: >-
   Use for "update Cockpit", "put this on Cockpit", results the user awaits, or work needing their input.
   Use for messages arriving "via Cockpit" and requests to prepare an item.
   Record the user's comments about Cockpit itself in its spec.
-  For sweeps and Cockpit wake-up, check, pause, fill or reorder messages, read references/sweep.md.
+  For sweeps and Cockpit wake-up or fill messages, read references/sweep.md; for check, pause or reorder messages, read references/short-runs.md.
 ---
 
 # Cockpit
@@ -25,6 +25,9 @@ Use only services and connectors actually available in your session. Report sour
 **Show, with screenshots.** The user wants to see work, not only read about it.
 Any step about something the user can see carries screenshots of it: a feature, a layout, a bug, a before and after.
 A choice between looks gives each option its own screenshot, at desktop and phone width when both matter.
+A task's picture is the banner across the top of its card.
+Screenshots go in the step's body, where they show whole; put the main one first with `![](image:ID)`.
+The banner crops to a wide 3:1 strip, so `cockpit image cover ID` suits only a wide picture that still reads cropped.
 
 ## Open the reference for your situation
 
@@ -40,7 +43,8 @@ Each file sits in `references/` beside this one. Open it with a file tool when t
 - [Merging duplicates](references/merging.md): when two items turn out to be one task.
 - [Pages and images](references/pages.md): when a step carries screenshots, charts or an HTML page.
 - [Projects and Cockpit itself](references/maintenance.md): when you create a project, change Cockpit's code, or the user says something about Cockpit.
-- [Sweeps](references/sweep.md): for any sweep, check, pause, fill or reorder.
+- [Sweeps](references/sweep.md): for any sweep or fill.
+- [Short sweeper runs](references/short-runs.md): for a check, pause or reorder, and for how the sweeper scores steps.
 
 ## Items and steps
 
@@ -123,7 +127,7 @@ Feedback marking uses `--mark-read NAME` instead.
 Send JSON and message text through stdin, so shell backticks remain text. Fix rejected text and retry.
 Putting step text also records a check, so put it just after checking live state.
 
-Give a new item a `title` naming the subject in three or four plain words, and a `summary` saying where work stands and who moves next.
+Give a new item a `title` naming the subject in three or four plain words, and a `summary` (at most 300 characters) saying where work stands and who moves next.
 An Add to-do starts with the user's first line as its title. While a stored title is past the limit, Cockpit refuses your item and step puts on it until a put sends a short title.
 Rename when the subject changes or the user's opening words obscure it.
 

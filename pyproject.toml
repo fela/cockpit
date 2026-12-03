@@ -13,6 +13,8 @@ dependencies = [
     "mcp>=1.30,<2",
     "jsonschema>=4.23,<5",
     "referencing>=0.36,<1",
+    # Encrypts the secrets the user hands sessions (secret_files.py).
+    "cryptography>=44",
 ]
 
 [project.optional-dependencies]

@@ -468,6 +468,19 @@ def test_cli_lists_the_sessions_own_calls_with_their_ids(world: World, monkeypat
     )
 
 
+def test_a_call_with_an_empty_command_lists_on_every_board(world: World, monkeypatch, capsys) -> None:
+    route_cli_to(world, monkeypatch)
+    empty = report(world, "asked", {"command": ""})
+    line = f"  request {empty['id']}, session {SESSION_A}, waiting for permission: \n"
+    assert line in cli.board_text(world.client.get("/api/sweeps/board").json())
+    assert cli.main(["get"]) == 0
+    assert line in capsys.readouterr().out
+    assert cli.main(["permission", "list", "--session", SESSION_A]) == 0
+    assert f"  request {empty['id']}, waiting for permission: \n" in capsys.readouterr().out
+    assert cli.main(["permission", "withdraw", str(empty["id"]), "--session", SESSION_A, "--as", "fixer"]) == 0
+    assert capsys.readouterr().out == f"withdrew request {empty['id']}: \n"
+
+
 def test_cockpit_get_shows_request_ids_and_proposals(world: World, monkeypatch, capsys) -> None:
     route_cli_to(world, monkeypatch)
     blocked = report(world, "denied", PUSH)

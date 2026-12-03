@@ -95,6 +95,16 @@ def test_received_takes_only_the_whole_message(world: World, transcripts: Path) 
     transcript(transcripts, SESSION_A, arrived("Ship it\n\n" + delivery.AFTER_TURN, now - timedelta(minutes=2)))
     assert sessions.received(SESSION_A, delivery.prefixed("user", "Ship it"), since) == _iso(now - timedelta(minutes=2))
 
+    # An agent's message with attachments, followed by its files line.
+    agent_sent = delivery.prefixed("agent:sweep", "Here is the log")
+    transcript(transcripts, SESSION_A, {**arrived("", now - timedelta(minutes=1)),
+                                        "message": {"role": "user", "content": agent_sent + "\n\nThe sender sent this file with the message: "}})
+    assert sessions.received(SESSION_A, agent_sent, since) == _iso(now - timedelta(minutes=1))
+    # A longer message whose next paragraph only begins like that line is another message.
+    transcript(transcripts, SESSION_A, {**arrived("", now - timedelta(minutes=1)),
+                                        "message": {"role": "user", "content": agent_sent + "\n\nThe sender sent the wrong log"}})
+    assert sessions.received(SESSION_A, agent_sent, since) is None
+
 
 def test_an_uncertain_message_its_transcript_shows_is_recorded_as_sent(world: World, transcripts: Path) -> None:
     now = datetime.now(UTC).replace(microsecond=0)

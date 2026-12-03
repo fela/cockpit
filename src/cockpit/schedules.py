@@ -2,10 +2,14 @@
 in the user's zone (setup.toml's `timezone`).
 
 A session puts a schedule by its `name` with `cockpit schedule put`. Every CHECK_SECONDS Cockpit looks for a schedule
-whose latest time (its slot) is newer than the slot it last ran (`last_slot`). For it, in one transaction, it puts an
+whose latest time (its slot) is newer than the slot it last ran (`last_slot`), by date and time of day: the last slot
+is read in the zone it was recorded in (`last_zone`), so a change of the user's zone starts no slot again whose date and
+time already ran, and a slot of a zone ahead of the old one may be skipped. For it, in one transaction, it puts an
 item for the run (`note:schedule-<name>-<date>-<HHMM>`, in the schedule's project), queues the prompt as a message that starts a
 new session on that item, and records the slot; the message goes out after the transaction commits. The slot recorded
-in the same transaction as the message is what keeps a slot from starting twice, also across a restart.
+in the same transaction as the message is what keeps a slot from starting twice, also across a restart. In that
+transaction the new run's item also takes in the schedule's earlier runs still open that the user never answered
+(`_unanswered_runs`), so a schedule the user lets run shows one item, not one per day.
 
 A put of a new schedule, or one whose time changed, records the latest slot already past, so a put never starts a run
 at once. After Cockpit was down over a slot, the next check starts that slot's run once, late; older slots it missed
@@ -40,10 +44,40 @@ PROMPT_LIMIT = 8000
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 # A run's item is titled "<title> <d Mon>"; the longest date this adds, checked against the title limit at put time.
 LONGEST_DATE = "30 Sep"
+# What follows the schedule's name in a run's item key, as a GLOB: a schedule named "review" matches no run of
+# "review-2".
+RUN_KEY_DATE = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9][0-9][0-9][0-9]"
 
 
 def _stamp(moment: datetime) -> str:
     return moment.astimezone(UTC).strftime(STAMP)
+
+
+def _wall(moment: datetime) -> str:
+    """A local time's date and time of day, which sort as text."""
+    return moment.strftime("%Y-%m-%dT%H:%M")
+
+
+def _ran(schedule: dict[str, Any], slot: datetime) -> bool:
+    """Whether the slot's date and time are at or before the last slot's, read in the zone that one was recorded in."""
+    last = datetime.strptime(schedule["last_slot"], STAMP).replace(tzinfo=UTC)
+    return _wall(slot) <= _wall(last.astimezone(ZoneInfo(schedule["last_zone"])))
+
+
+def _skipped(schedule: dict[str, Any], slot: datetime, zone: ZoneInfo) -> tuple[str, str]:
+    """The last slot and zone to record for a put or resume that skips to `slot`; after a move to a zone behind, a
+    later date and time may already have run, and that one stays."""
+    if _ran(schedule, slot):
+        return schedule["last_slot"], schedule["last_zone"]
+    return _stamp(slot), zone.key
+
+
+def fill_zones(conn: sqlite3.Connection, zone: ZoneInfo) -> None:
+    """Give the schedules recorded before `last_zone` existed the zone in effect now."""
+    with db.transaction(conn):
+        filled = conn.execute("UPDATE schedules SET last_zone = ? WHERE last_zone IS NULL", (zone.key,)).rowcount
+    if filled:
+        log.warning("recorded %s as the zone of the last slot of %d scheduled prompt(s)", zone.key, filled)
 
 
 def _clock(text: str) -> time:
@@ -144,35 +178,42 @@ def put(
     every, weekday, at = _timing(body)
     stamp = db.now_iso()
     with db.transaction(conn):
-        held = conn.execute("SELECT every, weekday, at FROM schedules WHERE name = ?", (name,)).fetchone()
+        held = conn.execute(
+            "SELECT every, weekday, at, last_slot, last_zone FROM schedules WHERE name = ?", (name,)
+        ).fetchone()
         timing = {"every": every, "weekday": weekday, "at": at}
-        last_slot = _stamp(latest_slot(timing, now, zone))
+        latest = latest_slot(timing, now, zone)
         if held is None:
             conn.execute(
                 "INSERT INTO schedules (name, prompt, cwd, every, weekday, at, title, project, author, created_at,"
-                " updated_at, last_slot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (name, prompt, cwd, every, weekday, at, title, found, author, stamp, stamp, last_slot),
+                " updated_at, last_slot, last_zone) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (name, prompt, cwd, every, weekday, at, title, found, author, stamp, stamp, _stamp(latest), zone.key),
             )
         else:
-            moved = dict(held) != timing
+            last_slot, last_zone = held["last_slot"], held["last_zone"]
+            if {key: held[key] for key in timing} != timing:
+                last_slot, last_zone = _skipped(dict(held), latest, zone)
             conn.execute(
                 "UPDATE schedules SET prompt = ?, cwd = ?, every = ?, weekday = ?, at = ?, title = ?, project = ?,"
-                " author = ?, updated_at = ?, last_slot = CASE WHEN ? THEN ? ELSE last_slot END WHERE name = ?",
-                (prompt, cwd, every, weekday, at, title, found, author, stamp, moved, last_slot, name),
+                " author = ?, updated_at = ?, last_slot = ?, last_zone = ? WHERE name = ?",
+                (prompt, cwd, every, weekday, at, title, found, author, stamp, last_slot, last_zone, name),
             )
     return get(conn, name, now, zone)
 
 
 def pause(conn: sqlite3.Connection, name: str, paused: bool, now: datetime, zone: ZoneInfo) -> dict[str, Any]:
     """Pause or resume. Resuming skips the slots that passed while paused."""
-    schedule = get(conn, name, now, zone)
     with db.transaction(conn):
+        row = conn.execute("SELECT * FROM schedules WHERE name = ?", (name,)).fetchone()
+        if row is None:
+            raise store.NotFound(f"no schedule {name}")
+        schedule = dict(row)
         if paused:
             conn.execute("UPDATE schedules SET paused = 1 WHERE name = ?", (name,))
         elif schedule["paused"]:
             conn.execute(
-                "UPDATE schedules SET paused = 0, last_slot = ? WHERE name = ?",
-                (_stamp(latest_slot(schedule, now, zone)), name),
+                "UPDATE schedules SET paused = 0, last_slot = ?, last_zone = ? WHERE name = ?",
+                (*_skipped(schedule, latest_slot(schedule, now, zone), zone), name),
             )
     return get(conn, name, now, zone)
 
@@ -189,6 +230,34 @@ def _when_words(schedule: dict[str, Any]) -> str:
     return f"{DAYS[schedule['weekday']].capitalize()}s at {schedule['at']}"
 
 
+def _unanswered_runs(conn: sqlite3.Connection, name: str, new_id: int) -> list[dict[str, Any]]:
+    """The schedule's earlier runs still open that the user never wrote or pressed on, and whose step their timer is
+    not on, oldest first: a new run takes them in, so unanswered runs pile up as one item."""
+    runs = db.rows(conn.execute(
+        "SELECT id, title FROM items WHERE key GLOB ? AND id != ? AND archived = 0 AND merged_into IS NULL"
+        " AND stage IS NOT 'done' ORDER BY id",
+        (f"{store.SCHEDULE_RUN_KEY}{name}-{RUN_KEY_DATE}", new_id),
+    ).fetchall())
+    if not runs:
+        return []
+    acted = store.last_user_acts(conn, [run["id"] for run in runs])
+    on = store.running_step(conn)
+    on_item = None if on is None else store.get_step(conn, on)["item_id"]
+    return [run for run in runs if run["id"] not in acted and run["id"] != on_item]
+
+
+def _taken_in(conn: sqlite3.Connection, run_ids: list[int]) -> list[dict[str, Any]]:
+    """The items the given runs had taken in, and those these had taken in, oldest first: an unanswered run's ask
+    lives on in the run that took it in, so a later run that takes in that run names them too."""
+    marks = ", ".join("?" * len(run_ids))
+    return db.rows(conn.execute(
+        f"WITH RECURSIVE taken(id) AS (SELECT id FROM items WHERE merged_into IN ({marks})"
+        " UNION SELECT i.id FROM items i JOIN taken t ON i.merged_into = t.id)"
+        " SELECT id, title FROM items WHERE id IN (SELECT id FROM taken) ORDER BY id",
+        run_ids,
+    ).fetchall())
+
+
 def start_run(conn: sqlite3.Connection, name: str, checkouts_dir: Path, now: datetime, zone: ZoneInfo) -> int | None:
     """Queue the run of the schedule's latest slot, unless it ran or was paused meanwhile; returns the message's id."""
     with db.transaction(conn):
@@ -197,7 +266,7 @@ def start_run(conn: sqlite3.Connection, name: str, checkouts_dir: Path, now: dat
             return None
         schedule = dict(row)
         slot = latest_slot(schedule, now, zone)
-        if _stamp(slot) <= schedule["last_slot"]:
+        if _ran(schedule, slot):
             return None
         # The slot's time is in the key, so a schedule moved to a later time the same day runs on an item of its own.
         item = store.upsert_item(conn, {
@@ -207,16 +276,37 @@ def start_run(conn: sqlite3.Connection, name: str, checkouts_dir: Path, now: dat
             "recurring": True,
             "summary": f"Started by the scheduled prompt {name} for {slot:%a %d %b %H:%M}",
         }, schedule["author"])
+        earlier = _unanswered_runs(conn, name, item["id"])
+        taken = _taken_in(conn, [run["id"] for run in earlier]) if earlier else []
+        for run in earlier:
+            store.merge_item(conn, run["id"], item["id"], (
+                f"{user_name()} never answered the earlier run {run['title']}, so this run took it in."
+            ), schedule["author"])
         text = (
             f"Scheduled prompt {name}, which runs {_when_words(schedule)} {user_name()}'s time, for"
-            f" {slot:%a %d %b %Y %H:%M}. It was set with `cockpit schedule put`.\n\n{schedule['prompt']}"
+            f" {slot:%a %d %b %Y %H:%M}. It was set with `cockpit schedule put`.\n\n"
         )
+        if earlier:
+            text += (
+                f"{user_name()} never answered the earlier runs "
+                + ", ".join(f"{run['title']} (item {run['id']})" for run in earlier)
+                + ", so they were merged into this run's item and their open cards withdrawn."
+            )
+            if taken:
+                text += (
+                    " They had taken in "
+                    + ", ".join(f"{run['title']} (item {run['id']})" for run in taken)
+                    + ", which this run's item now holds too."
+                )
+            text += " This run's card also covers what they still ask that this run has not settled.\n\n"
+        text += schedule["prompt"]
         message = store.create_message(
             conn, schedule["author"], text, {"item_id": item["id"], "new_cwd": schedule["cwd"]}, checkouts_dir,
         )
         conn.execute(
-            "UPDATE schedules SET last_slot = ?, last_message_id = ?, last_item_id = ?, error = NULL WHERE name = ?",
-            (_stamp(slot), message["id"], item["id"], name),
+            "UPDATE schedules SET last_slot = ?, last_zone = ?, last_message_id = ?, last_item_id = ?, error = NULL"
+            " WHERE name = ?",
+            (_stamp(slot), zone.key, message["id"], item["id"], name),
         )
     return message["id"]
 
@@ -225,7 +315,7 @@ def due(conn: sqlite3.Connection, now: datetime, zone: ZoneInfo) -> list[str]:
     """The names of the schedules whose latest slot has not run."""
     return [
         row["name"] for row in conn.execute("SELECT * FROM schedules WHERE paused = 0 ORDER BY name")
-        if _stamp(latest_slot(dict(row), now, zone)) > row["last_slot"]
+        if not _ran(dict(row), latest_slot(dict(row), now, zone))
     ]
 
 

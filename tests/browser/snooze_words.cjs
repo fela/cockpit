@@ -79,6 +79,9 @@ async function main() {
       // A step snoozed in words that name a time.
       const read = await newStep(agent, width, "read");
       await page.goto(`${info.origin}/`, { timeout: 20000 });
+      // Waiting starts folded and draws its rows only when open; the checks below read the snoozed step's row there.
+      await page.waitForFunction(() => typeof ui !== "undefined" && ui.state);
+      await page.evaluate(() => { ui.open.add("sidebar:waiting"); ui.closed.delete("sidebar:waiting"); render(false); });
       // The server takes two seconds to answer a write: what shows before its answer showed at once.
       let answered = false;
       const onAnswer = (response) => { if (response.url().endsWith(`/api/steps/${read}/snooze`)) answered = true; };

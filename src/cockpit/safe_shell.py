@@ -2,12 +2,17 @@
 
 A command qualifies when every part of it only reads or only touches Cockpit: Cockpit's own commands that Claude
 sessions run without asking (standing_rules.COCKPIT_COMMANDS), git and GitHub reads, and plain programs that print
-files or text. Parts may be chained with `;`, `&&`, `||` and `|`. Anything that could write a file, run another
-program, expand a variable or reach a credential asks as before: `$`, backticks, `<`, `>` other than to /dev/null
-or another output stream, `&`, a newline, a comment, brace expansion, an option that writes or runs (`sort -o`,
+files or text. Parts may be chained with `;`, `&&`, `||` and `|`, and may read standard input from a file
+(`< FILE`) or a here-document that expands nothing, so agents can hand Cockpit's commands their text. Anything that
+could write a file, run another program, expand a variable or reach a credential asks as before: `$`, backticks, `<`
+from a device, `>` other than to /dev/null or another output stream, `&`, a second line outside a here-document, a
+comment, brace expansion, an option that writes or runs (`sort -o`,
 `rg --pre`, `find -exec`, `git diff --output`, also abbreviated), and any word that names or resolves to a
 credential: a hidden folder or file at the top of the home folder (`~/.ssh`, `~/.gemini`, `~/.config`), /proc, a
-key or env file anywhere, or the home folder or one above it, whose recursive reads would reach those. A read that
+key or env file anywhere, or the home folder or one above it, whose recursive reads would reach those. The one
+place inside a hidden home folder a command may name is an Antigravity conversation's own scratch folder
+(`~/.gemini/antigravity-cli/brain/<conversation>/scratch/`), where Gemini sessions keep their working files, so
+`cockpit spec get --out`, `spec edit` and `spec put` can hand Cockpit's spec the files they wrote there. A read that
 goes below a folder (`grep -r`, `diff -r`, `rg`, `git grep`) also asks when a file it would read holds a credential's
 name, or when it would read more files than are worth checking. rg and git list those files themselves (`rg --files`,
 `git ls-files`), since which files they read depends on ignore files, globs and options no copy keeps up with.
@@ -33,7 +38,13 @@ _REFUSED_CHARS = ("$", "`", "\n", "\r", "\0")
 _SECRETS = (".ssh", ".env", ".netrc", ".aws", ".gnupg", ".config", ".docker", ".kube", ".local", ".gemini", ".codex",
             ".claude.json", ".credentials", "credentials", "auth.json", "oauth", "id_rsa", "id_ed25519", "id_ecdsa",
             ".pem", ".key", "hosts.yml", "cockpit.db")
+# An Antigravity conversation's scratch folder, below the home folder: the files a Gemini session writes for its own
+# work, apart from the sign-in token and settings beside `brain` in ~/.gemini.
+SCRATCH = r"\.gemini/antigravity-cli/brain/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/scratch/"
 _OPERATOR_CHARS = set(";&|<>()")
+# A here-document's start on the command's first line: ` <<'TAG'`, ` <<"TAG"` or ` <<TAG`, then a word's end.
+_HEREDOC = re.compile(r"[ \t]<<[ \t]*(?:'(?P<single>[A-Za-z_][A-Za-z0-9_]*)'|\"(?P<double>[A-Za-z_][A-Za-z0-9_]*)\""
+                      r"|(?P<plain>[A-Za-z_][A-Za-z0-9_]*))(?=[ \t;&|<>()]|$)")
 _JOINS = {";", "&&", "||", "|"}
 _GLOB_CHARS = set("*?")
 # Programs that only print what they read; their options never write a file or run another program.
@@ -47,7 +58,7 @@ _GIT_BRANCH_LISTS = {"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose",
 _GH_READS = {("pr", "view"), ("pr", "checks"), ("pr", "list"), ("pr", "diff"), ("issue", "view"), ("issue", "list"),
              ("run", "view"), ("run", "list"), ("repo", "view")}
 _FIND_REFUSED = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls", "-L",
-                 "-follow"}
+                 "-follow", "-files0-from"}
 _UNIQ_FLAGS = {"--count", "--repeated", "--unique", "--ignore-case", "--zero-terminated"}
 # A glob matching more paths than this asks rather than checking each.
 _GLOB_MAX = 1000
@@ -86,14 +97,16 @@ class _Word:
 def safe(command: str, cwd: str, home: str) -> bool:
     """Whether `command`, run in `cwd` by a user whose home folder is `home`, only reads or only touches Cockpit, so
     it may run without asking."""
-    if not command.strip() or any(char in command for char in _REFUSED_CHARS):
+    line = _without_heredoc(command)
+    if line is None or not line.strip() or any(char in line for char in _REFUSED_CHARS):
         return False
-    words = _split(command)
+    words = _split(line)
     if words is None:
         return False
-    words = _without_quiet_redirects(words)
-    if words is None:
+    redirected = _without_redirects(words)
+    if redirected is None:
         return False
+    words, inputs = redirected
     parts: list[list[_Word]] = [[]]
     for word in words:
         if word.operator:
@@ -106,22 +119,71 @@ def safe(command: str, cwd: str, home: str) -> bool:
     for part in parts:
         if not part or not all(_clear(word, folder, home) for word in part for folder in folders):
             return False
-        if any(_reaches_secrets(os.path.realpath(folder), home) for folder in folders):
+        if any(_folder_refused(folder, home) for folder in folders):
             return False
         texts = [word.text for word in part]
+        # `git -C DIR` runs git in DIR, as a cd there would, and each later -C starts from the one before. Git opens
+        # a relative file from there, so the words after the -C options are checked from there too; the shell expands
+        # a glob in the folder it runs in, which git then reads from DIR, so a glob there asks. Git runs in the last
+        # folder alone, so that one is checked as a cd's would be. The part still goes through the git checks below,
+        # which follow -C themselves.
+        if texts[0] == "git":
+            places = set(folders)
+            at = 1
+            while at + 1 < len(texts) and texts[at] == "-C":
+                if part[at + 1].glob:
+                    return False
+                places = {os.path.join(place, _expanded(part[at + 1], home)) for place in places}
+                at += 2
+            if any(_folder_refused(place, home) for place in places):
+                return False
+            if at > 1 and any(word.glob for word in part[at:]):
+                return False
+            if not all(_clear(word, place, home) for word in part[at:] for place in places):
+                return False
         if texts[0] == "cd":
             if len(texts) != 2 or texts[1].startswith("-") or part[1].glob:
                 return False
             target = _expanded(part[1], home)
             folders |= {path for folder in folders for path in (os.path.normpath(os.path.join(folder, target)),
                                                                  os.path.realpath(os.path.join(folder, target)))}
-            if any(_reaches_secrets(os.path.realpath(folder), home) for folder in folders):
+            if any(_folder_refused(folder, home) for folder in folders):
+                return False
+        # `spec get` writes the spec to the one file it names, which must lie in a scratch folder from every folder.
+        elif texts[:3] == ["cockpit", "spec", "get"]:
+            if not _spec_get_into_scratch(part, folders, home):
                 return False
         # uniq writes to its second file, which a glob may expand to.
         elif (not _safe_part(texts) or (texts[0] == "uniq" and any(word.glob for word in part))
               or _reads_below(part, folders, home)):
             return False
-    return True
+    # A file read with `<` is checked from every folder a part may run in, as `cat FILE |` would be. Under /dev, bash
+    # opens network connections (/dev/tcp) and devices.
+    return not any(not _clear(word, folder, home)
+                   or re.match(r"/+dev(/|$)", os.path.realpath(os.path.join(folder, _expanded(word, home))))
+                   for word in inputs for folder in folders)
+
+
+def _without_heredoc(command: str) -> str | None:
+    """The command's first line with its here-document taken out, when the rest of the command is only that
+    document's text and its end tag; the command as it is when it has a single line; None otherwise.
+
+    A here-document only gives the program standard input, as `cat FILE |` does, so the text may say anything as long
+    as bash expands nothing in it: its tag is quoted, or the text holds no `$`, backtick or backslash at a line's end,
+    which would join that line to the next. Any other backslash stays in the text, as in JSON's `\\n`. A line of the
+    text equal to the tag would end the document early and run the lines after it, so it asks."""
+    if "\n" not in command:
+        return command
+    line, rest = command.split("\n", 1)
+    found = _HEREDOC.search(line)
+    # The words before `<<` must close every quote, or the `<<` is quoted text and the next line a command.
+    if found is None or _split(line[:found.start()]) is None:
+        return None
+    tag = found["single"] or found["double"] or found["plain"]
+    lines = rest.removesuffix("\n").split("\n")
+    if lines[-1] != tag or tag in lines[:-1] or (found["plain"] and re.search(r"[$`]|\\(\n|$)", rest)):
+        return None
+    return line[:found.start()] + " " + line[found.end():]
 
 
 def _reads_below(part: list[_Word], folders: set[str], home: str) -> bool:
@@ -350,7 +412,9 @@ def _split(command: str) -> list[_Word] | None:
             index += 1
         elif char in _OPERATOR_CHARS:
             # An unquoted stream number touching a redirect is part of it, as in `2>`; `2 >` is an argument.
-            stream = text if started and plain and text in {"1", "2"} and char == ">" else ""
+            # A stream number before `<` (`0<`, `3<`) gives the redirect another stream, so it asks.
+            stream = text if started and plain and ((text in {"1", "2"} and char == ">")
+                                                    or (re.fullmatch(r"[0-9]+", text) and char == "<")) else ""
             if stream:
                 text, pattern, started = "", "", False
             finish()
@@ -401,10 +465,12 @@ def _split(command: str) -> list[_Word] | None:
     return words
 
 
-def _without_quiet_redirects(words: list[_Word]) -> list[_Word] | None:
-    """The words without redirections that write no file (`2>&1`, `>&2`, `2>/dev/null`); None when any other
-    redirection or operator is left, such as `>`, `<`, `&`, `|&` or `(`."""
+def _without_redirects(words: list[_Word]) -> tuple[list[_Word], list[_Word]] | None:
+    """The words without redirections that write no file (`2>&1`, `>&2`, `2>/dev/null`) or read one (`< FILE`), and
+    the files those reads name; None when any other redirection or operator is left, such as `>`, `<<`, `<>`, `&`,
+    `|&` or `(`."""
     kept: list[_Word] = []
+    inputs: list[_Word] = []
     index = 0
     while index < len(words):
         word = words[index]
@@ -414,28 +480,50 @@ def _without_quiet_redirects(words: list[_Word]) -> list[_Word] | None:
                 or (word.text in {">", "1>", "2>"} and following.text == "/dev/null")):
             index += 2
             continue
+        # bash reads a glob after `<` as the one file it matches, which no check here sees.
+        if word.operator and word.text == "<" and following is not None and not following.operator \
+                and not following.glob:
+            inputs.append(following)
+            index += 2
+            continue
         if word.operator and word.text not in _JOINS:
             return None
         kept.append(word)
         index += 1
-    return kept
+    return kept, inputs
 
 
 def _expanded(word: _Word, home: str) -> str:
     return home + word.text[1:] if word.tilde else word.text
 
 
+def _spec_get_into_scratch(part: list[_Word], folders: set[str], home: str) -> bool:
+    """Whether `cockpit spec get` names its file as `--out FILE` or `--out=FILE`, with no glob, and the file lies in a
+    scratch folder from every folder the part may run in."""
+    texts = [word.text for word in part]
+    if texts[3:4] == ["--out"] and len(part) == 5:
+        target = _expanded(part[4], home)
+    elif len(part) == 4 and texts[3].startswith("--out=") and not part[3].tilde:
+        target = texts[3][len("--out="):]
+    else:
+        return False
+    return not part[-1].glob and all(_in_scratch(os.path.realpath(os.path.join(folder, target)), home)
+                                     for folder in folders)
+
+
 def _clear(word: _Word, folder: str, home: str) -> bool:
     """Whether the word, and every path it may stand for from `folder`, stays clear of credentials."""
-    if any(secret in word.text for secret in _SECRETS):
+    # A scratch folder named in full counts from below it; the path the word resolves to is checked again below.
+    below = re.sub(r"(^|=)(~|" + re.escape(home.rstrip("/")) + r")/" + SCRATCH, r"\1", word.text)
+    if any(secret in below for secret in _SECRETS):
         return False
     matches = _matches(word, folder, home)
     # A match that starts with `-` would reach the program as an option no check has seen.
     if len(matches) > _GLOB_MAX or any(match.startswith("-") for match in matches):
         return False
     paths = matches or [_expanded(word, home)]
-    # An option's value after `=` is a path too, as in `--file=x`.
-    paths += [path.split("=", 1)[1] for path in paths if path.startswith("-") and "=" in path]
+    # An option's value after `=` is the path, as in `--file=x`; the option's name was checked as text above.
+    paths = [path.split("=", 1)[1] if path.startswith("-") and "=" in path else path for path in paths]
     return not any(_reaches_secrets(os.path.realpath(os.path.join(folder, path)), home) for path in paths)
 
 
@@ -450,13 +538,35 @@ def _matches(word: _Word, folder: str, home: str) -> list[str]:
 def _reaches_secrets(path: str, home: str) -> bool:
     """Whether a resolved path is a credential, or a folder whose recursive read would reach one: a hidden entry at
     the top of the home folder or anything inside it, a name in _SECRETS, or the home folder or one above it."""
+    home = os.path.realpath(home)
+    if _in_scratch(path, home):
+        return False
     if any(secret in path for secret in _SECRETS) or path == "/proc" or path.startswith("/proc/"):
         return True
-    home = os.path.realpath(home)
     if path == home or home.startswith(path.rstrip("/") + "/"):
         return True
     inside = os.path.relpath(path, home)
     return not inside.startswith("..") and inside.split(os.sep)[0].startswith(".")
+
+
+def _folder_refused(folder: str, home: str) -> bool:
+    """Whether a command may not run in `folder`: one that reaches credentials, or a scratch folder or one below it,
+    from which a relative path's check would start inside ~/.gemini. The folder counts as a scratch folder as written
+    and as resolved, under ~/.gemini as written and as resolved, so a link to ~/.gemini, from it, or in its place
+    hides none."""
+    resolved = os.path.realpath(folder)
+    gemini = os.path.join(home, ".gemini")
+    roots = {os.path.realpath(gemini), os.path.normpath(gemini), os.path.join(os.path.realpath(home), ".gemini")}
+    below = SCRATCH.removeprefix(r"\.gemini/").removesuffix("/")
+    scratch = "(" + "|".join(re.escape(root) for root in roots) + ")/" + below + "(/|$)"
+    return _reaches_secrets(resolved, home) or any(re.match(scratch, each) for each in (os.path.normpath(folder), resolved))
+
+
+def _in_scratch(path: str, home: str) -> bool:
+    """Whether a resolved path lies inside an Antigravity conversation's scratch folder and names no credential below
+    it."""
+    found = re.fullmatch(re.escape(os.path.realpath(home).rstrip("/")) + "/" + SCRATCH + "(.+)", path)
+    return found is not None and not any(secret in found[1] for secret in _SECRETS)
 
 
 def _abbreviates(arg: str, names: tuple[str, ...]) -> bool:
@@ -475,11 +585,18 @@ def _short_has(arg: str, letters: str) -> bool:
 def _safe_part(words: list[str]) -> bool:
     program, args = words[0], words[1:]
     if program == "cockpit":
-        return bool(args) and (args[0] in COCKPIT_COMMANDS or args[0] in {"--help", "-h"})
+        # `spec edit` and `spec put` read the files they name, which the name checks see, and commit their text to
+        # Cockpit's own repository. safe() checks `spec get`, which writes a file.
+        return bool(args) and (args[0] in COCKPIT_COMMANDS or args[0] in {"--help", "-h"}
+                               or args[:2] in (["spec", "edit"], ["spec", "put"]))
     if program == "git":
         return _safe_git(args)
     if program == "gh":
         return tuple(args[:2]) in _GH_READS and not {"--web", "-w"} & set(args)
+    # --files0-from (and find's -files0-from, file's -f) reads the names of the files to read from a file or standard
+    # input, where no name check sees them.
+    if program in {"sort", "wc", "du"} and any(_abbreviates(arg, ("files0-from",)) for arg in args):
+        return False
     if program in _READERS:
         # grep -R follows links out of the folder it reads.
         return not (program == "grep" and any(_short_has(arg, "R") or _abbreviates(arg, ("dereference-recursive",))
@@ -490,8 +607,11 @@ def _safe_part(words: list[str]) -> bool:
         return not any(re.search(r"\b(env|import|include)\b", arg.lower()) or _short_has(arg, "fL")
                        or _abbreviates(arg, ("from-file", "library-path")) for arg in args)
     if program == "file":
-        # -C writes a compiled magic file; -z and -Z run decompressors.
-        return not any(_short_has(arg, "CzZ") or _abbreviates(arg, ("compile", "uncompress", "uncompress-noreport"))
+        # -C writes a compiled magic file; -z and -Z run decompressors; -m takes a list of files split at `:`, which
+        # the name checks see as one path.
+        return not any(_short_has(arg, "CzZfm")
+                       or _abbreviates(arg, ("compile", "uncompress", "uncompress-noreport", "files-from",
+                                             "magic-file"))
                        for arg in args)
     if program == "rg":
         # --pre and --hostname-bin run another program, -z runs decompressors, -L follows links out of the folder.

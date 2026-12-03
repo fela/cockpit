@@ -104,7 +104,7 @@ print(json.dumps({
                 auth.VISITOR_SIGN_IN_COOKIE],
     "environment": config.instance_environment(), "lock": str(config.deploy_lock(config.DATA_DIR)),
     "transcripts": resources.FD_SESSION[1].pattern.split("/")[0],
-    "secrets": [place for place in permissions.SECRET_PLACES if place.startswith((".config/cockpit", ".codex"))],
+    "secrets": [place for place in permissions.SECRET_PLACES if place.startswith((".config/cockpit", ".local/share/cockpit", ".codex"))],
 }))
 """
 
@@ -135,7 +135,8 @@ def test_without_a_name_cockpit_uses_what_a_single_cockpit_always_used(tmp_path:
                     "__Host-p_sign_in"],
         "environment": {}, "lock": str(tmp_path / ".local/share/cockpit/deploy.lock"), "transcripts": r"\.claude",
         "secrets": [".config/cockpit/token", ".config/cockpit/local-login-token", ".config/cockpit/cookie-key",
-                    ".config/cockpit/google-oauth-client.json", ".config/cockpit/secrets", ".config/cockpit/signins",
+                    ".config/cockpit/google-oauth-client.json", ".config/cockpit/secrets", ".local/share/cockpit/secret-key",
+                    ".config/cockpit/signins",
                     ".codex/auth.json", ".codex-2/auth.json"],
     }
 
@@ -160,7 +161,8 @@ def test_a_named_instance_keeps_its_own_files_services_and_codex_folder(tmp_path
         "lock": str(tmp_path / ".local/share/cockpit/deploy.lock"), "transcripts": r"\.claude\-home",
         "secrets": [".config/cockpit-home/token", ".config/cockpit-home/local-login-token",
                     ".config/cockpit-home/cookie-key", ".config/cockpit-home/google-oauth-client.json",
-                    ".config/cockpit-home/secrets", ".config/cockpit-home/signins", ".codex-home/auth.json",
+                    ".config/cockpit-home/secrets", ".local/share/cockpit-home/secret-key",
+                    ".config/cockpit-home/signins", ".codex-home/auth.json",
                     ".codex-home-2/auth.json"],
     }
 
@@ -182,6 +184,81 @@ def test_every_instances_credentials_stay_closed(tmp_path: Path) -> None:
 
 def test_without_other_instances_the_credential_places_are_mains(tmp_path: Path) -> None:
     assert permissions.secret_places(tmp_path) == permissions.SECRET_PLACES
+
+
+def test_credential_places_are_what_path_glob_finds(tmp_path: Path) -> None:
+    """Listing each folder once finds what Path.glob finds: folders reached through a link, a dangling link to a
+    credential file, and no match in a file named like a folder or under a missing ~/.local/share."""
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "claude").mkdir(parents=True)
+    (elsewhere / "claude" / ".credentials.json").write_text("x")
+    (tmp_path / ".claude-linked").symlink_to(elsewhere / "claude")
+    (tmp_path / ".codex-dangling").mkdir()
+    (tmp_path / ".codex-dangling" / "auth.json").symlink_to(tmp_path / "missing")
+    (tmp_path / ".config").mkdir()
+    (tmp_path / ".config" / "cockpit-file").write_text("not a folder")
+    (tmp_path / ".config" / "cockpit-home" / "secrets").mkdir(parents=True)
+    (tmp_path / ".config" / "cockpit-home" / "token").write_text("x")
+    globbed = {str(path.relative_to(tmp_path)) for pattern in permissions.INSTANCE_SECRETS for path in tmp_path.glob(pattern)}
+    assert globbed == {".claude-linked/.credentials.json", ".codex-dangling/auth.json", ".config/cockpit-home/secrets",
+                       ".config/cockpit-home/token"}
+    assert permissions.secret_places(tmp_path) == (*permissions.SECRET_PLACES, *sorted(globbed))
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists a folder without read permission")
+def test_a_folder_that_cannot_be_listed_holds_no_credential_places(tmp_path: Path) -> None:
+    """As with Path.glob, a folder whose listing fails has no matches, and the other places are still found."""
+    (tmp_path / ".config" / "cockpit-locked").mkdir(parents=True)
+    (tmp_path / ".config" / "cockpit-locked" / "token").write_text("x")
+    (tmp_path / ".config" / "cockpit-open").mkdir()
+    (tmp_path / ".config" / "cockpit-open" / "token").write_text("x")
+    (tmp_path / ".config" / "cockpit-locked").chmod(0)
+    try:
+        globbed = {str(path.relative_to(tmp_path)) for pattern in permissions.INSTANCE_SECRETS for path in tmp_path.glob(pattern)}
+        assert globbed == {".config/cockpit-open/token"}
+        assert permissions.secret_places(tmp_path) == (*permissions.SECRET_PLACES, ".config/cockpit-open/token")
+    finally:
+        (tmp_path / ".config" / "cockpit-locked").chmod(0o755)
+
+
+def test_a_command_with_inner_scripts_finds_the_credential_places_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Each card checks a call several times on every page load, so the scripts inside a command reuse the places
+    the check found instead of listing the folders under home again."""
+    (tmp_path / ".codex-home").mkdir()
+    (tmp_path / ".codex-home" / "auth.json").write_text("x")
+    found = permissions.secret_places
+    calls: list[Path] = []
+    monkeypatch.setattr(permissions, "secret_places", lambda home: calls.append(home) or found(home))
+    command = 'bash -c "echo $(cat ~/.codex-home/auth.json) $(sh -c \'ls $(pwd)\')"'
+    assert permissions.credentials_in({"command": command, "cwd": str(tmp_path)}, tmp_path) == ["~/.codex-home/auth.json"]
+    assert calls == [tmp_path]
+
+
+def test_a_kept_answer_names_the_credentials_in_the_order_of_the_call(tmp_path: Path) -> None:
+    """The card lists what a call reaches for in the order of its fields, and the kept answer keeps that order."""
+    call = {"file_path": str(tmp_path / ".aws" / "config"), "cwd": str(tmp_path / ".ssh")}
+    assert permissions.credentials_in(call, tmp_path) == ["~/.aws/config", "~/.ssh"]
+    assert permissions.credentials_in(dict(reversed(call.items())), tmp_path) == ["~/.ssh", "~/.aws/config"]
+
+
+def test_a_repeated_check_reuses_its_answer_until_a_credential_place_appears(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Every page load checks each open card's call several times, so the same call keeps its answer; an instance
+    set up since then adds a credential place, and the next check finds it."""
+    checked = permissions._credentials_in
+    calls: list[str] = []
+    monkeypatch.setattr(permissions, "_credentials_in", lambda *args: calls.append(args[2]) or checked(*args))
+    call = {"command": "cat ~/.codex-new/auth.json", "cwd": str(tmp_path)}
+    assert permissions.credentials_in(call, tmp_path) == []
+    assert permissions.credentials_in(dict(call), tmp_path) == []
+    assert len(calls) == 1
+    (tmp_path / ".codex-new").mkdir()
+    (tmp_path / ".codex-new" / "auth.json").write_text("x")
+    assert permissions.credentials_in(call, tmp_path) == ["~/.codex-new/auth.json"]
+    assert len(calls) == 2
 
 
 def attached_environment(command: str, tmp_path: Path) -> list[str]:

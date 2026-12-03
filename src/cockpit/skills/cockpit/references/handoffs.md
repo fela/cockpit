@@ -7,9 +7,9 @@ The parent `SKILL.md` applies too.
 
 **Ready next** means a ready step without a queue place. Its `queued_at` is null.
 A new step takes a free place. Otherwise it waits in ready next.
-The strongest ready-next step takes the next free place. When a sweep that rescored the queue finishes without an error, any higher score displaces a queued step.
-Between sweeps, a step put or returned displaces one only with a score more than ten higher.
-The user's taken, opened, snoozed or timed steps retain their places. Updating a step preserves its place.
+The strongest ready-next step takes the next free place. A waiting step scored above an unprotected queued step of its kind takes that place, and an ordinary step takes an unprotected early look's place whatever the scores.
+While a sweep runs, a put fills only a free place or an unprotected early look's place, except that a newly timed step (`expires_at`) can make room; the sweep's finish sorts the queue once.
+The user's taken and snoozed steps retain their places, and so do a step holding their unsent reply, the step whose timer runs, and the step whose place their latest touch was on. Updating a step preserves its place.
 A snoozed step regains its place when it wakes.
 
 Use `.queue` for current membership. A cleared `queued_at` on a closed or handed step describes its present state.
@@ -67,10 +67,10 @@ To return without rewriting, provide `--note "<your reply>"`. Cockpit puts the r
 A return with neither an answer rewrite nor a note is refused. Resolve the handed step before adding another ask.
 
 For a handed `complete` step, finish every requested part before returning it. Keep it handed while work remains.
-Rewrite its ask to say what remains and who holds it. Keep `waiting_on` current.
+Keep `waiting_on` current; if you rewrite the step's ask while waiting, rewrite it again to the finished card before returning it.
 Once finished, update the summary and return with a short note answering the user's message.
-A finish return requires that note. Its first sentence becomes the ask; keep it short.
-Use a note of at most 300 characters. Follow with a full step put when the answer needs more room.
+A finish return requires that note. If you rewrote the step since the hand-off, Cockpit keeps that card and puts your note on top of its body.
+Otherwise its first sentence becomes the ask and old buttons are cleared; keep the note short (at most 300 characters), or rewrite the step first when the answer needs more room or new choices.
 An agent's `done` on a handed finish step also returns it. The user's completion press still closes the task.
 
 ## Stopping to ask

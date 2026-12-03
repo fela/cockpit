@@ -16,6 +16,7 @@ one never show in the other. Without COCKPIT_INSTANCE, Cockpit uses the folders 
 from __future__ import annotations
 
 import functools
+import ipaddress
 import os
 import re
 import sys
@@ -56,7 +57,7 @@ SUFFIX = f"-{INSTANCE}" if INSTANCE else ""
 DATA_DIR = HOME / ".local" / "share" / f"cockpit{SUFFIX}"
 DB_PATH = DATA_DIR / "cockpit.db"
 BACKUP_DIR = DATA_DIR / "backups"
-BACKUP_KEEP_DAYS = 14
+BACKUP_KEEP_DAYS = 7
 
 
 def deploy_lock(data_dir: Path) -> Path:
@@ -75,6 +76,8 @@ GOOGLE_CLIENT_PATH = CONFIG_DIR / "google-oauth-client.json"
 SETUP_PATH = CONFIG_DIR / "setup.toml"
 # The secrets the user hands sessions from a step (SPEC MSG-15), a file each, readable only by this user.
 SECRETS_DIR = CONFIG_DIR / "secrets"
+# The key those secrets are encrypted with, kept in the data folder, apart from them (secret_files.py).
+SECRET_KEY_PATH = DATA_DIR / "secret-key"
 # Connector sign-ins waiting for the address the user pastes on the card (connector_signin.py), a file each.
 SIGNINS_DIR = CONFIG_DIR / "signins"
 LISTEN_HOST = "127.0.0.1"
@@ -323,19 +326,49 @@ PATH_KEYS = {"checkouts", "spec_repo", "skills_repo"}
 FEATURES = ("reopen", "weekly_digest", "settings_page")
 
 
+def _public_hostname(path: Path, hostname: str | None) -> str | ipaddress.IPv4Address | ipaddress.IPv6Address:
+    if not hostname or not hostname.isascii() or not re.fullmatch(r"[A-Za-z0-9_.:-]+", hostname):
+        raise SetupError(f"{path}: origin and public_origin must use plain ASCII hostnames; use punycode for international names")
+    name = hostname.rstrip(".").lower()
+    if not name:
+        raise SetupError(f"{path}: origin and public_origin must name a host")
+    try:
+        return ipaddress.ip_address(name)
+    except ValueError as exc:
+        if ":" in name or re.fullmatch(r"(?:0x[0-9a-f]*|[0-9]+)", name.rsplit(".", 1)[-1]):
+            raise SetupError(f"{path}: origin and public_origin must use standard IPv4 or IPv6 address spelling") from exc
+    return name
+
+
 def validate_public_origin(path: Path, public_origin: str, origin: str, auth_mode: str) -> None:
     """A page anyone can open runs on a host of its own, never Cockpit's, so a hostile one can't pose as Cockpit."""
     if auth_mode == "local":
         raise SetupError(f"{path}: local mode has no public pages, so leave public_origin out")
-    parts = urlsplit(public_origin)
-    if parts.scheme != "https" or not parts.netloc or parts.path or parts.query or parts.fragment:
-        raise SetupError(f"{path}: public_origin must be an https:// address without a path or a trailing /")
-    if parts.port == 443 or parts.netloc != parts.netloc.lower():
-        # The server matches a request's Origin and Host against this value, in the form browsers send them.
-        canonical = f"https://{parts.hostname}" + (f":{parts.port}" if parts.port not in (None, 443) else "")
-        raise SetupError(f"{path}: public_origin must be written as browsers send it: {canonical}")
-    if parts.netloc.lower() == urlsplit(origin).netloc.lower():
+    try:
+        parts = urlsplit(public_origin)
+        port = parts.port
+        origin_parts = urlsplit(origin)
+        origin_port = origin_parts.port
+    except ValueError as exc:
+        raise SetupError(f"{path}: public_origin has an invalid host or port: {exc}") from exc
+    if (parts.scheme != "https" or not parts.hostname or parts.path or parts.query or parts.fragment
+            or parts.username is not None or parts.password is not None or port == 0 or "%" in parts.hostname):
+        raise SetupError(f"{path}: public_origin must be an https:// address with a plain hostname and without credentials, a path or a trailing /")
+    if origin_parts.username is not None or origin_parts.password is not None or origin_port == 0:
+        raise SetupError(f"{path}: origin must use an address without URL credentials and with a valid port")
+    public_host = _public_hostname(path, parts.hostname)
+    if public_host == _public_hostname(path, origin_parts.hostname):
         raise SetupError(f"{path}: public_origin must be a different host from origin, so a public page can't pose as Cockpit")
+    # The server compares the address with the browser's literal Origin header.
+    if isinstance(public_host, ipaddress.IPv6Address):
+        host = f"[{public_host}]"
+    elif isinstance(public_host, ipaddress.IPv4Address):
+        host = str(public_host)
+    else:
+        host = parts.hostname
+    canonical = f"https://{host}" + (f":{port}" if port not in (None, 443) else "")
+    if public_origin != canonical:
+        raise SetupError(f"{path}: public_origin must be written as browsers send it: {canonical}")
 
 
 def read_setup(path: Path, tables: dict[str, TableReader]) -> Setup:
@@ -455,9 +488,17 @@ def _read_hub(path: Path, table: Any) -> HubSetup | None:
     if not isinstance(table, dict) or not {"url", "key_file"} <= set(table) <= keys:
         raise SetupError(f"{path}: [hub] takes url and key_file, and optionally sign_in, restarts and tunnel_state")
     url = table["url"]
+    url_error = (f"{path}: [hub].url must be the hub's http:// or https:// address without a path, a query, a "
+                 "fragment or a trailing /")
     if not isinstance(url, str) or not re.fullmatch(r"https?://[^/?#\s]+", url):
-        raise SetupError(f"{path}: [hub].url must be the hub's http:// or https:// address without a path, a query, a "
-                         "fragment or a trailing /")
+        raise SetupError(url_error)
+    try:
+        address = urlsplit(url)
+        _ = address.port
+    except ValueError as exc:
+        raise SetupError(url_error) from exc
+    if not address.hostname:
+        raise SetupError(url_error)
     given_key_file = table["key_file"]
     try:
         key_file = Path(given_key_file).expanduser() if isinstance(given_key_file, str) else None

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from cockpit import codex_worker, db
+from cockpit import codex_worker, config, db
 from cockpit.app import create_app
 from cockpit.codex_agent import CodexAgent, CodexError, ProviderSessions, WorkerRetired
 from cockpit.codex_worker import WorkerClient, launch, socket_path
@@ -62,10 +62,13 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 
 
 def start_worker_process(db_path: Path, command: str, installed: Path, stderr=subprocess.DEVNULL) -> subprocess.Popen:
-    """The worker as launch() runs it, but from the source tree; `installed` stands for the deployed package."""
-    return subprocess.Popen([sys.executable, "-m", "cockpit.codex_worker", str(db_path), command, str(installed)],
-                            env={**os.environ, "PYTHONPATH": str(SRC)}, stdout=subprocess.DEVNULL, stderr=stderr,
-                            start_new_session=True)
+    """The worker as launch() runs it, but from the source tree and with the tests' setup file; `installed` stands for
+    the deployed package."""
+    bootstrap = ("import runpy,sys; from pathlib import Path; from cockpit import config; "
+                 "config.SETUP_PATH = Path(sys.argv.pop(1)); runpy.run_module('cockpit.codex_worker',run_name='__main__')")
+    return subprocess.Popen(
+        [sys.executable, "-c", bootstrap, str(config.SETUP_PATH), str(db_path), command, str(installed)],
+        env={**os.environ, "PYTHONPATH": str(SRC)}, stdout=subprocess.DEVNULL, stderr=stderr, start_new_session=True)
 
 
 def wait_until(check):
@@ -384,6 +387,45 @@ def test_full_listen_queue_waits_for_room(tmp_path, monkeypatch):
         assert not thread.is_alive()
 
 
+def test_a_call_that_gives_codex_work_waits_out_a_slow_resume(tmp_path, monkeypatch):
+    # SPEC SESSION-35: a send may wait for its thread's resume, and behind another thread's resume, so it outlasts
+    # one; a call that only reads keeps the short wait.
+    import threading
+
+    from cockpit import codex_agent
+    assert codex_worker.NEW_WORK_WAIT > codex_agent.RESUME_SECONDS
+    monkeypatch.setattr(codex_worker, "CALL_WAIT", 0.3)
+    monkeypatch.setattr(codex_worker, "NEW_WORK_WAIT", 10)
+    path = socket_path(tmp_path / "test.db")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        listener.listen(2)
+        listener.settimeout(10)
+
+        def answer_slowly():
+            for _ in range(2):
+                connection, _ = listener.accept()
+                with connection, connection.makefile("rb") as request:
+                    request.readline()
+                    time.sleep(1)
+                    try:
+                        connection.sendall(b'{"result": null}\n')
+                    except OSError:
+                        # The caller with the short wait has gone.
+                        pass
+
+        thread = threading.Thread(target=answer_slowly, daemon=True)
+        thread.start()
+        try:
+            client = WorkerClient(tmp_path / "test.db", "unused")
+            client.send(SESSION_B, "hi", False)
+            with pytest.raises(CodexError, match="connection to Codex worker broke"):
+                client.sessions()
+        finally:
+            thread.join(timeout=10)
+        assert not thread.is_alive()
+
+
 class FlakyCodex:
     """A Codex worker that lists once, then cannot be reached."""
 
@@ -423,6 +465,20 @@ def test_no_codex_sessions_listed_yet_is_an_error(world):
     codex.listed = []
     with pytest.raises(CodexError):
         ProviderSessions(None, codex).get()
+
+
+def test_an_agent_s_message_to_a_listed_claude_session_waits_for_no_codex_worker(world):
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import ORIGIN, SESSION_A, FakeCache, make_session
+    codex = FlakyCodex(None)
+    codex.listed = []
+    cache = ProviderSessions(FakeCache([make_session(SESSION_A, pid=None)]), codex)
+    client = TestClient(create_app(world.settings, world.deliverer, cache, world.spend_index, world.codex_index, [], read_view),
+                        base_url=ORIGIN)
+    sent = client.post("/api/messages", json={"text": "CI is green", "target": {"session_id": SESSION_A}},
+                       headers=world.agent("app-pr"))
+    assert sent.status_code == 200, sent.text
 
 
 def test_idle_worker_on_older_code_hands_new_work_to_a_worker_on_installed_code(world, tmp_path, monkeypatch):
@@ -512,6 +568,42 @@ def test_retiring_worker_answers_calls_already_connected(world):
             assert call(second, "sessions", []) == {"result": []}
         serving.join(timeout=5)
         assert not serving.is_alive()
+
+
+def test_worker_session_rows_read_across_the_release_that_dropped_intent(world):
+    """A worker outlives a deploy or rollback, so its rows keep the `intent` an older client requires."""
+    import dataclasses
+    import threading
+    import types
+
+    from cockpit.codex_worker import WorkerServer
+    from cockpit.sessions import Session, from_fields
+    from tests.conftest import make_session
+
+    listed = make_session(SESSION_B, None)
+    agent = types.SimpleNamespace(retire_if_idle=lambda outdated: False, sessions=lambda: [listed],
+                                  lookup=lambda session_id: listed)
+    old_names = {field.name for field in dataclasses.fields(Session)} | {"intent"}
+    path = socket_path(world.db_path)
+
+    def call(method, args):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.connect(str(path))
+            connection.sendall((json.dumps({"method": method, "args": args}) + "\n").encode())
+            return json.loads(connection.makefile().readline())["result"]
+
+    with WorkerServer(path, agent=agent, installed=SRC / "cockpit") as server:
+        serving = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        serving.start()
+        try:
+            rows = call("sessions", []) + [call("lookup", [SESSION_B])]
+        finally:
+            server.shutdown()
+            serving.join(timeout=5)
+    for row in rows:
+        assert set(row) == old_names
+        assert from_fields(row) == listed
+    assert from_fields(dataclasses.asdict(listed)) == listed
 
 
 def test_worker_raises_the_open_file_limit_its_app_server_inherits(tmp_path):

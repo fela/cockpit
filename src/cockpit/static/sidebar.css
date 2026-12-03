@@ -272,6 +272,15 @@ body:not(.viewing-settings) .sidebar-list li.sel:not(.warn-row) .sidebar-expired
 .sidebar-group.emergency .side-row { background: var(--fail-bg); box-shadow: inset 3px 0 0 0 var(--fail); }
 .sidebar-group.emergency .side-row:hover { background: var(--fail-bg); box-shadow: inset 3px 0 0 0 var(--fail), inset 0 0 0 1px var(--fail-line); }
 .sidebar-group.emergency .sidebar-working { background: var(--fail); }
+/* While Cockpit cannot reach the server, a working mark is what the last read showed: it holds still and grey, and the
+   words beside it say when (`lastKnown`). The same marks come back as they were when the server answers again. */
+.sidebar-working, .working-light, .log-working, .dot.working, .live-words {
+  transition: color 200ms ease, background-color 200ms ease;
+}
+.out-of-touch .sidebar-working, .out-of-touch .working-note.runs .working-light, .out-of-touch .dot.working,
+.out-of-touch .sidebar-group.emergency .sidebar-working { background: var(--text-4); animation: none; }
+.out-of-touch .log-working, .out-of-touch .live-words { color: var(--text-3); }
+body.out-of-touch:not(.viewing-settings) .sidebar-list li.sel .sidebar-working { background: var(--picked-text-2); }
 .sidebar-list li.emergency-row { position: relative; }
 .sidebar-list li.emergency-row > .side-row { padding-right: 44px; }
 .sidebar-list .emergency-close { position: absolute; top: 50%; right: 12px; transform: translateY(-50%); color: var(--fail); }
@@ -453,6 +462,7 @@ body[data-layout="sidebar"] .session-card > .session-log { flex: 1 0 auto; }
 @media (prefers-reduced-motion: reduce) {
   .sidebar-group > summary::before, .log-calls > summary::before, .log-call > summary::before { transition: none; }
   .sidebar-working { animation: none; }
+  .sidebar-working, .working-light, .log-working, .dot.working, .live-words { transition: none; }
 }
 
 /* On a phone the rail sits above the card, its list at most a quarter of the screen high. */

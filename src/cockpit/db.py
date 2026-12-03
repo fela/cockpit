@@ -1325,7 +1325,7 @@ MIGRATIONS: list[str] = [
     """,
     # Scheduled prompts (SPEC BG-14, schedules.py). weekday is 0 for Monday, null for a daily one; `at` is HH:MM
     # in the user's zone. last_slot is the UTC time of the latest slot that ran or was skipped, written in the same
-    # transaction as its run's message, so no slot starts twice.
+    # transaction as its run's message, so no slot starts twice. A later migration adds last_zone, the zone it was in.
     """
     CREATE TABLE schedules (
         id INTEGER PRIMARY KEY,
@@ -1847,6 +1847,93 @@ MIGRATIONS: list[str] = [
     WHERE key LIKE 'todo-%' AND instr(title, ' · ') > 1
       AND instr(summary, '(multiple agents are working on this with the exact same initial prompt') > 0;
     """,
+    # A task's picture (SPEC NEXT-68): one of its images, shown across the top of its card. The user may hide it.
+    # Nothing writes cover_drawings, which stays so the migrations keep their order.
+    """
+    ALTER TABLE items ADD COLUMN cover_image_id INTEGER REFERENCES item_images(id) ON DELETE SET NULL;
+    ALTER TABLE items ADD COLUMN cover_hidden INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE cover_drawings (
+        id INTEGER PRIMARY KEY,
+        item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        error TEXT
+    );
+    CREATE INDEX cover_drawings_item ON cover_drawings(item_id, started_at);
+    CREATE INDEX cover_drawings_started ON cover_drawings(started_at);
+    """,
+    # The step's version after any pre-hand-off held edits applied on hand-off (SPEC NEXT-37): kept apart from
+    # `step_version` (the version the user actually saw and answered, which NEXT-17 uses for image rounds) and left
+    # NULL on pre-existing rows so legacy same-second hand-offs do not mistake the original card for a rewrite.
+    """
+    ALTER TABLE messages ADD COLUMN return_baseline INTEGER;
+    """,
+    # The zone a schedule's last_slot was recorded in (schedules.py), so a slot counts as run by its date and time of
+    # day there and a change of setup.toml's timezone starts no slot that already ran. The server's start fills the
+    # zone of older rows with the zone in effect then (schedules.fill_zones).
+    """
+    ALTER TABLE schedules ADD COLUMN last_zone TEXT;
+    """,
+    # The user's latest touch, which every state reads to find the step the user is on (store._user_on).
+    """
+    CREATE INDEX steps_held_at ON steps(held_at) WHERE held_at IS NOT NULL;
+    CREATE INDEX events_user_at ON events(at) WHERE actor = 'user' AND step_id IS NOT NULL;
+    CREATE INDEX time_spans_at ON time_spans(COALESCE(ended_at, started_at));
+    """,
+    # Files of any kind the user sends with a message (SPEC MSG-18), such as a zip of logs. The bytes stay on
+    # disk at `path`, in Cockpit's data folder, for the session to read there; `files` on a message lists their ids.
+    """
+    CREATE TABLE item_files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        content_type TEXT NOT NULL,
+        path TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        added_by TEXT NOT NULL
+    );
+    CREATE INDEX item_files_item ON item_files(item_id, id);
+    ALTER TABLE messages ADD COLUMN files TEXT NOT NULL DEFAULT '[]';
+    """,
+    # Before a message on a merged item went to the item it joined, the message took the merged item up again and
+    # unarchived it, which left it open while agent item and step puts on it are refused.
+    """
+    UPDATE items SET archived = 1 WHERE merged_into IS NOT NULL AND archived = 0;
+    """,
+    # Who opened each item's PR went with the overview's PR tags (SPEC VIEW-5, dropped); an agent's close asks GitHub
+    # itself whether the user opened each of the item's PRs (CONTROL-15).
+    """
+    DROP TABLE pull_authors;
+    """,
+    # Every page refresh reads each session's chosen models (store.chosen_models). An index holding only
+    # the sent messages that can choose a model lets that read skip every other message.
+    """
+    CREATE INDEX messages_model_choice ON messages(id, session_id, via, new_options) WHERE state = 'sent'
+        AND (via = 'new' OR json_extract(new_options, '$.model') IS NOT NULL) AND session_id IS NOT NULL;
+    """,
+    """
+    CREATE TABLE browser_tasks (
+        step_id INTEGER PRIMARY KEY REFERENCES steps(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL,
+        sites TEXT NOT NULL,
+        bring_back TEXT NOT NULL,
+        start_token TEXT NOT NULL UNIQUE,
+        opened_at TEXT,
+        opened_by TEXT,
+        open_count INTEGER NOT NULL DEFAULT 0,
+        return_digest BLOB,
+        outcome TEXT CHECK (outcome IN ('done', 'failed', 'cancelled')),
+        settled_at TEXT,
+        message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL
+    );
+    CREATE TRIGGER cancel_closed_browser_task AFTER UPDATE OF status, withdrawn_at ON steps
+    WHEN NEW.status != 'open' OR NEW.withdrawn_at IS NOT NULL
+    BEGIN
+        UPDATE browser_tasks SET outcome = 'cancelled', settled_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        WHERE step_id = NEW.id AND outcome IS NULL;
+    END;
+    """,
 ]
 
 JSON_COLUMNS = frozenset(
@@ -1854,7 +1941,7 @@ JSON_COLUMNS = frozenset(
         "waiting_on", "sessions", "links", "user_fields", "details", "reasons", "data", "tool_input", "answers",
         "command", "permission", "once_rules", "asked_by", "earlier_call", "explanation", "before_fields", "closed_steps",
         "usage", "skills", "anchor", "new_options", "start_options", "closes", "chosen", "moved_steps", "core_links", "images",
-        "signin",
+        "signin", "files",
     }
 )
 
@@ -1895,6 +1982,13 @@ def connect(path: Path) -> sqlite3.Connection:
     timeout raises `sqlite3.OperationalError` and the request fails with a 503.
     The timeout is 30 s, so short writes still land when the host is swapping
     under heavy load.
+    `synchronous = NORMAL` lets most commits return without waiting for the disk: SQLite
+    flushes the log at checkpoints and when it starts reusing the log, instead of at every
+    commit, so only those commits still wait. A writer holds the lock through its commit, and a
+    flush can be slow, so every other write queued
+    behind it. A crash of Cockpit loses nothing; a power cut or kernel crash can lose the
+    commits since the last flush, however many, and never corrupts the database. A write
+    that takes access away uses `durable_transaction`.
     FastAPI opens, uses and closes a request's connection on different
     threadpool threads (one at a time), so the same-thread check is off.
     """
@@ -1904,6 +1998,7 @@ def connect(path: Path) -> sqlite3.Connection:
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 30000")
     except BaseException:
@@ -1933,10 +2028,27 @@ def transaction(conn: sqlite3.Connection) -> Generator[None]:
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield
+        conn.execute("COMMIT")
     except BaseException:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
-    conn.execute("COMMIT")
+
+
+@contextmanager
+def durable_transaction(conn: sqlite3.Connection) -> Generator[None]:
+    """A transaction whose commit waits for the disk, for a write that takes access away (a page's link or list, the
+    Mac's key): a power cut after the user saw it done must not bring the access back. Its own transaction, so it
+    refuses to run inside another one, whose commit would not wait."""
+    if conn.in_transaction:
+        raise RuntimeError("a durable transaction runs on its own, not inside another transaction")
+    ordinary = conn.execute("PRAGMA synchronous").fetchone()[0]
+    conn.execute("PRAGMA synchronous = FULL")
+    try:
+        with transaction(conn):
+            yield
+    finally:
+        conn.execute(f"PRAGMA synchronous = {int(ordinary)}")
 
 
 class MigrationError(Exception):

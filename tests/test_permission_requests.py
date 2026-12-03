@@ -1610,3 +1610,7 @@ def test_report_waits_through_a_restart_then_records_the_denial(world: World, mo
 def test_report_retries_within_its_hook_timeout() -> None:
     # The PermissionDenied hook runs with a 10 s timeout in the session's settings.
     assert cli.REPORT_RESTART_WAIT_SECONDS + cli.RESTART_POLL_SECONDS <= 10
+
+
+def test_the_permission_help_names_the_hooks_wait() -> None:
+    assert cli.ASK_WAIT_MINUTES * 60 == permissions.ASK_WAIT_SECONDS

@@ -130,7 +130,8 @@ def test_words_added_later_keep_the_model_name_out_of_the_title_limit(world: Wor
 def test_the_migration_finds_comparison_to_dos_made_before_it(tmp_path: Path) -> None:
     conn = db.connect(tmp_path / "old.db")
     try:
-        for number, script in enumerate(db.MIGRATIONS[:-1], start=1):
+        before = next(index for index, script in enumerate(db.MIGRATIONS) if "ADD COLUMN compared_on" in script)
+        for number, script in enumerate(db.MIGRATIONS[:before], start=1):
             conn.executescript(f"BEGIN; {script}; PRAGMA user_version = {number}; COMMIT;")
         now = "2026-11-24T10:00:00Z"
         rows = [(1, "Gemini 4 Neon · Make it faster", f"Make it faster\n\n{store.COMPARE_NOTE}\n\nKeep CSV"),

@@ -200,6 +200,10 @@ settings. Add these entries to the existing `hooks` object, preserving other hoo
 }
 ```
 
+When you pick another model for a Claude session's next message, Cockpit briefly adds a
+`PreModelSwitch` hook to that account's settings. The hook allows that one switch without
+Claude's confirmation question, and Cockpit removes it once the switch is done.
+
 Claude permission rules and generated explanations are specific to Claude. Codex,
 Gemini and Grok approval and question cards appear directly on Cockpit.
 

@@ -625,6 +625,48 @@ def test_a_message_that_waited_less_keeps_waiting(world: World, tmp_path: Path, 
     assert world.runner.calls == []
 
 
+def test_a_waiting_message_logs_when_it_starts_waiting_changes_reason_and_stops_waiting(
+    world: World, tmp_path: Path, monkeypatch, transcripts: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger=delivery.log.name)
+    stops_and_resumes(world, live("working", "busy", str(tmp_path)), monkeypatch)
+    waiting = send(world, {"session_id": SESSION_A})
+    for _ in range(3):
+        world.deliverer.send(waiting["id"])
+    end_turn(transcripts, ended=True)
+    world.cache.sessions = [replace(live("done", "busy", str(tmp_path), tempo="idle"), in_flight=["local_agent"])]
+    world.deliverer.send(waiting["id"])
+    world.deliverer.send(waiting["id"])
+    world.deliverer.restart(waiting["id"])
+    assert message(world, waiting["id"])["state"] == "sent"
+    assert [r.getMessage() for r in caplog.records if "wait" in r.getMessage()] == [
+        f"message(s) [{waiting['id']}] wait: session {SESSION_A[:8]} is in the middle of a turn",
+        f"message(s) [{waiting['id']}] wait: a subagent of session {SESSION_A[:8]} runs in the background",
+        f"message(s) [{waiting['id']}] stopped waiting: sent",
+    ]
+
+
+def test_a_waiting_message_dismissed_between_retries_logs_that_it_stopped_waiting(
+    world: World, tmp_path: Path, monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger=delivery.log.name)
+    stops_and_resumes(world, live("working", "busy", str(tmp_path)), monkeypatch)
+    waiting = send(world, {"session_id": SESSION_A})
+    world.deliverer.send(waiting["id"])
+    conn = db.connect(world.db_path)
+    try:
+        world.deliverer.end_settled_waits(conn)
+        store.dismiss_message(conn, waiting["id"], None, "user")
+        world.deliverer.end_settled_waits(conn)
+        world.deliverer.end_settled_waits(conn)
+    finally:
+        conn.close()
+    assert [r.getMessage() for r in caplog.records if "wait" in r.getMessage()] == [
+        f"message(s) [{waiting['id']}] wait: session {SESSION_A[:8]} is in the middle of a turn",
+        f"message(s) [{waiting['id']}] stopped waiting: failed",
+    ]
+
+
 def test_an_older_agent_message_does_not_block_an_overdue_user_prompt_to_codex(world: World) -> None:
     from cockpit.codex_agent import CodexAgent
     from tests.test_codex_agent import FakeRpc, finish
@@ -728,6 +770,39 @@ def test_restart_keeps_messages_that_wait_for_a_turn(world: World) -> None:
     assert message(world, waiting["id"])["state"] == "queued"
 
 
+def test_stopping_waits_for_a_poll_round_and_the_delivery_it_starts(world: World) -> None:
+    """A poll round under way when the stop began starts its deliveries after the wait for deliveries found none and
+    ended at once; the restart then cut them off and the next start failed their messages (SPEC MSG-5)."""
+    release, delivered = threading.Event(), []
+
+    def send() -> None:
+        time.sleep(0.2)
+        delivered.append("sent")
+
+    def poll_round() -> None:
+        release.wait(5)
+        world.deliverer.start("send", send)
+
+    poll = threading.Thread(target=poll_round, name="sweeper-wake")
+    poll.start()
+    threading.Timer(0.2, release.set).start()
+    assert world.deliverer.drain([poll], 5) == 0
+    assert delivered == ["sent"]
+
+
+def test_a_poll_still_running_when_the_wait_ends_is_an_error(world: World, caplog: pytest.LogCaptureFixture) -> None:
+    release = threading.Event()
+    poll = threading.Thread(target=release.wait, args=(5,), name="sweeper-wake")
+    poll.start()
+    try:
+        assert world.deliverer.drain([poll], 0.1) == 0
+    finally:
+        release.set()
+    assert [(r.levelno, r.message.split(";")[0]) for r in caplog.records if r.name == "cockpit.delivery"] == [
+        (logging.ERROR, "poll(s) sweeper-wake still ran after 0 s")
+    ]
+
+
 def test_stopping_waits_for_the_deliveries_under_way(world: World, monkeypatch) -> None:
     """Wait for counted delivery threads during shutdown, including command results whose send has not started."""
     world.cache.sessions = [live("working", "busy")]
@@ -739,26 +814,25 @@ def test_stopping_waits_for_the_deliveries_under_way(world: World, monkeypatch) 
     finally:
         conn.close()
     monkeypatch.setattr(world.deliverer, "_deliver", lambda message, text, restart, waited: delivery.Sent("resume", None, "resumed"))
-    monkeypatch.setattr(delivery, "DRAIN_SECONDS", 5)
     working, release, stopped = threading.Event(), threading.Event(), threading.Event()
+    cut: list[int] = []
 
     def run() -> None:  # a Run: its command first, then the result's send
         working.set()
         release.wait(5)
         world.deliverer.send(message_id)
 
-    def stop() -> None:  # the app starts and stops, as for a deploy's restart
-        with TestClient(world.client.app):
-            pass
+    def stop() -> None:  # the wait server.StopNoting runs as Cockpit stops, as for a deploy's restart
+        cut.append(world.deliverer.drain([], 5))
         stopped.set()
 
     world.deliverer.start("run", run)
     assert working.wait(5)
-    assert world.deliverer.drain(0.1) == 1  # still under way when the wait ran out
+    assert world.deliverer.drain([], 0.1) == 1  # still under way when the wait ran out
     threading.Thread(target=stop).start()
     assert not stopped.wait(0.5)
     release.set()
-    assert stopped.wait(5)
+    assert stopped.wait(5) and cut == [0]
     assert message(world, message_id)["state"] == "sent"
 
 
@@ -1062,6 +1136,49 @@ def test_a_model_save_that_never_lands_is_an_error(monkeypatch, claude_accounts,
     ]
 
 
+def test_the_model_switch_hook_is_there_only_while_cockpit_switches(claude_accounts) -> None:
+    personal, work = claude_accounts
+    personal.folder.mkdir(parents=True)
+    work.folder.mkdir(parents=True)
+    path = personal.folder / "settings.json"
+    theirs = {"PreModelSwitch": [{"hooks": [{"type": "command", "command": "their-hook"}]}], "Stop": []}
+    path.write_text(json.dumps({"model": "opus", "hooks": theirs}))
+    ours = {"hooks": [{"type": "command", "command": f"cockpit allow-model-switch {SESSION_A} claude-haiku-5-5", "timeout": 30}]}
+    with delivery.allowed_switch(path, SESSION_A, "claude-haiku-5-5"):
+        assert json.loads(path.read_text())["hooks"]["PreModelSwitch"] == [*theirs["PreModelSwitch"], ours]
+    assert json.loads(path.read_text()) == {"model": "opus", "hooks": theirs}
+    absent = work.folder / "settings.json"
+    with delivery.allowed_switch(absent, SESSION_A, "claude-haiku-5-5"):
+        assert json.loads(absent.read_text()) == {"hooks": {"PreModelSwitch": [ours]}}
+    assert json.loads(absent.read_text()) == {}
+
+
+def test_the_model_switch_hook_keeps_a_linked_settings_file_linked(claude_accounts) -> None:
+    personal, work = claude_accounts
+    personal.folder.mkdir(parents=True)
+    work.folder.mkdir(parents=True)
+    shared = personal.folder / "settings.json"
+    shared.write_text(json.dumps({"model": "opus"}))
+    linked = work.folder / "settings.json"
+    linked.symlink_to(shared)
+    with delivery.allowed_switch(linked, SESSION_A, "claude-haiku-5-5"):
+        assert "PreModelSwitch" in json.loads(shared.read_text())["hooks"]
+    assert linked.is_symlink() and json.loads(shared.read_text()) == {"model": "opus"}
+
+
+def test_a_model_switch_hook_someone_else_removed_is_an_error_not_a_failed_message(claude_accounts, caplog) -> None:
+    personal, _ = claude_accounts
+    personal.folder.mkdir(parents=True)
+    path = personal.folder / "settings.json"
+    path.write_text(json.dumps({"model": "opus"}))
+    with delivery.allowed_switch(path, SESSION_A, "claude-haiku-5-5"):
+        path.write_text(json.dumps({"model": "opus"}))
+    assert json.loads(path.read_text()) == {"model": "opus"}
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] == [
+        f"Cockpit's PreModelSwitch hook for session {SESSION_A} left {path.resolve()} before Cockpit removed it"
+    ]
+
+
 def test_resume_that_starts_a_copy_fails_loudly(world: World, tmp_path: Path) -> None:
     world.runner.output = (
         f"note: background session {SESSION_A[:8]} is open in another Claude Code process, so this started a copy"
@@ -1315,6 +1432,77 @@ def test_a_message_refuses_images_from_another_task_and_more_than_ten(world: Wor
     assert f"image {stranger} is on item {other['id']}, not on this message's task" in refused.text
     too_many = world.client.post("/api/messages", headers=world.user(), json={
         "text": "These", "target": {"item_id": item["id"], "session_id": SESSION_A}, "images": [stranger] * 11})
+    assert too_many.status_code == 400 and "at most 10 items" in too_many.text, too_many.text
+    conn = db.connect(world.db_path)
+    try:
+        assert conn.execute("SELECT count(*) FROM messages").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def add_zip(world: World, item_id: int, name: str) -> dict:
+    response = world.client.post(f"/api/items/{item_id}/files", params={"name": name}, content=b"PK\x03\x04data",
+                                 headers=world.user() | {"content-type": "application/zip"})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_files_sent_with_a_message_are_named_with_their_size_and_path(world: World) -> None:
+    item = put_item(world)
+    first, second = add_zip(world, item["id"], "build-logs.zip"), add_zip(world, item["id"], "notes.txt")
+    run_sql(world, "UPDATE item_files SET size = ? WHERE id = ?", (19_083_264, first["id"]))
+    response = world.client.post("/api/messages", headers=world.user(), json={
+        "text": "My build logs", "target": {"item_id": item["id"], "new_cwd": str(world.checkout)},
+        "files": [first["id"], second["id"]]})
+    assert response.status_code == 200, response.text
+    assert message(world, response.json()["id"])["files"] == [first["id"], second["id"]]
+    prompt = world.runner.calls[0][0][-1]
+    assert prompt.startswith(
+        "Message from Sam via Cockpit:\n\nMy build logs\n\n"
+        f"Sam sent these files with the message: build-logs.zip (18.2 MB), at {first['path']}; notes.txt (1 KB), at"
+        f" {second['path']}.\n")
+
+
+def test_a_hand_off_carries_files_and_take_back_hands_them_back(world: World) -> None:
+    item = put_item(world, sessions=[SESSION_A])
+    image, data = add_gif(world, item["id"]), add_zip(world, item["id"], "build-logs.zip")
+    step = put_step(world)["step"]
+    handed = world.client.post(f"/api/steps/{step['id']}/hand-off",
+                               json={"text": "Like this", "images": [image], "files": [data["id"]]}, headers=world.user())
+    assert handed.status_code == 200, handed.text
+    sent = message(world, handed.json()["id"])
+    assert (sent["images"], sent["files"]) == ([image], [data["id"]])
+    taken = world.client.post(f"/api/steps/{step['id']}/return", json={}, headers=world.user()).json()
+    assert (taken["unsent"], taken["unsent_images"], taken["unsent_files"]) == ("Like this", [image], [data])
+
+
+def test_more_words_for_a_to_do_carry_their_files_and_a_new_session_reads_them(world: World) -> None:
+    item = add_item(world, "Test list sharing")
+    data = add_zip(world, item["id"], "build-logs.zip")
+    run_sql(world, "UPDATE items SET sessions = ? WHERE id = ?", (f'["{SESSION_A}"]', item["id"]))
+    added = world.client.post(f"/api/items/{item['id']}/add-more",
+                              json={"text": "like this", "images": [], "files": [data["id"]]}, headers=world.user())
+    assert added.status_code == 200, added.text
+    assert message(world, added.json()["message"]["id"])["files"] == [data["id"]]
+    # A session that starts on the item reads every file on it.
+    conn = db.connect(world.db_path)
+    try:
+        lines = delivery._new_item_session(conn, item["id"])
+    finally:
+        conn.close()
+    assert f"Files on this item: build-logs.zip (1 KB), at {data['path']}." in lines
+
+
+def test_a_message_refuses_files_from_another_task_and_more_than_ten(world: World) -> None:
+    item = put_item(world, sessions=[SESSION_A])
+    other = put_item(world, key="note:other", title="Other task")
+    stranger = add_zip(world, other["id"], "build-logs.zip")["id"]
+    refused = world.client.post("/api/messages", headers=world.user(), json={
+        "text": "This one", "target": {"item_id": item["id"], "session_id": SESSION_A}, "files": [stranger]})
+    assert refused.status_code == 400, refused.text
+    assert f"file {stranger} is on item {other['id']}, not on this message's task" in refused.text
+    too_many = world.client.post("/api/messages", headers=world.user(), json={
+        "text": "These", "target": {"item_id": item["id"], "session_id": SESSION_A}, "files": [stranger] * 11})
     assert too_many.status_code == 400 and "at most 10 items" in too_many.text, too_many.text
     conn = db.connect(world.db_path)
     try:
@@ -1596,6 +1784,7 @@ def test_an_agent_message_while_the_session_listing_fails_is_refused_with_a_503(
     def broken(session_id):
         raise sessions.LookupFailed("Listing the work account's Claude sessions failed: timed out after 30 seconds")
 
+    world.cache.sessions = []
     world.deliverer.lookup = broken
     agent = TestClient(world.client.app, base_url=ORIGIN)
     response = agent.post("/api/messages", json={"text": "Rebased", "target": {"session_id": SESSION_A}},

@@ -26,8 +26,9 @@ const QUOTED_ID = /^\|\s*([A-Z]+-\d+)\s*\|/;
 const DOC = pageDoc(location.pathname);
 
 function pageDoc(path) {
-  // A skill's SKILL.md at /skills/<name>, each of its reference files at /skills/<name>/references/<file>.
-  const skill = path.match(/^\/skills\/([a-z0-9][a-z0-9-]*)(?:\/references\/([a-z0-9][a-z0-9-]*\.md))?\/?$/);
+  // A skill's SKILL.md at /skills/<name>, each of its reference files at /skills/<name>/references/<file>, where
+  // <file> may sit in a folder below references/, as pipelines/README.md does (spec.SKILL_FILE).
+  const skill = path.match(/^\/skills\/([a-z0-9][a-z0-9-]*)(?:\/references\/((?:[A-Za-z0-9][A-Za-z0-9-]*\/)*[A-Za-z0-9][A-Za-z0-9-]*\.md))?\/?$/);
   if (skill) {
     const [, name, file] = skill;
     return {

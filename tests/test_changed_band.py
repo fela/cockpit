@@ -18,7 +18,11 @@ NOTE = "The tests finished; the result is now at the top."
 
 
 def _ago(seconds: float) -> str:
-    return (datetime.now(UTC) - timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _before(datetime.now(UTC), seconds)
+
+
+def _before(moment: datetime, seconds: float) -> str:
+    return (moment - timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _read(world: World, step_id: int, start: str, end: str) -> None:
@@ -173,10 +177,12 @@ def test_a_rewrite_after_a_glance_shows_no_band(world: World) -> None:
 
 def test_the_band_says_how_long_the_user_read_the_card(world: World) -> None:
     item, card = _card(world)
-    # Two looks: 40 s and then 6 min, ending ten minutes ago.
-    stopped = _ago(600)
-    _read(world, card["id"], _ago(1200), _ago(1160))
-    _read(world, card["id"], _ago(960), stopped)
+    # Two looks: 40 s and then 6 min, ending ten minutes ago. One clock reading, so a second ticking between the
+    # stamps cannot make the total 399 or 401 s.
+    now = datetime.now(UTC)
+    stopped = _before(now, 600)
+    _read(world, card["id"], _before(now, 1200), _before(now, 1160))
+    _read(world, card["id"], _before(now, 960), stopped)
 
     assert _put_step(world, KEY, "review", "send the weekly reminder?", body="The tests pass.", changed=NOTE).status_code == 200
 

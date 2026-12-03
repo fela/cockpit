@@ -23,10 +23,12 @@ def test_child_publishes_the_same_usage_models_and_duplicate_accounting(tmp_path
     expected = spend.SpendIndex(tmp_path)
     expected.refresh(NOW)
     actual = spend.SpendIndex(tmp_path)
-    worker = spend_worker.start(actual)
+    worker = spend_worker.start(actual, tmp_path / "claude-use.pickle")
     try:
         assert worker.process.pid != os.getpid()
         wait_ready(actual)
+        # The page's next poll finds the sums, models and caches of the received usage already worked out.
+        assert actual._uses[0] == actual._model_calls[0] == actual._caches[0] == actual._version
         assert actual.per_session(NOW) == expected.per_session(NOW)
         assert actual.latest_models() == expected.latest_models()
         actual_summary = actual.summary(NOW.replace(hour=0))
@@ -44,7 +46,7 @@ def test_child_parser_warnings_reach_the_servers_log(tmp_path, caplog):
     path.write_text('{"type":"user","message":[\n')
     actual = spend.SpendIndex(tmp_path)
     with caplog.at_level(logging.WARNING):
-        worker = spend_worker.start(actual)
+        worker = spend_worker.start(actual, tmp_path / "claude-use.pickle")
         try:
             wait_ready(actual)
             assert "not one transcript entry" in caplog.text
@@ -55,7 +57,7 @@ def test_child_parser_warnings_reach_the_servers_log(tmp_path, caplog):
 def test_an_unexpected_child_exit_is_reported_and_keeps_the_received_usage(tmp_path, caplog):
     transcript(tmp_path, SESSION, [call("reply", 1, usage(fresh=1000, output=200))])
     actual = spend.SpendIndex(tmp_path)
-    worker = spend_worker.start(actual)
+    worker = spend_worker.start(actual, tmp_path / "claude-use.pickle")
     try:
         wait_ready(actual)
         before = actual.per_session(NOW)
@@ -67,3 +69,22 @@ def test_an_unexpected_child_exit_is_reported_and_keeps_the_received_usage(tmp_p
         assert actual.per_session(NOW) == before
     finally:
         worker.stop()
+
+
+def test_a_failed_precompute_is_logged_and_the_receiver_keeps_taking_usage(tmp_path, caplog, monkeypatch):
+    transcript(tmp_path, SESSION, [call("reply", 1, usage(fresh=1000, output=200))])
+    actual = spend.SpendIndex(tmp_path)
+
+    def fail() -> None:
+        raise ValueError("a held_at that is no timestamp")
+
+    monkeypatch.setattr(actual, "precompute", fail)
+    with caplog.at_level(logging.ERROR):
+        worker = spend_worker.start(actual, tmp_path / "claude-use.pickle")
+        try:
+            wait_ready(actual)
+            assert "ahead of its polls failed" in caplog.text
+            assert worker.thread.is_alive()
+            assert actual.per_session(NOW)[SESSION]["calls"] == 1
+        finally:
+            worker.stop()

@@ -7,7 +7,7 @@ import json
 import pytest
 
 from cockpit import cli, config, db, store, sweeper
-from tests.conftest import SESSION_A, World, make_session
+from tests.conftest import SESSION_A, SESSION_B, World, make_session
 from tests.test_api import agent_client, run_sql
 from tests.test_cli import route_cli_to
 
@@ -17,9 +17,9 @@ UNTRUSTED = (
 
 
 def gone_once_queued(world: World) -> None:
-    """SESSION_A is on this machine when a message to it is queued, and gone by the time it goes out."""
-    found = iter([make_session(SESSION_A, pid=None)])
-    world.deliverer.lookup = lambda session_id: next(found, None)
+    """SESSION_A is in the kept listing when a message to it is queued, and gone by the time it goes out."""
+    world.cache.sessions = [make_session(SESSION_A, pid=None)]
+    world.deliverer.lookup = lambda session_id: None
 
 
 def fail_two(world: World) -> tuple[dict, dict]:
@@ -71,6 +71,28 @@ def test_an_agent_s_message_to_a_session_not_on_this_machine_is_refused_and_name
         "/api/messages", json={"text": "CI is green", "target": {"session_id": SESSION_A}}, headers=world.agent("app-pr")
     )
     assert sent.status_code == 200
+
+
+def test_an_agent_s_message_to_a_session_in_the_kept_listing_skips_the_fresh_listing(world: World) -> None:
+    """The kept listing answers for a session it shows; an id it lacks still gets the fresh listing."""
+    asked: list[str] = []
+    has_session = world.deliverer.has_session
+
+    def checked(session_id: str) -> bool:
+        asked.append(session_id)
+        return has_session(session_id)
+
+    world.cache.sessions = [make_session(SESSION_A, pid=None)]
+    world.deliverer.lookup = lambda session_id: make_session(session_id, pid=None) if session_id == SESSION_B else None
+    world.deliverer.has_session = checked
+    agent = agent_client(world)
+    for session_id in (SESSION_A, SESSION_B):
+        sent = agent.post(
+            "/api/messages", json={"text": "CI is green", "target": {"session_id": session_id}},
+            headers=world.agent("app-pr"),
+        )
+        assert sent.status_code == 200
+    assert asked == [SESSION_B]
 
 
 def test_each_failed_message_says_what_failed_in_plain_words(world: World) -> None:

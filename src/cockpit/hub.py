@@ -234,6 +234,10 @@ def register_availability_reader(db_path: Path, reader: Hub) -> None:
     _availability_readers[str(db_path.resolve())] = reader
 
 
+def clear_availability_reader(db_path: Path) -> None:
+    _availability_readers.pop(str(db_path.resolve()), None)
+
+
 def reader_for(conn: sqlite3.Connection) -> Hub | None:
     """The hub reader the hub's part registered for this connection's database: None when the server was built
     without the hub's part, whatever the setup file says since."""
@@ -307,21 +311,25 @@ def model_capacity(conn: sqlite3.Connection, now: datetime) -> dict[str, dict[st
                 state, until = state_of(credential)
                 if credential.get("provider") != provider or state in ("disabled", "signed_out"):
                     continue
-                if state == "cooling":
-                    if until is not None and datetime.fromisoformat(until) <= now:
-                        routes.append(capacity.unknown())
-                        continue
-                    routes.append({"state": "limited", "resets_at": until, "remaining_percent": 0,
+                known = limits_now(credential, kept.get(limits_key(credential), {}), now.timestamp())
+                route = capacity.account(capacity.model_windows(model, list(known["windows"].values()),
+                                                                known["models"]), now)
+                if state == "cooling" and until is None:
+                    routes.append({"state": "limited", "resets_at": None, "remaining_percent": 0,
                                    "reason": "Account is temporarily unavailable"})
                     continue
-                held = next((each["until"] for each in held_models(credential) if each["model"] == model), None)
-                if held is not None and datetime.fromisoformat(held) > now:
-                    routes.append({"state": "limited", "resets_at": held, "remaining_percent": 0,
-                                   "reason": "Model is temporarily unavailable on this account"})
-                    continue
-                known = limits_now(credential, kept.get(limits_key(credential), {}), now.timestamp())
-                routes.append(capacity.account(capacity.model_windows(model, list(known["windows"].values()),
-                                                                     known["models"]), now))
+                hold_ends = [datetime.fromisoformat(each["retry_at"]) for each in credential.get("cooldowns") or []
+                             if each.get("retry_at") and (each.get("scope") != "model" or each.get("model_key") == model)]
+                if until is not None:
+                    hold_ends.append(datetime.fromisoformat(until))
+                hold_end = max(hold_ends, default=now)
+                if hold_end > now and (route["state"] != "limited"
+                                       or hold_end > datetime.fromisoformat(route["resets_at"])):
+                    route = {"state": "limited", "resets_at": hold_end.astimezone(UTC).isoformat(),
+                             "remaining_percent": 0, "reason": "Model is temporarily unavailable on this account"}
+                elif hold_end <= now and state == "cooling" and route["state"] != "limited":
+                    route = capacity.unknown()
+                routes.append(route)
             found[model] = capacity.combine(routes)
     return found
 

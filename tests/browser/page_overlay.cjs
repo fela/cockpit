@@ -49,7 +49,7 @@ const SHOTS = process.env.SHOTS_DIR || fs.mkdtempSync(path.join(os.tmpdir(), "co
 const OPTIONS = `<!doctype html><html><head><style>
 body{font:16px/1.5 system-ui;margin:24px}label{display:block;margin:6px 0}.card{border:1px solid #888;padding:8px;margin:6px 0;cursor:pointer}
 </style></head><body>
-<h1>Pick a launch plan</h1>
+<h1 id="top">Pick a launch plan</h1>
 <p>Three ways to ship the exports report.</p>
 <fieldset><legend>Plan</legend>
 <label><input type="radio" name="plan" value="a"> Plan A: ship now</label>
@@ -58,7 +58,7 @@ body{font:16px/1.5 system-ui;margin:24px}label{display:block;margin:6px 0}.card{
 <label><input type="checkbox" name="notify" value="yes" checked> Tell the team</label>
 <label>Report title <input type="text" name="title" value="Exports"></label>
 <label>Size <select name="size"><option value="s">Small</option><option value="l">Large</option></select></label>
-<p><a href="#extra">To the extras</a> <a href="#/runs">Runs</a> <a href="#">Home</a> <span id="screen">home</span></p>
+<p><a href="#extra">To the extras</a> <a href="#/runs">Runs</a> <a href="#">Home</a> <a href="#top">Start</a> <span id="screen">home</span></p>
 <div class="card" id="extra">Add the weekly chart</div>
 <script>addEventListener("hashchange", () => { document.getElementById("screen").textContent = location.hash || "home"; });
 document.getElementById("extra").addEventListener("click", () => cockpit.choose("extras", ["chart"], "Weekly chart"));</script>
@@ -280,6 +280,15 @@ async function main() {
       check(`${at}: a bare # link goes back to the first screen`, home === "home", home);
       const homed = await page.evaluate(() => history.length);
       check(`${at}: and adds no history entry`, homed === depth + 1, `${homed} entries, ${depth} before opening`);
+      // A `#top` link on a page with an element of that id changes the address too, so the page's own router sees
+      // it (regression check: it only scrolled, and the address stayed on #/runs).
+      await figure2.locator("a[href='#/runs']").click();
+      await waitFor(() => figure2.locator("#screen").textContent(), (words) => words === "#/runs");
+      await figure2.locator("a[href='#top']").click();
+      const top = await waitFor(() => figure2.locator("#screen").textContent(), (words) => words === "#top");
+      check(`${at}: a #top link with an element of that id changes the address`, top === "#top", top);
+      const topped = await page.evaluate(() => history.length);
+      check(`${at}: and adds no history entry`, topped === depth + 1, `${topped} entries, ${depth} before opening`);
       await figure2.locator("h1").click();
       // A page that handles an Escape itself keeps it: the layer stays open.
       await figure2.evaluate(() => document.addEventListener("keydown", (event) => event.preventDefault(), { once: true }));

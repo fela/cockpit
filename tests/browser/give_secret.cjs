@@ -111,7 +111,7 @@ async function main() {
     await box.waitFor();
     check("the box keeps its value after the pick", (await box.locator(".secret-value").inputValue()) === VALUE, "the value is gone");
 
-    // A GPU close of the card (close-gpu.js) paints the value field as the page shows it, masked, never its value
+    // Snap, the GPU close of the card (close-gpu.js), paints the value field as the page shows it, masked, never its value
     // (regression check): the close copies the card, the copy's field holds the value, and the painter draws its words.
     const gpu = await page.waitForFunction(() => window.GpuCloses.ready(), null, { timeout: 30000 }).then(() => true, () => false);
     if (gpu) {
@@ -119,10 +119,7 @@ async function main() {
         const words = [];
         const fillText = CanvasRenderingContext2D.prototype.fillText;
         CanvasRenderingContext2D.prototype.fillText = function (text, ...rest) { words.push(String(text)); return fillText.call(this, text, ...rest); };
-        const random = Math.random;
-        lastClose = null;
-        Math.random = () => (Object.keys(CLOSES).indexOf("burn") + 0.5) / Object.keys(CLOSES).length;
-        try { closeAnimation(el, null, false); } finally { Math.random = random; }
+        closeAnimation(el, null, false);
         await new Promise((resolve) => setTimeout(resolve, 600));
         CanvasRenderingContext2D.prototype.fillText = fillText;
         return { leaked: words.some((word) => word.includes(value)), masked: words.some((word) => /^•+$/.test(word)), count: words.length };
@@ -179,7 +176,8 @@ async function main() {
     const file = path.join(work, "secrets", "tasks-preview-key");
     const end = Date.now() + 5000;
     while (!fs.existsSync(file) && Date.now() < end) await sleep(100);
-    check("the file holds the value", fs.existsSync(file) && fs.readFileSync(file, "utf8") === VALUE, "missing or wrong");
+    check("the file holds the value encrypted", fs.existsSync(file) && fs.readFileSync(file, "utf8").startsWith("Encrypted by Cockpit")
+      && fs.readFileSync(file, "utf8").split("\n")[1].length > 40 && !fs.readFileSync(file, "utf8").includes(VALUE), "missing, or plain");
     check("the file is 0600", fs.existsSync(file) && (fs.statSync(file).mode & 0o777) === 0o600, fs.existsSync(file) ? (fs.statSync(file).mode & 0o777).toString(8) : "missing");
     check("the folder is 0700", (fs.statSync(path.dirname(file)).mode & 0o777) === 0o700, (fs.statSync(path.dirname(file)).mode & 0o777).toString(8));
     const stored = await page.evaluate(() => Object.keys(localStorage).map((k) => localStorage.getItem(k)).join("\n"));

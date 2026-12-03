@@ -933,7 +933,9 @@ def test_a_machine_without_a_hub_shows_none(world):
 def test_the_usage_page_gets_the_hubs_accounts_as_the_state_has_them(hub_world, fake_hub):
     world = hub_world
     fake_hub.credentials = [CODEX]
-    until(lambda: (read := hub_state(world, world.user()))["accounts"] and read["service"])
+    # The tightness reading is worked out in a thread of its own after the read; the two answers match once it is in.
+    until(lambda: (read := hub_state(world, world.user()))["accounts"] and read["service"]
+          and read["tightness"] is not None)
     assert world.client.get("/api/hub", headers=world.user()).json()["hub"] == hub_state(world, world.user())
 
 

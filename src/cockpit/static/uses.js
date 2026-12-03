@@ -102,16 +102,38 @@
     markSeen(control);
   }
 
-  function noteSeen() {
+  // The controls waiting to be looked at. A scan of a whole page is long, so it runs in slices of a few ms,
+  // which leave the page free to answer the user between them.
+  let toCheck = [];
+  let checking = false;
+
+  // `roots`: the parts of the page to scan, each with what it holds.
+  function noteSeen(roots) {
     // A Pages view loading ahead, hidden (pages.js): the user has seen none of its controls yet.
     if (window.cockpitHold) return;
+    for (const root of roots) {
+      if (!root.isConnected) continue;
+      if (root.matches?.(CONTROLS)) toCheck.push(root);
+      toCheck.push(...root.querySelectorAll(CONTROLS));
+    }
+    if (!checking && toCheck.length) { checking = true; setTimeout(checkSome, 0); }
+  }
+  const noteAllSeen = () => noteSeen([document]);
+
+  function checkSome() {
     const day = new Date().toISOString().slice(0, 10);
     if (day !== seenDay) { seenDay = day; seenToday.clear(); }
-    for (const el of document.querySelectorAll(CONTROLS)) {
+    const until = performance.now() + 8;
+    let done = 0;
+    while (done < toCheck.length && performance.now() < until) {
+      const el = toCheck[done++];
       // A page loading ahead, laid out but hidden and inert (page-overlay.js), shows the user nothing.
-      if (!el.getClientRects().length || el.closest("[inert]")) continue;
+      if (window.cockpitHold || !el.isConnected || !el.getClientRects().length || el.closest("[inert]")) continue;
       markSeen(nameOf(el).control);
     }
+    toCheck = toCheck.slice(done);
+    if (toCheck.length) setTimeout(checkSome, 0);
+    else checking = false;
   }
 
   // The batch on its way: sent again, under the same id, until Cockpit answers, which counts it once.
@@ -218,14 +240,31 @@
     shown = null;
   });
 
-  // Menus and dialogs come and go between the minute's scans, so a change to the page, or a menu that
-  // opens, scans it soon after.
+  // Menus and dialogs come and go between the minute's scans, so what a change to the page adds, or a menu that
+  // opens, is scanned soon after. Only that part is scanned: the page changes on every poll (the usage line), and a
+  // scan of all of it is long. A clock ticking each second only swaps text, and a redraw sets `hidden` again
+  // to the value it had; neither shows a new control.
+  const changed = new Set();
   let scanSoon = null;
-  new MutationObserver(() => {
-    if (!scanSoon) scanSoon = setTimeout(() => { scanSoon = null; noteSeen(); }, 500);
-  }).observe(document.body, { childList: true, subtree: true, attributeFilter: ["open", "hidden"] });
-  setInterval(noteSeen, SEEN_MS);
-  setTimeout(noteSeen, 5e3);
+  new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.type === "attributes") {
+        if (record.oldValue !== record.target.getAttribute(record.attributeName)) changed.add(record.target);
+      } else for (const node of record.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) changed.add(node);
+    }
+    if (scanSoon || !changed.size) return;
+    scanSoon = setTimeout(() => {
+      scanSoon = null;
+      const roots = [...changed];
+      changed.clear();
+      noteSeen(roots);
+    }, 500);
+  }).observe(document.body, { childList: true, subtree: true, attributeFilter: ["open", "hidden"], attributeOldValue: true });
+  // A class or a held view can reveal controls without adding them (the reply's other ways to send, the phone's
+  // list screen, a Pages view loaded ahead); the script that reveals them names the parts shown.
+  document.addEventListener("cockpit:shown", (event) => noteSeen(event.detail));
+  setInterval(noteAllSeen, SEEN_MS);
+  setTimeout(noteAllSeen, 5e3);
   setInterval(send, SEND_MS);
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") send(); });
 })();

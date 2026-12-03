@@ -23,12 +23,15 @@ import json
 import logging
 import os
 import re
+import shlex
 import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, replace
+from concurrent.futures import Future
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -111,7 +114,6 @@ class Session:
     cwd: str
     detail: str  # the session's own one-line summary of what it is doing
     needs: str  # what it is blocked on, when blocked
-    intent: str  # the prompt it started with
     updated_at: str  # ISO time of the last state change
     links: list[dict[str, str]]  # PRs and other children it linked
     # The effort its options say (`--effort` in the job file's respawnFlags): a resume starts it at this one, and
@@ -126,6 +128,9 @@ class Session:
     # When Cockpit took the finished session off `claude agents` (removals.py); empty for a listed one. Cockpit lists
     # it on as it was, stopped, and a message resumes it with the options it had.
     removed_at: str = ""
+    # The commands its Bash tool left running in the background (local_bash in in_flight), each as {command,
+    # started_at}; read from its process's children on Linux (running_commands), empty elsewhere.
+    commands: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def alive(self) -> bool:
@@ -232,6 +237,28 @@ def _assistant_text(entry: Any) -> tuple[str, str]:
     return _text(entry["message"].get("id")), text
 
 
+def _transcript_files() -> list[Path]:
+    """Every PROJECTS_DIR/*/*.jsonl, as its glob finds them faster; both the session cache and each page build
+    search them."""
+    files = []
+    try:
+        projects = list(os.scandir(PROJECTS_DIR))
+    except FileNotFoundError:
+        return files  # Claude has not run on this machine yet.
+    for project in projects:
+        try:
+            if not project.is_dir():
+                continue
+            with os.scandir(project.path) as entries:
+                files.extend(Path(entry.path) for entry in entries if entry.name.endswith(".jsonl"))
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # Claude can remove or replace a project folder during the search.
+        except PermissionError:
+            # The glob skipped an unreadable folder too; one such folder must leave the other sessions listed.
+            log.error("Cannot read the transcript folder %s", project.path, exc_info=True)
+    return files
+
+
 # The last listing of PROJECTS_DIR's transcripts: the folder listed, when (time.monotonic()), and each session's
 # transcripts by session id.
 _transcripts: tuple[Path, float, dict[str, list[Path]]] = (PROJECTS_DIR, float("-inf"), {})
@@ -245,7 +272,7 @@ def _listing(max_age: float) -> dict[str, list[Path]]:
         folder, listed_at, found = _transcripts
         if folder != PROJECTS_DIR or time.monotonic() - listed_at >= max_age:
             listed_at, found = time.monotonic(), {}
-            for path in PROJECTS_DIR.glob("*/*.jsonl"):
+            for path in _transcript_files():
                 found.setdefault(path.stem, []).append(path)
             _transcripts = (PROJECTS_DIR, listed_at, found)
         return found
@@ -283,6 +310,31 @@ def _tail_entries(session_id: str, size: int) -> list[Any]:
     return [] if newest is None else _read_tail(newest[0], size) or []
 
 
+# _tail_answer's answers by (derive, session id): (transcript, its size, its modification time in ns, answer). Every
+# sweeper poll asks each listed session's last message and login stop, and a transcript unchanged since the last poll
+# gives the same answer; decoding its tail again would repeat work for nothing.
+_tail_answers: dict[tuple[Callable[[list[Any]], Any], str], tuple[str, int, int, Any]] = {}
+
+
+def _tail_answer(session_id: str, size: int, derive: Callable[[list[Any]], Any]) -> Any:
+    """`derive` of the entries in the last `size` bytes of the session's transcript, newest first ([] without one),
+    kept until the transcript changes. A failed read (_read_tail logged it) is not kept, so the next ask reads again."""
+    newest = _newest_transcript(session_id, TRANSCRIPTS_SECONDS)
+    if newest is None:
+        return derive([])
+    path, stat = newest
+    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    kept = _tail_answers.get((derive, session_id))
+    if kept is not None and kept[:3] == key:
+        return kept[3]
+    entries = _read_tail(path, size)
+    if entries is None:
+        return derive([])
+    answer = derive(entries)
+    _tail_answers[(derive, session_id)] = (*key, answer)
+    return answer
+
+
 def _read_tail(path: Path, size: int) -> list[Any] | None:
     """The entries in the last `size` bytes of the transcript at `path`, newest first; None when it cannot be read."""
     try:
@@ -304,10 +356,14 @@ def _read_tail(path: Path, size: int) -> list[Any] | None:
 
 def last_message(session_id: str) -> str:
     """The session's last assistant message (Markdown), whole, from the end of its transcript, or ''."""
+    return _tail_answer(session_id, TRANSCRIPT_TAIL_BYTES, _last_message_in)
+
+
+def _last_message_in(entries: list[Any]) -> str:
     # One message can span several entries that share its id, one per content block.
     parts: list[str] = []
     message_id = None
-    for entry in _tail_entries(session_id, TRANSCRIPT_TAIL_BYTES):
+    for entry in entries:
         entry_id, text = _assistant_text(entry)
         if message_id is not None and entry_id != message_id:
             break
@@ -432,11 +488,16 @@ def prefixed(author: str, text: str) -> str:
 def _delivered(text: str, sent: str) -> bool:
     """Whether a prompt holds `sent` as one whole message: at the prompt's start or after the previous message of
     a batch (delivery.compose_batch), and followed by nothing, by the next message, or by what delivery adds after
-    the words (compose's context, reply and images lines, a stop's notice). A longer message that begins with the
+    the words (compose's context, reply, images and files lines, a stop's notice). A longer message that begins with the
     same words, or one that quotes them, does not count."""
+    attachments = tuple(
+        f"\n\n{sender} sent {kind} with the message: "
+        for sender in (user_name(), "The sender")
+        for kind in ("this image", "these images", "this file", "these files")
+    )
     after = (
         COCKPIT_BATCH_SEPARATOR, "\n\n---\nCockpit context: ", "\n\nTo reply, run `cockpit send ",
-        f"\n\n{user_name()} sent th", "\n\nCockpit stopped this session ",
+        "\n\nCockpit stopped this session ", *attachments,
     )
     start = text.find(sent)
     while start != -1:
@@ -595,22 +656,55 @@ SESSION_LOG_PARTS = 60
 SESSION_LOG_TEXT_MAX = 12000
 SESSION_LOG_RESULT_MAX = 1500
 
+# session_log's answer for each session: (transcript, its size, its modification time in ns, parts, total). The
+# sidebar asks it every few seconds, and a paused session's transcript does not change between asks. Each answer can
+# be large, so only the SESSION_LOGS_KEPT most recently viewed sessions keep theirs.
+SESSION_LOGS_KEPT = 32
+_session_logs: OrderedDict[str, tuple[str, int, int, list[dict[str, Any]], int]] = OrderedDict()
+_session_logs_lock = threading.Lock()
+
 
 def session_log(session_id: str) -> dict[str, Any]:
     """The end of the session's conversation as a classic session view shows it, oldest first: `parts`, each
     {at, kind, text}, where kind is `instruction` (with `author`, as in _instruction), `says` (the session's words,
     Markdown) or `call` (with its `id`, `tool_name`, `title`, its `result` and whether it was an `error`), and `total`, the parts
     read. The read widens from the transcript's end until it holds SESSION_LOG_PARTS parts."""
+    newest = _newest_transcript(session_id, TRANSCRIPTS_SECONDS)
+    if newest is None:
+        with _session_logs_lock:
+            _session_logs.pop(session_id, None)
+        return {"parts": [], "total": 0}
+    path, stat = newest
+    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    with _session_logs_lock:
+        kept = _session_logs.get(session_id)
+        if kept is not None and kept[:3] == key:
+            _session_logs.move_to_end(session_id)
+            return {"parts": kept[3], "total": kept[4]}
     size = TRANSCRIPT_TAIL_BYTES
+    entries = _read_tail(path, size)
+    # A failed read (_read_tail logged it) shows what the other reads found, and is not kept, so the next ask reads again.
+    read_all = entries is not None
+    entries = entries or []
     while True:
-        entries = _tail_entries(session_id, size)
         parts = _log_parts(entries)
         if len(parts) >= SESSION_LOG_PARTS or size >= INSTRUCTION_SEARCH_BYTES:
-            return {"parts": parts[-SESSION_LOG_PARTS:], "total": len(parts)}
-        widened = _tail_entries(session_id, size * 4)
+            break
+        widened = _read_tail(path, size * 4)
+        if widened is None:
+            read_all = False
+            break
         if len(widened) == len(entries):
-            return {"parts": parts, "total": len(parts)}
+            break
+        entries = widened
         size *= 4
+    if read_all:
+        with _session_logs_lock:
+            _session_logs[session_id] = (*key, parts[-SESSION_LOG_PARTS:], len(parts))
+            _session_logs.move_to_end(session_id)
+            while len(_session_logs) > SESSION_LOGS_KEPT:
+                _session_logs.popitem(last=False)
+    return {"parts": parts[-SESSION_LOG_PARTS:], "total": len(parts)}
 
 
 def _log_parts(entries: list[Any]) -> list[dict[str, Any]]:
@@ -881,7 +975,7 @@ def transcript_usages(session_ids: list[str]) -> dict[str, Usage]:
     """Read a listing's usage with one transcript search, including sessions without a transcript."""
     found: dict[str, list[tuple[Path, os.stat_result]]] = {session_id: [] for session_id in session_ids}
     if found:
-        for path in PROJECTS_DIR.glob("*/*.jsonl"):
+        for path in _transcript_files():
             if path.stem not in found:
                 continue
             try:
@@ -1005,7 +1099,11 @@ def login_stop(session_id: str) -> datetime | None:
     API server, such as "Please run /login · API Error: 401 {"error":"Invalid API key"}", carries the same
     mark; a new sign-in cannot fix it, so it is no login stop.
     """
-    for entry in _tail_entries(session_id, LOGIN_STOP_TAIL_BYTES):
+    return _tail_answer(session_id, LOGIN_STOP_TAIL_BYTES, _login_stop_in)
+
+
+def _login_stop_in(entries: list[Any]) -> datetime | None:
+    for entry in entries:
         if isinstance(entry, dict) and entry.get("type") == "assistant":
             if entry.get("error") != "authentication_failed" or "Login expired" not in _assistant_text(entry)[1]:
                 return None
@@ -1130,6 +1228,49 @@ def _in_flight(value: Any) -> list[str]:
     return [kind for kind in kinds if isinstance(kind, str)] if isinstance(kinds, list) else []
 
 
+# The marker in a background Bash tool's wrapper (`bash -c 'source …/shell-snapshots/… && eval '<command>' < /dev/null
+# && pwd -P >| …'`) after which its command starts, shell-quoted.
+COMMAND_EVAL = " && eval "
+
+
+def one_line(text: str, chars: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= chars else text[: chars - 1].rstrip() + "…"
+
+
+def running_commands(pid: int) -> list[dict[str, str]]:
+    """The commands session process `pid`'s Bash tool runs now, oldest first, each as {command, started_at}. Claude
+    Code starts each in a `bash -c` wrapper that sources its shell snapshot; the session's other children (MCP
+    servers, hooks) are left out. Empty off Linux, where there is no /proc to read, and once the process ended."""
+    if sys.platform != "linux":
+        return []
+    try:
+        children = " ".join(path.read_text() for path in Path(f"/proc/{pid}/task").glob("*/children")).split()
+    except (FileNotFoundError, ProcessLookupError):
+        return []  # the session's process ended while being read
+    boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines() if line.startswith("btime "))
+    found = []
+    for child in children:
+        try:
+            argv = Path(f"/proc/{child}/cmdline").read_bytes().decode(errors="replace").split("\0")
+            ticks = int(Path(f"/proc/{child}/stat").read_text().rsplit(") ", 1)[1].split()[19])
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # the command ended while being read
+        script = argv[2] if len(argv) > 2 and argv[1] == "-c" else ""
+        if "/shell-snapshots/" not in script or COMMAND_EVAL not in script:
+            continue
+        try:
+            command = shlex.split(script.split(COMMAND_EVAL, 1)[1])[0]
+        except (ValueError, IndexError) as exc:
+            log.error("could not read the background command of process %s (session process %s): %s", child, pid, exc)
+            continue
+        found.append((boot + ticks / os.sysconf("SC_CLK_TCK"), command))
+    return [
+        {"command": command, "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started))}
+        for started, command in sorted(found)
+    ]
+
+
 def _effort(flags: Any) -> str:
     if not isinstance(flags, list) or "--effort" not in flags[:-1]:
         return ""
@@ -1219,6 +1360,7 @@ def _session(account: Account, row: dict[str, Any], warnings: list[str]) -> Sess
         time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started_ms / 1000)) if isinstance(started_ms, int) else ""
     )
     pid = row.get("pid")
+    in_flight = _in_flight(job.get("inFlight"))
     return Session(
         id=short_id,
         session_id=_text(row.get("sessionId")),
@@ -1228,31 +1370,92 @@ def _session(account: Account, row: dict[str, Any], warnings: list[str]) -> Sess
         status=_text(row.get("status")),
         tempo=_text(job.get("tempo")),
         job_state=_text(job.get("state")),
-        in_flight=_in_flight(job.get("inFlight")),
+        in_flight=in_flight,
         cwd=_text(row.get("cwd")),
         detail=_text(job.get("detail")),
         needs=_text(job.get("needs")),
-        intent=_text(job.get("intent")),
         updated_at=_text(job.get("updatedAt")) or started,
         links=_links(job.get("children")),
         effort=_effort(job.get("respawnFlags")),
         version=running_version(pid) if isinstance(pid, int) else "",
         account=account.name,
+        commands=running_commands(pid) if isinstance(pid, int) and "local_bash" in in_flight else [],
     )
+
+
+class SharedRun:
+    """Callers that ask at once share one run of `run`: each gets the outcome of a run that started after it asked,
+    so the answer is as fresh as a run of its own. A caller arriving during a run joins the next one.
+    Each `claude agents` listing starts the whole Claude binary, which costs processor time and memory, and
+    delivery's lookups poll it from several threads at once (SPEC BG-43)."""
+
+    def __init__(self, run: Callable[[], subprocess.CompletedProcess[str]]) -> None:
+        self._run = run
+        self._cond = threading.Condition()
+        self._running = False
+        self._next: Future[subprocess.CompletedProcess[str]] | None = None  # the run callers join, not yet started
+
+    def __call__(self) -> subprocess.CompletedProcess[str]:
+        starter = False
+        try:
+            with self._cond:
+                if self._next is None:
+                    self._next = Future()
+                mine = self._next
+                while self._running and not mine.done():
+                    self._cond.wait()
+                # A run left unstarted, as by an interrupted starter, is started by the next caller that joined it.
+                if not mine.done():
+                    starter = True
+                    self._running = True
+                    if self._next is mine:
+                        self._next = None
+            if starter:
+                try:
+                    result = self._run()
+                except BaseException as exc:  # noqa: BLE001 - every caller sharing the run gets its failure
+                    mine.set_exception(exc)
+                else:
+                    mine.set_result(result)
+        finally:
+            if starter:
+                with self._cond:
+                    self._running = False
+                    self._cond.notify_all()
+        return mine.result()
+
+
+AGENTS_OUTPUT_CHARS = 500
+_agents_runs: dict[Account, SharedRun] = {}
+_agents_lock = threading.Lock()
+
+
+def _agents_run(account: Account) -> SharedRun:
+    with _agents_lock:
+        if account not in _agents_runs:
+            _agents_runs[account] = SharedRun(lambda: subprocess.run(
+                claude_command(account, ["claude", "agents", "--json", "--all"]),
+                capture_output=True, text=True, timeout=30, check=False,
+            ))
+        return _agents_runs[account]
 
 
 def list_account(account: Account, warnings: list[str]) -> list[Session]:
     """The sessions in one account's `claude agents` list; problems with individual job files are appended to
     `warnings`."""
-    result = subprocess.run(
-        claude_command(account, ["claude", "agents", "--json", "--all"]),
-        capture_output=True, text=True, timeout=30, check=False,
-    )
+    if not account.claude_default and not account.folder.is_dir():
+        # Claude Code creates a missing CLAUDE_CONFIG_DIR, which leaves an empty account folder that Cockpit warns about.
+        raise FileNotFoundError(f"the {account.name} account's folder {account.folder} does not exist")
+    result = _agents_run(account)()
     if result.returncode != 0:
-        # systemd-run says here when it cannot find `claude`, as in a shell without the user's login PATH.
+        # systemd-run says here when it cannot find `claude`, as in a shell without the user's login PATH. The error
+        # becomes a page warning, whose text is a draft key with a length limit, so a long output keeps its end only.
+        output = result.stderr.strip()
+        if len(output) > AGENTS_OUTPUT_CHARS:
+            output = f"(its last {AGENTS_OUTPUT_CHARS} characters) …{output[-AGENTS_OUTPUT_CHARS:]}"
         raise subprocess.SubprocessError(
             f"`claude agents --json --all` exited with code {result.returncode}"
-            f"{'' if account.default else f' on the {account.name} account'}. Its output: {result.stderr.strip() or 'none'}"
+            f"{'' if account.default else f' on the {account.name} account'}. Its output: {output or 'none'}"
         )
     rows = json.loads(result.stdout)
     if not isinstance(rows, list):
@@ -1357,8 +1560,20 @@ def running(listed: list[Session]) -> dict[str, int]:
     return counts
 
 
+def from_fields(row: dict[str, Any]) -> Session:
+    """A session from `fields` written by any release: removal records and a Codex worker still on the release
+    before carry the dropped `intent`."""
+    return Session(**{name: value for name, value in row.items() if name != "intent"})
+
+
+def fields(session: Session) -> dict[str, Any]:
+    """The session's fields without `commands`, whose whole command lines only Waiting's hover shows (store.work_group).
+    A removal record holds these, so the release before `commands` still reads it with Session(**fields)."""
+    return {name: value for name, value in asdict(session).items() if name != "commands"}
+
+
 def as_dict(session: Session) -> dict[str, Any]:
-    return asdict(session) | {
+    return fields(session) | {
         "alive": session.alive, "working_now": session.working_now, "waits_on_dialog": session.waits_on_dialog,
         "busy_with": session.busy_with,
     }

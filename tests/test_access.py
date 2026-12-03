@@ -180,3 +180,11 @@ def test_security_headers(world: World) -> None:
     response = world.client.get("/api/state")
     assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_non_ascii_bearer_credentials_are_rejected_normally(world: World) -> None:
+    with TestClient(world.client.app, base_url=ORIGIN) as client:
+        for value in [b"Bearer caf\xe9", b"Bearer \xff", b"Bearer wrong-token"]:
+            response = client.get("/api/state", headers={"authorization": value})
+            assert response.status_code == 401
+        assert client.get("/api/state", headers={"authorization": f"Bearer {TOKEN}"}).status_code == 200

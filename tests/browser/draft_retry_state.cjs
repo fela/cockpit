@@ -13,7 +13,7 @@ const original = JSON.stringify("Before the clear");
 const replacement = JSON.stringify("Replacement words");
 
 function makeTab(responses) {
-  const timers = new Map(), requests = [], errors = [];
+  const timers = new Map(), requests = [], errors = [], failures = [];
   let timerId = 0;
   const tab = vm.createContext({
     document: { addEventListener() {} },
@@ -33,17 +33,17 @@ function makeTab(responses) {
     jsonRequest: (_method, body) => ({ body: JSON.stringify(body) }),
     answerIsAway: (status) => status === 502,
     drainAnswer() {},
-    answerJson: (response) => response.json(),
+    answerJson: async (response) => (response.ok ? response.json() : response.json().catch(() => ({}))),
     fetch: async (_url, { body }) => {
       requests.push(JSON.parse(body));
       return responses.shift();
     },
-    logError: (_place, error) => errors.push(error.message),
+    logError: (_place, error) => { errors.push(error.message); failures.push(error); },
   });
   tab.window = tab;
   vm.runInContext(source, tab);
   return {
-    sync: tab.CockpitDraftSync, requests, errors,
+    sync: tab.CockpitDraftSync, requests, errors, failures,
     runTimer(delay) {
       assert.equal(timers.size, 1);
       const [id, timer] = timers.entries().next().value;
@@ -93,4 +93,21 @@ const synced = () => JSON.parse(storage.get("cockpit.drafts-synced"));
   assert.deepEqual(JSON.parse(storage.get("drafts")), []);
   assert.deepEqual([...first.errors, ...second.errors], []);
   console.log("pass: a late reply to an already settled clear cannot resurrect text cleared on another device");
+
+  // Cockpit restarting: the proxy answers 502 to the push and to its one retry. The error carries the status, so the
+  // server can take it for the restart's (CODE-2), and the drafts wait in this browser for the next state.
+  storage.clear();
+  const away = makeTab([new Response(null, { status: 502 }), new Response(null, { status: 502 })]);
+  away.sync.take({ at: 1, entries: { [entry]: [original, 1] } }, Date.now());
+  storage.set("drafts", JSON.stringify([["msg:step:1", JSON.parse(replacement)]]));
+  away.sync.changed();
+  const pushing = away.runTimer(800);
+  await new Promise((resolve) => setImmediate(resolve));
+  away.runTimer(2000);
+  await pushing;
+  assert.equal(away.requests.length, 2);
+  assert.equal(away.failures.length, 1);
+  assert.equal(away.failures[0].status, 502, String(away.errors[0]));
+  assert.equal(synced().unanswered.length, 1, "The push goes again after the next state");
+  console.log("pass: a push that meets Cockpit restarting carries the proxy's status for the restart filter");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

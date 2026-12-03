@@ -580,6 +580,31 @@ def test_an_agent_whose_open_files_are_refused_counts_by_its_resident_size(proc:
     assert (sum(t.mem_mb_s for t in agent), sum(t.swap_mb_s for t in agent)) == (180.0, 40.0)
 
 
+def test_an_agent_that_shuts_its_open_files_after_listing_them_counts_by_its_resident_size(
+    proc: FakeProc, caplog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A program that changes its user or turns non-dumpable between the listing of its open files and their reading
+    refuses the reading only."""
+    agent_tree(proc)
+    proc.programs[10].pss_kb, proc.programs[10].swap_kb = 4096, 1024
+    sampler = sampler_for(proc)
+
+    def refused(path: object) -> str:
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    with caplog.at_level(logging.DEBUG, logger=resources.log.name):
+        for at in (0, 20, 40, 60):
+            if at == 60:
+                (proc.root / "10" / "fd").mkdir()
+                (proc.root / "10" / "fd" / "3").symlink_to("/dev/null")
+                monkeypatch.setattr(resources.os, "readlink", refused)
+            proc.write()
+            sampler.sample(WALL + at, 1000 + at, {}, {})
+    assert not caplog.records and not sampler.failures
+    agent = [t for (_b, s, p), t in sampler.use.items() if p == "Claude agent"]
+    assert (sum(t.mem_mb_s for t in agent), sum(t.swap_mb_s for t in agent)) == (180.0, 40.0)
+
+
 def test_a_shut_program_that_runs_an_open_one_in_its_place_is_the_users_again(proc: FakeProc) -> None:
     if os.getuid() == 0:
         pytest.skip("root reads every file")

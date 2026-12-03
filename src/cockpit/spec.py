@@ -35,8 +35,10 @@ log = logging.getLogger(__name__)
 
 SPEC_FILE = "docs/SPEC.md"
 SKILL_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
-# A skill's file the page shows: its SKILL.md, or a Markdown file of its own in its references/ folder.
-SKILL_FILE = re.compile(r"SKILL\.md|references/[a-z0-9][a-z0-9-]*\.md")
+# A skill's file the page shows: its SKILL.md, or a Markdown file of its own in its references/ folder or a folder
+# below it, such as references/pipelines/README.md. Each part of the path starts with a letter or digit, so no part
+# is "..".
+SKILL_FILE = re.compile(r"SKILL\.md|references/(?:[A-Za-z0-9][A-Za-z0-9-]*/)*[A-Za-z0-9][A-Za-z0-9-]*\.md")
 REQUIREMENT_ID = re.compile(r"[A-Z]+-\d+")
 TABLE_SEPARATOR = re.compile(r"\|[\s:|-]+\|?")
 UNESCAPED_PIPE = re.compile(r"(?<!\\)\|")
@@ -76,16 +78,17 @@ def spec_doc(repo: Path, branch: str) -> Doc:
 
 
 def skill_doc(repo: Path, folder: str, branch: str, name: str, file: str) -> Doc:
-    """The file `file` of the user's skill `name`, "SKILL.md" or "references/<file>.md": the skill is a folder of
+    """The file `file` of the user's skill `name`, "SKILL.md" or "references/<path>.md": the skill is a folder of
     its own in `folder` of the skills checkout, synced on `branch`.
 
     Comments on SKILL.md keep the keys "skill:<name>:..."; those on a reference start "skill:<name>/<file>:".
     """
     if not SKILL_NAME.fullmatch(name) or not (repo / folder / name / "SKILL.md").is_file():
         raise store.NotFound(f"no skill named {name} in {repo / folder}")
-    if not SKILL_FILE.fullmatch(file) or not (repo / folder / name / file).is_file():
+    files = skill_files(repo, folder, name) if SKILL_FILE.fullmatch(file) else []
+    if file not in files:
         raise store.NotFound(f"the {name} skill has no file {file}")
-    links = render.DocLinks(posixpath.dirname(file), tuple((other, skill_page(name, other)) for other in skill_files(repo, folder, name)))
+    links = render.DocLinks(posixpath.dirname(file), tuple((other, skill_page(name, other)) for other in files))
     if file == "SKILL.md":
         return Doc(repo, f"{folder}/{name}/{file}", f"skill:{name}:", f"the {name} skill", name, branch, False, links)
     return Doc(
@@ -94,8 +97,16 @@ def skill_doc(repo: Path, folder: str, branch: str, name: str, file: str) -> Doc
 
 
 def skill_files(repo: Path, folder: str, name: str) -> list[str]:
-    """The files of skill `name` the page shows: "SKILL.md", then its references by name."""
-    found = (f"references/{path.name}" for path in sorted((repo / folder / name / "references").glob("*.md")) if path.is_file())
+    """The files of skill `name` the page shows: "SKILL.md", then its references, in its references/ folder and
+    the folders below it, by path. A reference that is a link to a file outside the references/ folder is left out,
+    and so is every reference when references/ is itself a link."""
+    skill = repo / folder / name
+    inside = skill.resolve() / "references"
+    found = (
+        path.relative_to(skill).as_posix()
+        for path in sorted((skill / "references").rglob("*.md"))
+        if path.is_file() and path.resolve().is_relative_to(inside)
+    )
     return ["SKILL.md", *(file for file in found if SKILL_FILE.fullmatch(file))]
 
 

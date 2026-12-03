@@ -83,6 +83,22 @@ def test_resuming_in_the_repeated_hour_keeps_a_completed_slot(world: World) -> N
         conn.close()
 
 
+@pytest.mark.parametrize("old, ran", [("America/Phoenix", datetime(2026, 3, 8, 9, 30, tzinfo=UTC)),
+                                      ("Pacific/Honolulu", datetime(2026, 3, 8, 12, 30, tzinfo=UTC))])
+def test_a_time_that_ran_before_a_move_stays_run_in_the_new_zones_skipped_hour(world: World, old: str,
+                                                                                ran: datetime) -> None:
+    # 02:30 Los Angeles does not exist on the 2026 spring-forward day; it ran as 02:30 in the old zone that day.
+    conn = db.connect(world.db_path)
+    body = weekly(world, every="daily", at="02:30")
+    body.pop("day")
+    schedules.put(conn, body, "agent:reviewer", world.settings.checkouts_dir, datetime(2026, 3, 7, 17, 0, tzinfo=UTC),
+                  ZoneInfo(old))
+    assert len(schedules.check_once(conn, world.settings.checkouts_dir, ran, ZoneInfo(old))) == 1
+    new = ZoneInfo("America/Los_Angeles")
+    assert schedules.check_once(conn, world.settings.checkouts_dir, datetime(2026, 3, 8, 12, 31, tzinfo=UTC), new) == []
+    assert len(schedules.check_once(conn, world.settings.checkouts_dir, datetime(2026, 3, 9, 9, 30, tzinfo=UTC), new)) == 1
+
+
 def test_a_new_schedule_waits_for_its_next_slot_then_starts_one_session(world: World) -> None:
     shown = put(world, weekly(world))
     assert shown["next_at"] == "2026-11-16T02:00:00Z"
@@ -118,6 +134,55 @@ def test_a_missed_check_starts_the_latest_slot_once_late(world: World) -> None:
     assert check(world, wednesday_noon + timedelta(hours=1)) == []
 
 
+def test_a_new_zone_starts_no_slot_that_ran_and_runs_the_next(world: World) -> None:
+    put(world, weekly(world))
+    assert len(check(world, MONDAY_RUN)) == 1
+    # The user moves 3 hours west: Monday 09:00 there is 3 hours later in UTC, but Monday 09:00 already ran.
+    west = ZoneInfo("Etc/GMT-4")
+    conn = db.connect(world.db_path)
+    assert schedules.check_once(conn, world.settings.checkouts_dir, MONDAY_RUN + timedelta(hours=3, minutes=8), west) == []
+    assert len(schedules.check_once(conn, world.settings.checkouts_dir, MONDAY_RUN + timedelta(days=7, hours=3), west)) == 1
+
+
+def test_a_new_zone_starts_no_slot_a_put_skipped(world: World) -> None:
+    put(world, weekly(world), MONDAY_RUN + timedelta(hours=1))
+    conn = db.connect(world.db_path)
+    west = ZoneInfo("Etc/GMT-4")
+    assert schedules.check_once(conn, world.settings.checkouts_dir, MONDAY_RUN + timedelta(hours=3, minutes=8), west) == []
+
+
+@pytest.mark.parametrize("change", ["resume", "daily"])
+def test_after_a_move_west_a_resume_or_new_timing_keeps_the_slot_that_ran(world: World, change: str) -> None:
+    put(world, weekly(world))
+    assert len(check(world, MONDAY_RUN)) == 1
+    # Monday 06:30 in the new zone, before its Monday 09:00 but after the old zone's Monday 09:00 ran.
+    west = ZoneInfo("Etc/GMT-4")
+    moved = MONDAY_RUN + timedelta(minutes=30)
+    conn = db.connect(world.db_path)
+    if change == "resume":
+        schedules.pause(conn, "app-review", True, moved, west)
+        schedules.pause(conn, "app-review", False, moved, west)
+        later = MONDAY_RUN + timedelta(days=7, hours=3)
+    else:
+        daily = weekly(world, every="daily", day=None)
+        schedules.put(conn, daily, "agent:reviewer", world.settings.checkouts_dir, moved, west)
+        later = MONDAY_RUN + timedelta(days=1, hours=3)
+    assert schedules.check_once(conn, world.settings.checkouts_dir, MONDAY_RUN + timedelta(hours=3, minutes=8), west) == []
+    assert len(schedules.check_once(conn, world.settings.checkouts_dir, later, west)) == 1
+
+
+def test_older_schedules_take_the_zone_in_effect_at_the_start(world: World) -> None:
+    put(world, weekly(world))
+    assert len(check(world, MONDAY_RUN)) == 1
+    conn = db.connect(world.db_path)
+    with db.transaction(conn):
+        conn.execute("UPDATE schedules SET last_zone = NULL")
+    schedules.fill_zones(conn, ZONE)
+    assert conn.execute("SELECT last_zone FROM schedules").fetchone()[0] == "Etc/GMT-7"
+    west = ZoneInfo("Etc/GMT-4")
+    assert schedules.check_once(conn, world.settings.checkouts_dir, MONDAY_RUN + timedelta(hours=3, minutes=8), west) == []
+
+
 def test_changing_the_prompt_keeps_the_slot_and_changing_the_time_moves_it(world: World) -> None:
     put(world, weekly(world))
     put(world, weekly(world, prompt="Review it all."), MONDAY_RUN + timedelta(hours=1))
@@ -133,10 +198,10 @@ def test_a_later_time_the_same_day_runs_on_its_own_item(world: World) -> None:
     assert len(check(world, MONDAY_RUN)) == 1
     put(world, weekly(world, at="15:00"), MONDAY_RUN + timedelta(hours=1))
     assert len(check(world, MONDAY_RUN + timedelta(hours=6))) == 1
-    first, second = messages(world)[-2:]
-    assert first["item_id"] != second["item_id"]
-    item = store.get_item(db.connect(world.db_path), second["item_id"])
-    assert item["key"] == "note:schedule-app-review-2026-11-16-1500"
+    assert [item["key"] for item in run_items(world)] == [
+        "note:schedule-app-review-2026-11-16-0900", "note:schedule-app-review-2026-11-16-1500",
+    ]
+    assert store.get_item(db.connect(world.db_path), messages(world)[-1]["item_id"])["key"].endswith("-1500")
 
 
 def test_a_paused_schedule_starts_nothing_and_resuming_skips_what_passed(world: World) -> None:
@@ -221,3 +286,61 @@ def test_the_last_run_shows_its_message_state(world: World) -> None:
         conn.execute("UPDATE messages SET state = 'failed', detail = 'Workspace not trusted' WHERE id = ?", (message_id,))
     run = schedules.get(conn, "app-review", MONDAY_RUN, ZONE)["last_run"]
     assert (run["message_id"], run["state"], run["failure"]) == (message_id, "failed", "the workspace was not trusted")
+
+
+def daily(world: World) -> dict:
+    return {key: value for key, value in weekly(world, every="daily").items() if key != "day"}
+
+
+def run_items(world: World) -> list[dict]:
+    """Every run's item, oldest first; a merge moves a run's message to the item that took it in."""
+    conn = db.connect(world.db_path)
+    rows = conn.execute("SELECT id FROM items WHERE key LIKE 'note:schedule-%' ORDER BY id").fetchall()
+    return [store.get_item(conn, row["id"]) for row in rows]
+
+
+def test_a_run_takes_in_the_earlier_runs_the_user_never_answered(world: World) -> None:
+    put(world, daily(world))
+    for day in range(3):
+        assert len(check(world, MONDAY_RUN + timedelta(days=day))) == 1
+    conn = db.connect(world.db_path)
+    first, second, third = run_items(world)
+    # Each run took in the one before it, so the latest holds all three; the merges archive the earlier ones.
+    assert store.get_item(conn, first["id"])["merged_into"] == second["id"]
+    assert store.get_item(conn, second["id"])["merged_into"] == third["id"]
+    assert store.get_item(conn, third["id"])["archived"] == 0
+    text = messages(world)[-1]["text"]
+    assert f"never answered the earlier runs App review 17 Nov (item {second['id']})" in text
+    assert text.endswith("Review this week's changes.")
+    assert "never answered" not in messages(world)[0]["text"]
+    # The second run made no card, so the first run's ask lives on only in the second: the third run names both.
+    assert f"They had taken in App review 16 Nov (item {first['id']})" in text
+    assert "taken in" not in messages(world)[1]["text"]
+
+
+def test_a_run_leaves_earlier_runs_the_user_answered_or_finished(world: World) -> None:
+    put(world, daily(world))
+    assert len(check(world, MONDAY_RUN)) == 1
+    conn = db.connect(world.db_path)
+    answered = run_items(world)[-1]
+    target = {"item_id": answered["id"], "new_cwd": str(world.checkout)}
+    store.create_message(conn, "user", "Looks fine, keep going.", target, world.settings.checkouts_dir)
+    assert len(check(world, MONDAY_RUN + timedelta(days=1))) == 1
+    finished = run_items(world)[-1]
+    with db.transaction(conn):
+        conn.execute("UPDATE items SET stage = 'done' WHERE id = ?", (finished["id"],))
+    assert len(check(world, MONDAY_RUN + timedelta(days=2))) == 1
+    for item in (answered, finished):
+        assert store.get_item(conn, item["id"])["merged_into"] is None
+    assert "never answered" not in messages(world)[-1]["text"]
+
+
+def test_a_run_matches_only_its_own_schedules_runs(world: World) -> None:
+    put(world, daily(world))
+    put(world, daily(world) | {"name": "app-review-2", "title": "Other review"})
+    assert len(check(world, MONDAY_RUN)) == 2
+    put(world, daily(world) | {"at": "10:00"}, MONDAY_RUN + timedelta(minutes=1))
+    assert len(check(world, MONDAY_RUN + timedelta(hours=1))) == 1
+    conn = db.connect(world.db_path)
+    other = next(item for item in run_items(world) if item["key"].startswith("note:schedule-app-review-2-"))
+    assert store.get_item(conn, other["id"])["merged_into"] is None

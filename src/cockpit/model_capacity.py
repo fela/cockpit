@@ -88,6 +88,10 @@ def for_session(observed: sessions.Usage | None, model: str | None, provider: st
         if stop.cooldown_stops and at + timedelta(minutes=10 * 2 ** (stop.cooldown_stops - 1)) <= now:
             return found
         if at >= now - timedelta(days=7) and (stop.resets is None or stop.resets > now):
+            if found["state"] == "limited" and found["resets_at"] is not None:
+                reset = datetime.fromisoformat(found["resets_at"])
+                if reset > now and (stop.resets is None or reset >= stop.resets):
+                    return found
             return {"state": "limited", "resets_at": stop.resets.isoformat() if stop.resets else None,
                     "remaining_percent": 0, "reason": "This session stopped on the model's usage limit"}
     return found

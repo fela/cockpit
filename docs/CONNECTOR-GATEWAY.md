@@ -30,14 +30,22 @@ of a provider's `readOnlyHint`. A write token grants connector operations only; 
 local CLI action on the server.
 
 `cockpit__connector_status` reports the caller's actual `read` or `read_write` mode, provider availability,
-sign-in state and safe errors, including before service sign-in. A failed provider is logged at error
-level and does not hide healthy providers. Catalog checks run concurrently with a 15-second deadline per
-provider. A tool call has a 60-second deadline, including credential acquisition.
+sign-in state and safe errors, including before service sign-in. A failed provider is logged at error level
+and does not hide healthy providers. Catalog checks run concurrently, with a 15-second deadline on each
+provider's upstream list lookup, and the status tool loads every provider's list live. For `tools/list`, the
+gateway keeps each provider's published tool list for 10 minutes. It reloads the list sooner after a sign-in,
+sign-out or shared Claude token change, once a shared token is due for renewal, or within 60 seconds of expiry
+for a grant without a refresh token. Every list still filters it by the client's current role. A kept list can
+outlive a provider outage or a revocation made at the provider until its 10 minutes run out; the status tool
+reports such a failure at once. A tool call always fetches the provider's current list and schema before it
+runs, and is refused with "Connector no longer lists this tool" when that successful lookup omits the tool. It
+has a 60-second deadline, including credential acquisition.
 
-The gateway sends a tool call once and refuses tool-call redirects. If a write loses its result, times
-out or cannot record completion, it reports **may have happened** and logs the unknown outcome. Inspect
-the service before retrying. The gateway keeps no duplicate-request ledger: a client resubmitting a
-write is a new call and can repeat its effect. Service error results can also follow a partial change.
+The gateway sends a tool call once and refuses tool-call redirects. If a write loses its result, times out or
+cannot record completion, it reports **may have happened** and logs the unknown outcome. A client that
+disconnected before the outcome receives no response; the log and audit record it. Inspect the service before
+retrying. The gateway keeps no duplicate-request ledger: a client resubmitting a write is a new call and can
+repeat its effect. Service error results can also follow a partial change.
 
 ## Reuse the existing Claude connector sign-in on the server
 

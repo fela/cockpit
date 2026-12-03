@@ -244,7 +244,14 @@ that header never counts as the token.
 
 ### Conventions
 
-SQLite connections use write-ahead logging, foreign keys and a busy timeout.
+SQLite connections use write-ahead logging with `synchronous = NORMAL`, foreign keys
+and a busy timeout. Most commits return without waiting for the disk: the log is
+flushed at checkpoints and when SQLite starts reusing it, so only those commits wait.
+Other saves can queue behind a commit that waits for the disk while it holds the write
+lock: the one that starts reusing the log, or a durable one (below). A power cut or kernel
+crash can lose the commits since the last flush, with no time bound, but never
+corrupts the database. A write that takes access away, such as stopping a page's link
+or the Mac's key, runs in `db.durable_transaction`, whose commit waits for the disk.
 Multi-statement changes run in transactions. Keep slow reads and external work
 outside a write transaction so other writers can proceed. Timestamps are ISO 8601
 UTC; API timestamps with offsets are normalized before storage.
@@ -292,6 +299,9 @@ Back up the database before changing the installed application.
 ### Backups
 
 Use SQLite's backup interface to obtain a consistent copy while the server runs.
+Take one copy per day (UTC), at the first start or hourly check that finds the day's copy missing, and keep
+seven. A restart on a day that has its copy leaves it, because each copy reads and writes the whole database.
+The copy is written under a `.part` name and renamed when complete, so a copy cut off by a restart is redone.
 Keep backups private: a board can contain conversations, links and shared reports.
 A backup also holds the secret links of pages that were shared when it was taken, and
 restoring it makes those links work again. After restoring one, end them all with
@@ -349,7 +359,8 @@ A schedule is a prompt that Cockpit starts as a new session in a checkout, daily
 weekly at a time in setup.toml's `timezone`. Sessions put and remove them with
 `cockpit schedule`, which the standing rules allow. The server lets only the user
 pause one, and the page has no control for it. Every minute a loop finds schedules whose latest slot is newer than
-the `last_slot` they ran. For each one, a single transaction puts the run's item
+the `last_slot` they ran, by date and time of day in the zone that slot was recorded in, so a change of
+`timezone` starts no slot again. For each one, a single transaction puts the run's item
 (`note:schedule-<name>-<date>-<HHMM>`), queues the prompt as a message that starts a new
 session on it, and records the slot. Recording the slot with the message is what
 keeps a slot from starting twice, across restarts too. A new schedule, a changed
@@ -477,7 +488,9 @@ first action that is likely to remain valid.
 ### Sweeps
 
 The bundled [sweep reference](../src/cockpit/skills/cockpit/references/sweep.md)
-describes full, light, fill, check, reorder and pause runs. Each run records what
+describes full, light and fill runs, and the
+[short-run reference](../src/cockpit/skills/cockpit/references/short-runs.md) check, reorder and pause runs
+and scoring. Each run records what
 it checked and which sources were unavailable.
 
 ### Patterns (`patterns.py`)
@@ -653,7 +666,12 @@ service, install into a dedicated environment so checkout edits leave the runnin
 package unchanged. macOS uses `cockpit service install`; Linux can use a systemd
 user service whose `ExecStart` points to the installed `cockpit-server`, in
 `~/.config/systemd/user/cockpit.service` so that `cockpit deploy` restarts it. Give
-the service the PATH needed by Git and the selected agent tools.
+the service the PATH needed by Git and the selected agent tools, and set
+`KillMode=mixed`. With systemd's default, a stop also signals the Gemini and Grok
+processes Cockpit runs, so their turns can end before Cockpit does and are saved
+as failed; the next start then has no cut-off turn to continue (SPEC SESSION-30).
+Keep `TimeoutStopSec` at its 90 s default or above, so the wait for deliveries
+(SPEC MSG-5) finishes first.
 
 For remote access:
 

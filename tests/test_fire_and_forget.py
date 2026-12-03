@@ -46,7 +46,7 @@ def test_a_plain_to_do_s_session_hears_nothing_of_it(world: World) -> None:
     assert refused.status_code == 400 and "need complete" in refused.json()["detail"]
 
 
-def test_its_session_closes_it_with_a_note_that_the_next_step_names(world: World) -> None:
+def test_its_session_closes_it_with_a_note(world: World) -> None:
     added = _add(world, True)
     key = added["key"]
     refused = _put(world, key, stage="done")
@@ -57,9 +57,6 @@ def test_its_session_closes_it_with_a_note_that_the_next_step_names(world: World
     body = put.json()
     assert (body["stage"], body["finish_step"], body["merged"], body["alone"]) == ("done", None, None, True)
     state = world.client.get("/api/state").json()
-    assert [(entry["item_id"], entry["pull"], entry["note"]) for entry in state["merged_closes"]] == [
-        (added["id"], None, "CSV exports include the final task"),
-    ]
     assert [(entry["id"], entry["note"]) for entry in state["closed_recently"]["items"]] == [
         (added["id"], "CSV exports include the final task"),
     ]

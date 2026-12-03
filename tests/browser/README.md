@@ -656,6 +656,19 @@ node tests/browser/step_images.cjs
 
 It prints one line per check and exits 0 when all passed. A run takes about half a minute.
 
+## A task's picture across the top of its card
+
+`card_cover.cjs` checks the banner across the top of the step in Next up (SPEC NEXT-68, app.js `liftCover`) against
+`serve_preview.py`, at phone width and at desktop width light and dark. An item's picture shows edge to edge and not
+again in the image strip. A step whose body starts with an image, captioned or not, keeps it in the body, once, under
+the item's picture; on an item with no picture no banner shows. Hide picture on the ⋯ takes the banner away and leaves
+Show picture, which brings it back. A new picture for the item replaces the shown one on the open card at once, while a picture that
+arrives for a pictureless card waits until the card opens again. It saves a screenshot of each card.
+
+```
+node tests/browser/card_cover.cjs
+```
+
 ## Add: images from files
 
 `add_image_key.cjs` checks the Add dialog's image key (SPEC CONTROL-8) against `serve_preview.py`,
@@ -669,13 +682,15 @@ node tests/browser/add_image_key.cjs
 
 It prints one line per check and exits 0 when all passed. A run takes about half a minute.
 
-## Images with any message
+## Files with any message
 
-`attach_images.cjs` checks images sent with a message (SPEC MSG-18) against `serve_preview.py`, on a step's card at
-desktop width in the light scheme and on the item's row at phone width in the dark one. Attach images shows in the
-menu of the arrow beside Send. Two images picked through it wait above the box, and Remove takes one away. Send puts
-the one left on the task, the message carries its id, and the box is empty of images afterwards. It saves screenshots
-of the open menu and of the box with its images.
+`attach_images.cjs` checks images and other files sent with a message (SPEC MSG-18) against `serve_preview.py`, on a
+step's card at desktop width in the light scheme and on the item's row at phone width in the dark one. Attach files
+shows in the menu of the arrow beside Send. Two images picked through it wait above the box, and Remove takes one away.
+Send puts the one left on the task, the message carries its id, and the box is empty of images afterwards. On another
+step, a zip picked with an image waits as a tile with its name and size; Send uploads it as a file, the hand-off
+carries its id, and Take back puts the tile back. It saves screenshots of the open menu, of the box with its images and
+of the box with the zip.
 
 ```
 node tests/browser/attach_images.cjs
@@ -1065,13 +1080,15 @@ It prints one line per check and exits 0 when all passed. A run takes about a mi
 
 ## A skill's reference files
 
-`skill_references.cjs` writes a made-up skill with two files in its `references/` folder into the harness's skills
-checkout (`serve_preview.py`), at 1440 px and 390 px (SPEC SKILLS-1):
+`skill_references.cjs` writes a made-up skill with two files in its `references/` folder and one in
+`references/teams/` into the harness's skills checkout (`serve_preview.py`), at 1440 px and 390 px (SPEC SKILLS-1):
 
 - the skill's page lists its files, SKILL.md first and marked open;
 - a link in the text (`references/steps.md#second-part`) opens that file's page at the section;
 - the open file's links point at the other files' pages, and the file row leads back to SKILL.md;
-- a path out of `references/` gets 404, and the pages log no error.
+- a link to `references/teams/README.md` opens that file, whose `../steps.md` and `../../SKILL.md` links lead to
+  those files' pages;
+- a path out of `references/` gets 404, from the folder or from below it, and the pages log no error.
 
 ```
 node tests/browser/skill_references.cjs

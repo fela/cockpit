@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import subprocess
 from typing import Any
@@ -14,6 +15,8 @@ from tests.test_api import hand_off, queue_ids
 from tests.test_complete_task import ITEM, _agent, _finish, _item, _item_state, _step, _step_state, _user_step
 
 LOOK_AGAIN = "2026-02-05T00:00:00Z"
+# The autouse `merged_pulls` fixture stands in for GitHub; the tests of the query itself call the real one.
+ASK_MERGES = github.ask_merges
 
 
 def _put(world: World, **fields: Any) -> dict[str, Any]:
@@ -251,19 +254,338 @@ def test_a_returned_finish_step_shows_a_reply_too_long_for_its_why_whole(world: 
     assert f"**sweep's reply:** {note.strip()}" in shown["body"].split("\n\n")
 
 
-def test_a_returned_finish_step_drops_what_was_left_while_it_was_handed(world: World) -> None:
-    """While the user's "not done yet" is pending, the session rewrites the finish step as what is left; its return
-    writes the step again from the reply, so that ask does not come back to the user."""
+def test_a_returned_finish_step_rewritten_since_hand_off_keeps_its_card(world: World) -> None:
+    """SPEC NEXT-37: when a session rewrote a handed finish step with a new question or choice, returning it keeps
+    that card (ask, why, answers, links, details, reply hint) and puts the user's message and note on top."""
     _item(world)
     finish = _write_finish(world)
-    hand_off(world, finish, text="Check the export file first")
-    assert _write_finish(world, ask="The export file still needs a check") == finish
-    returned = _agent(world).post(f"/api/steps/{finish}/return", json={"note": "The export includes completed tasks."}, headers=world.agent())
+    hand_off(world, finish, text="Show me three designs before building")
+    rewritten = {
+        "item_key": ITEM,
+        "need": "complete",
+        "ask": "Three designs are ready; which should I build?",
+        "why": "Pick one to build next.",
+        "body": "Open the preview page to compare A, B and C.",
+        "reply_hint": "Or say what to change",
+        "answers": [
+            {"text": "Build A", "closes": False},
+            {"text": "Build B", "closes": False},
+            {"text": "Build C", "closes": False},
+        ],
+        "core_links": [{"label": "Preview", "url": "https://example.test/preview"}],
+        "details": [{"title": "Notes", "body": "Design A is the day page."}],
+    }
+    assert _agent(world).post("/api/steps", json=rewritten, headers=world.agent("redesign")).status_code == 200
+    returned = _agent(world).post(
+        f"/api/steps/{finish}/return", json={"note": "Three designs ready to pick."}, headers=world.agent("sweep")
+    )
     assert returned.status_code == 200, returned.text
     shown = _step_state(world, finish)
-    assert (shown["ask"], shown["why"]) == ("The export includes completed tasks", "sweep replied to your message here. Your press closes the task.")
-    assert "The export includes completed tasks" not in shown["body"]
-    assert "The export file still needs a check" not in shown["body"]
+    conn = db.connect(world.db_path)
+    try:
+        asked_at = conn.execute(
+            "SELECT created_at FROM messages WHERE step_id = ? ORDER BY id DESC LIMIT 1", (finish,)
+        ).fetchone()[0]
+        kept = conn.execute("SELECT ask, body FROM step_versions WHERE step_id = ? ORDER BY id DESC", (finish,)).fetchone()
+    finally:
+        conn.close()
+    handed = rank.parse_time(asked_at)
+    assert shown["ask"] == "Three designs are ready; which should I build?"
+    assert shown["why"] == "Pick one to build next."
+    assert shown["answers"] == rewritten["answers"]
+    assert shown["reply_hint"] == "Or say what to change"
+    assert shown["core_links"] == rewritten["core_links"]
+    assert shown["details"] == rewritten["details"]
+    assert shown["body"].split("\n\n") == [
+        f"**You wrote on {handed.day} {handed:%b}:** Show me three designs before building",
+        "**sweep's reply:** Three designs ready to pick.",
+        "Open the preview page to compare A, B and C.",
+    ]
+    assert (shown["handoff_message_id"], shown["check_note"]) == (None, "Three designs ready to pick.")
+    assert kept["ask"] == "Three designs are ready; which should I build?"
+    assert kept["body"] == shown["body"]
+
+    # Handed off again and returned without a new rewrite, Cockpit rewrites it around the reply and drops old buttons.
+    hand_off(world, finish, text="Build A")
+    final = _agent(world).post(
+        f"/api/steps/{finish}/return", json={"note": "Built design A and put it live."}, headers=world.agent("redesign")
+    )
+    assert final.status_code == 200, final.text
+    done_card = _step_state(world, finish)
+    assert (done_card["ask"], done_card["answers"], done_card["reply_hint"]) == ("Built design A and put it live", [], "")
+    assert "Open the preview page" not in done_card["body"]
+
+
+def test_a_returned_finish_step_rewritten_with_empty_body_keeps_its_card_via_done_and_item_close(world: World) -> None:
+    """Returning a rewritten finish step via step done or item close keeps its card too, with no trailing blank lines."""
+    _item(world)
+    finish = _write_finish(world)
+    hand_off(world, finish, text="Open the sign-in link again")
+    signin_card = {
+        "item_key": ITEM,
+        "need": "complete",
+        "ask": "Sign in to Google to continue",
+        "body": "",
+        "answers": [{"text": "I signed in", "closes": False}],
+    }
+    assert _agent(world).post("/api/steps", json=signin_card, headers=world.agent("gemini")).status_code == 200
+    returned = _agent(world).post(
+        f"/api/steps/{finish}/done", json={"note": "Fresh sign-in link ready."}, headers=world.agent("gemini")
+    )
+    assert returned.status_code == 200 and "back in" in returned.json()["returned"], returned.text
+    shown = _step_state(world, finish)
+    assert (shown["ask"], shown["answers"]) == ("Sign in to Google to continue", signin_card["answers"])
+    assert shown["body"].endswith("**gemini's reply:** Fresh sign-in link ready.")
+
+    # Item close (`stage=done`) on a rewritten handed finish step also keeps the card.
+    hand_off(world, finish, text="One more tweak")
+    tweak_card = {"item_key": ITEM, "need": "complete", "ask": "Tweak applied; pick the label?", "body": "A or B."}
+    assert _agent(world).post("/api/steps", json=tweak_card, headers=world.agent("gemini")).status_code == 200
+    _put(world, stage="done", note="Ready to pick.")
+    shown = _step_state(world, finish)
+    assert shown["ask"] == "Tweak applied; pick the label?"
+    assert (shown["answers"], shown["reply_hint"]) == ([], "")
+    assert shown["body"].endswith("**sweep's reply:** Ready to pick.\n\nA or B.")
+
+
+def test_rewriting_a_handed_finish_step_with_a_new_ask_and_no_answers_clears_old_buttons_and_hint(world: World) -> None:
+    """SPEC NEXT-37: rewriting a handed finish step with a new ask and omitting answers/reply_hint clears the
+    old question's buttons and hint so stale choices never survive onto the returned card."""
+    _item(world)
+    finish = _write_finish(world)
+    deciding = {
+        "item_key": ITEM,
+        "need": "complete",
+        "ask": "Sharing built; deploy before the full tests?",
+        "reply_hint": "Say when to deploy",
+        "answers": [{"text": "Deploy now", "closes": False}],
+    }
+    assert _agent(world).post("/api/steps", json=deciding, headers=world.agent()).status_code == 200
+    hand_off(world, finish, text="Deploy now")
+    # Rewriting only the body while keeping the same ask preserves the answers and reply hint.
+    assert _agent(world).post(
+        "/api/steps",
+        json={"item_key": ITEM, "need": "complete", "body": "Still waiting for confirmation."},
+        headers=world.agent(),
+    ).status_code == 200
+    mid = _step_state(world, finish)
+    assert (mid["answers"], mid["reply_hint"]) == (deciding["answers"], "Say when to deploy")
+    # Rewriting with a new ask and no answers/reply_hint clears both stale fields.
+    assert _agent(world).post(
+        "/api/steps",
+        json={"item_key": ITEM, "need": "complete", "ask": "Deployed and verified; close?", "body": "All checks passed."},
+        headers=world.agent(),
+    ).status_code == 200
+    returned = _agent(world).post(f"/api/steps/{finish}/return", json={"note": "Deployed to prod."}, headers=world.agent())
+    assert returned.status_code == 200, returned.text
+    shown = _step_state(world, finish)
+    assert (shown["ask"], shown["answers"], shown["reply_hint"]) == ("Deployed and verified; close?", [], "")
+    assert shown["body"].endswith("**sweep's reply:** Deployed to prod.\n\nAll checks passed.")
+
+
+def test_a_score_only_update_on_a_handed_finish_step_still_rewrites_on_return(world: World) -> None:
+    """Rescoring a handed finish step records no text version, so returning it still rewrites around the note."""
+    _item(world)
+    finish = _write_finish(world)
+    deciding = {
+        "item_key": ITEM, "need": "complete", "ask": "Sharing built; deploy before the full tests?",
+        "reply_hint": "Say when to deploy",
+        "answers": [{"text": "Deploy now", "closes": False}],
+    }
+    assert _agent(world).post("/api/steps", json=deciding, headers=world.agent()).status_code == 200
+    hand_off(world, finish, text="Deploy now")
+    rescore = {"item_key": ITEM, "need": "complete", "score": 85, "reasons": ["High priority"]}
+    assert _agent(world).post("/api/steps", json=rescore, headers=world.agent("sweep")).status_code == 200
+    returned = _agent(world).post(f"/api/steps/{finish}/return", json={"note": "Deployed."}, headers=world.agent())
+    assert returned.status_code == 200, returned.text
+    shown = _step_state(world, finish)
+    assert (shown["ask"], shown["answers"], shown["reply_hint"]) == ("Deployed", [], "")
+
+
+def test_a_held_pre_hand_off_edit_on_a_finish_step_still_clears_stale_buttons_on_return(world: World) -> None:
+    """A text edit held while the user's timer ran was submitted before hand-off; releasing it atomically on hand-off
+    must not count as a post-hand-off rewrite or shift messages.step_version (NEXT-17 image round)."""
+    _item(world)
+    finish = _write_finish(world)
+    deciding = {
+        "item_key": ITEM, "need": "complete", "ask": "Sharing built; deploy before the full tests?",
+        "reply_hint": "Say when to deploy",
+        "answers": [{"text": "Deploy now", "closes": False}],
+    }
+    assert _agent(world).post("/api/steps", json=deciding, headers=world.agent()).status_code == 200
+    conn = db.connect(world.db_path)
+    try:
+        seen_version = conn.execute("SELECT MAX(id) FROM step_versions WHERE step_id = ?", (finish,)).fetchone()[0]
+    finally:
+        conn.close()
+    assert world.client.post(f"/api/steps/{finish}/timer/start", headers=world.user()).status_code == 200
+    held = _agent(world).post(
+        "/api/steps",
+        json=deciding | {"why": "Tests take five minutes.", "changed": "Added timing note"},
+        headers=world.agent(),
+    )
+    assert held.status_code == 200 and held.json()["held"] is not None
+    hand_off(world, finish, text="Deploy now")
+    conn = db.connect(world.db_path)
+    try:
+        msg = conn.execute("SELECT step_version, return_baseline FROM messages WHERE step_id = ? ORDER BY id DESC LIMIT 1", (finish,)).fetchone()
+        latest_version = conn.execute("SELECT MAX(id) FROM step_versions WHERE step_id = ?", (finish,)).fetchone()[0]
+    finally:
+        conn.close()
+    assert msg["step_version"] == seen_version
+    assert msg["return_baseline"] == latest_version and latest_version > seen_version
+    returned = _agent(world).post(f"/api/steps/{finish}/return", json={"note": "Deployed."}, headers=world.agent())
+    assert returned.status_code == 200, returned.text
+    shown = _step_state(world, finish)
+    assert (shown["ask"], shown["answers"], shown["reply_hint"]) == ("Deployed", [], "")
+
+
+def test_reverting_a_handed_finish_step_to_its_original_text_still_clears_stale_buttons(world: World) -> None:
+    """Editing a handed finish step and restoring its exact pre-hand-off text (even when baseline JSON was compact)
+    does not keep stale buttons."""
+    _item(world)
+    finish = _write_finish(world)
+    deciding = {
+        "item_key": ITEM, "need": "complete", "ask": "Sharing built; deploy before the full tests?",
+        "reply_hint": "Say when to deploy",
+        "answers": [{"text": "Deploy now", "closes": False}],
+    }
+    assert _agent(world).post("/api/steps", json=deciding, headers=world.agent()).status_code == 200
+    hand_off(world, finish, text="Deploy now")
+    conn = db.connect(world.db_path)
+    try:
+        conn.execute(
+            "UPDATE step_versions SET answers = ? WHERE id = (SELECT return_baseline FROM messages WHERE step_id = ? ORDER BY id DESC LIMIT 1)",
+            ('[{"text":"Deploy now","closes":false}]', finish),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    assert _agent(world).post(
+        "/api/steps", json=deciding | {"ask": "Waiting on CI before deploying"}, headers=world.agent()
+    ).status_code == 200
+    assert _agent(world).post("/api/steps", json=deciding, headers=world.agent()).status_code == 200
+    returned = _agent(world).post(f"/api/steps/{finish}/return", json={"note": "Deployed."}, headers=world.agent())
+    assert returned.status_code == 200, returned.text
+    shown = _step_state(world, finish)
+    assert (shown["ask"], shown["answers"], shown["reply_hint"]) == ("Deployed", [], "")
+
+
+def test_a_legacy_finish_hand_off_without_return_baseline_still_clears_stale_buttons(world: World) -> None:
+    """A legacy pre-migration hand-off (return_baseline IS NULL, whether step_version is NULL or points to an earlier
+    version) must not mistake an unchanged same-second card for a rewrite."""
+    _item(world)
+    finish = _write_finish(world)
+    deciding = {
+        "item_key": ITEM, "need": "complete", "ask": "Sharing built; deploy before the full tests?",
+        "reply_hint": "Say when to deploy",
+        "answers": [{"text": "Deploy now", "closes": False}],
+    }
+    assert _agent(world).post("/api/steps", json=deciding, headers=world.agent()).status_code == 200
+    hand_off(world, finish, text="Deploy now")
+    conn = db.connect(world.db_path)
+    try:
+        earlier = conn.execute("SELECT MIN(id) FROM step_versions WHERE step_id = ?", (finish,)).fetchone()[0]
+        conn.execute(
+            "UPDATE messages SET step_version = ?, return_baseline = NULL WHERE step_id = ?", (earlier, finish)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    returned = _agent(world).post(f"/api/steps/{finish}/return", json={"note": "Deployed."}, headers=world.agent())
+    assert returned.status_code == 200, returned.text
+    shown = _step_state(world, finish)
+    assert (shown["ask"], shown["answers"], shown["reply_hint"]) == ("Deployed", [], "")
+
+
+def test_a_held_ask_only_edit_and_legacy_ask_rewrite_clear_stale_buttons_on_return(world: World) -> None:
+    """A held ask-only edit followed by a body edit, and a pre-migration ask rewrite, both clear stale buttons."""
+    _item(world)
+    finish = _write_finish(world)
+    deciding = {
+        "item_key": ITEM, "need": "complete", "ask": "Deploy before tests?",
+        "reply_hint": "Say when to deploy",
+        "answers": [{"text": "Deploy now", "closes": False}],
+    }
+    assert _agent(world).post("/api/steps", json=deciding, headers=world.agent()).status_code == 200
+    assert world.client.post(f"/api/steps/{finish}/timer/start", headers=world.user()).status_code == 200
+    held = _agent(world).post(
+        "/api/steps",
+        json={"item_key": ITEM, "need": "complete", "ask": "Deployment verified. Close?", "changed": "Updated ask"},
+        headers=world.agent(),
+    )
+    assert held.status_code == 200 and held.json()["held"] is not None
+    hand_off(world, finish, text="Check the logs.")
+    assert _agent(world).post(
+        "/api/steps", json={"item_key": ITEM, "need": "complete", "body": "Logs confirmed it."}, headers=world.agent()
+    ).status_code == 200
+    returned = _agent(world).post(f"/api/steps/{finish}/return", json={"note": "Passed."}, headers=world.agent())
+    assert returned.status_code == 200, returned.text
+    shown = _step_state(world, finish)
+    assert (shown["ask"], shown["answers"], shown["reply_hint"]) == ("Deployment verified. Close?", [], "")
+
+    # Pre-migration handed card whose ask was rewritten before upgrade still drops unchanged pre-hand-off controls.
+    assert _agent(world).post("/api/steps", json=deciding, headers=world.agent()).status_code == 200
+    hand_off(world, finish, text="Check the logs again.")
+    conn = db.connect(world.db_path)
+    try:
+        conn.execute("UPDATE messages SET return_baseline = NULL, created_at = '2026-01-01T00:00:00Z' WHERE step_id = ?", (finish,))
+        conn.execute("UPDATE step_versions SET at = '2026-01-01T00:00:00Z' WHERE step_id = ?", (finish,))
+        # Simulate pre-upgrade rewrite that changed ask while leaving old answers/reply_hint intact.
+        conn.execute("UPDATE steps SET ask = 'Verified after upgrade. Close?' WHERE id = ?", (finish,))
+        conn.execute(
+            "INSERT INTO step_versions (step_id, at, actor, ask, why, body, details, draft, answers, command,"
+            " permission, closes, reply_hint, core_links)"
+            " SELECT id, '2026-01-01T00:01:00Z', 'agent:sweep', ask, why, body, details, draft, answers, command,"
+            " permission, closes, reply_hint, core_links FROM steps WHERE id = ?",
+            (finish,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    returned = _agent(world).post(f"/api/steps/{finish}/return", json={"note": "Passed."}, headers=world.agent())
+    assert returned.status_code == 200, returned.text
+    shown = _step_state(world, finish)
+    assert (shown["ask"], shown["answers"], shown["reply_hint"]) == ("Verified after upgrade. Close?", [], "")
+
+
+def test_task_done_with_note_keeps_completion_on_original_item_when_merge_is_held(world: World) -> None:
+    """Pressing Task done with a final note must complete the original item before any held merge releases."""
+    side_id = _item(world)
+    main = _agent(world).put(
+        "/api/items", json={"key": "note:main-target", "title": "Main target", "stage": "review"}, headers=world.agent()
+    )
+    assert main.status_code == 200
+    finish = _write_finish(world)
+    assert world.client.post(f"/api/steps/{finish}/timer/start", headers=world.user()).status_code == 200
+    merged = _agent(world).post(
+        "/api/items/merge",
+        json={"side": ITEM, "into": "note:main-target", "note": "Same work"},
+        headers=world.agent(),
+    )
+    assert merged.status_code == 200 and merged.json()["held"] is not None
+    done = _finish(world, side_id, finish, "complete", None, "", note="All done, thanks")
+    assert done.status_code == 200, done.text
+    side = _item_state(world, side_id)
+    assert side["stage"] == "done" and side["merged_into"] is None and not side["archived"]
+
+
+def test_an_ordinary_step_with_a_held_edit_still_returns_without_note_after_hand_off(world: World) -> None:
+    """Ordinary non-finish steps keep using step_version, so a held rewrite applied at hand-off still lets a
+    note-free return succeed."""
+    _item(world)
+    step = _step(world, "reply:export", [])
+    assert world.client.post(f"/api/steps/{step['id']}/timer/start", headers=world.user()).status_code == 200
+    held = _agent(world).post(
+        "/api/steps",
+        json={"item_key": ITEM, "need": "reply:export", "ask": "Export is ready. Review it?", "changed": "Updated"},
+        headers=world.agent(),
+    )
+    assert held.status_code == 200 and held.json()["held"] is not None
+    hand_off(world, step["id"], text="Check the export")
+    returned = _agent(world).post(f"/api/steps/{step['id']}/return", json={}, headers=world.agent())
+    assert returned.status_code == 200, returned.text
+    assert _step_state(world, step["id"])["handoff_message_id"] is None
 
 
 def test_a_returned_finish_step_drops_the_answers_of_the_ask_it_replaces(world: World) -> None:
@@ -478,7 +800,7 @@ def test_finish_steps_take_freed_places_by_score(world: World) -> None:
 
 
 def test_an_agent_s_close_of_a_merged_pr_closes_the_item_with_a_note(world: World, merged_pulls: set[str]) -> None:
-    """SPEC CONTROL-15: a merge needs no finish step; the user's next step names it until they act."""
+    """SPEC CONTROL-15: a merge needs no finish step; Finished this week names it."""
     item_id = _item(world)
     # A finish step from an earlier close is closed with it.
     earlier = _write_finish(world, ask="app#20 approved; Alex merges")
@@ -489,15 +811,6 @@ def test_an_agent_s_close_of_a_merged_pr_closes_the_item_with_a_note(world: Worl
     assert _step_state(world, earlier)["status"] == "done"
     state = world.client.get("/api/state").json()
     assert [(entry["id"], entry["note"]) for entry in state["closed_recently"]["items"]] == [(item_id, "app#20 merged")]
-    assert [(entry["item_id"], entry["pull"], entry["title"], entry["closed_by"]) for entry in state["merged_closes"]] == [
-        (item_id, "example-org/app#20", "PR 20", "agent:sweep"),
-    ]
-    # The user's next action on a step clears the line, also in the second the merge closed it.
-    other = {"key": "note:other", "title": "Other", "stage": "review"}
-    assert _agent(world).put("/api/items", json=other, headers=world.agent()).status_code == 200
-    step = _agent(world).post("/api/steps", json={"item_key": "note:other", "need": "decide:x", "ask": "X?"}, headers=world.agent())
-    assert world.client.post(f"/api/steps/{step.json()['step']['id']}/dismiss", json={}, headers=world.user()).status_code == 200
-    assert world.client.get("/api/state").json()["merged_closes"] == []
 
 
 def test_a_merge_does_not_close_a_finish_step_the_user_handed_back(world: World, merged_pulls: set[str]) -> None:
@@ -522,22 +835,45 @@ def test_a_merge_does_not_close_a_finish_step_the_user_handed_back(world: World,
 
 
 
-def test_the_merge_line_shows_each_item_once_and_goes_on_a_take(world: World, merged_pulls: set[str]) -> None:
-    item_id = _item(world)
-    merged_pulls.add("example-org/app#20")
-    assert _put(world, stage="done", note="app#20 merged")["merged"]
-    # The user takes the item back to work and the agent closes it again: one line, for the latest close.
-    assert world.client.put("/api/items", json={"key": ITEM, "stage": "building"}, headers=world.user()).status_code == 200
-    assert _put(world, stage="done", note="app#20 merged, follow-up included")["merged"]
-    assert [entry["item_id"] for entry in world.client.get("/api/state").json()["merged_closes"]] == [item_id]
-    # Taking a ready-next step to the top is an action on a step too.
-    for n in range(5):
-        other = {"key": f"note:other-{n}", "title": f"Other {n}"}
-        assert _agent(world).put("/api/items", json=other, headers=world.agent()).status_code == 200
-        _agent(world).post("/api/steps", json={"item_key": other["key"], "need": "look", "ask": "X?"}, headers=world.agent())
-    ready = queue_ids(world)[1]
-    assert world.client.post(f"/api/steps/{ready[0]}/take", json={}, headers=world.user()).status_code == 200
-    assert world.client.get("/api/state").json()["merged_closes"] == []
+def test_only_the_merge_of_the_item_s_own_prs_closes_it(
+    world: World, merged_pulls: set[str], others_pulls: set[str]
+) -> None:
+    """A merged PR someone else opened, linked for reference, comes before the item's own open PR.
+    The close waits for every PR the user opened and names the item's own."""
+    item = {"key": "note:upstream", "title": "Upstream fix", "stage": "review", "links": [
+        {"label": "tool#412", "url": "https://github.com/upstream-org/tool/pull/412"},
+        {"label": "app#60", "url": "https://github.com/example-org/app/pull/60"},
+        {"label": "app#61", "url": "https://github.com/example-org/app/pull/61"},
+    ]}
+    assert _agent(world).put("/api/items", json=item, headers=world.agent()).status_code == 200
+    others_pulls.add("upstream-org/tool#412")
+    merged_pulls.update({"upstream-org/tool#412", "example-org/app#61"})
+
+    def close() -> Any:
+        return _agent(world).put("/api/items", json={"key": "note:upstream", "stage": "done", "note": "app#60 merged"}, headers=world.agent())
+
+    refused = close()
+    assert refused.status_code == 400 and "No finish step is open" in refused.json()["detail"]
+    merged_pulls.add("example-org/app#60")
+    put = close()
+    assert put.status_code == 200, put.text
+    assert (put.json()["stage"], put.json()["merged"], put.json()["finish_step"]) == ("done", "example-org/app#60", None)
+
+
+def test_an_issue_s_task_closes_on_the_merge_of_its_linked_own_pr(
+    world: World, merged_pulls: set[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `gh:` key that names an issue names no PR, so the issue never holds the close."""
+    item = {"key": "gh:example-org/app#5", "title": "Issue fix", "stage": "review", "links": [
+        {"label": "app#70", "url": "https://github.com/example-org/app/pull/70"},
+    ]}
+    assert _agent(world).put("/api/items", json=item, headers=world.agent()).status_code == 200
+    monkeypatch.setattr(github, "ask_merges", lambda refs: {ref: github.Merge(
+        pull=ref != "example-org/app#5", merged=ref == "example-org/app#70", mine=ref != "example-org/app#5"
+    ) for ref in refs})
+    put = _agent(world).put("/api/items", json={"key": "gh:example-org/app#5", "stage": "done", "note": "app#70 merged"}, headers=world.agent())
+    assert put.status_code == 200, put.text
+    assert (put.json()["stage"], put.json()["merged"], put.json()["finish_step"]) == ("done", "example-org/app#70", None)
 
 
 def test_a_merge_of_a_pr_the_item_no_longer_names_closes_nothing(
@@ -550,11 +886,11 @@ def test_a_merge_of_a_pr_the_item_no_longer_names_closes_nothing(
     assert _agent(world).put("/api/items", json=note_item, headers=world.agent()).status_code == 200
     merged_pulls.add("example-org/app#20")
 
-    def relinked(ref: str) -> bool:
+    def relinked(refs: list[str]) -> dict[str, github.Merge]:
         assert _agent(world).put("/api/items", json={"key": "note:linked", "links": [other_pr]}, headers=world.agent()).status_code == 200
-        return ref in merged_pulls
+        return {ref: github.Merge(pull=True, merged=ref in merged_pulls, mine=True) for ref in refs}
 
-    monkeypatch.setattr(github, "pull_merged", relinked)
+    monkeypatch.setattr(github, "ask_merges", relinked)
     refused = _agent(world).put("/api/items", json={"key": "note:linked", "stage": "done", "note": "merged"}, headers=world.agent())
     assert refused.status_code == 400 and "No finish step is open" in refused.json()["detail"]
     linked = world.client.get("/api/items", params={"key": "note:linked"}).json()
@@ -562,30 +898,56 @@ def test_a_merge_of_a_pr_the_item_no_longer_names_closes_nothing(
     assert _item_state(world, item_id)["stage"] == "review"
 
 
+def test_one_github_query_asks_about_every_pr_of_the_item(monkeypatch: pytest.MonkeyPatch) -> None:
+    queries: list[str] = []
+
+    def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        queries.append(next(arg for arg in args if arg.startswith("query=")))
+        answer = {
+            "p0": {"issueOrPullRequest": {"__typename": "Issue"}},
+            "p1": {"issueOrPullRequest": {"__typename": "PullRequest", "merged": True, "viewerDidAuthor": False}},
+            "p2": {"issueOrPullRequest": {"__typename": "PullRequest", "merged": False, "viewerDidAuthor": True}},
+        }
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(answer), stderr="")
+
+    monkeypatch.setattr(github.subprocess, "run", run)
+    assert ASK_MERGES(["example-org/app#5", "upstream-org/tool#412", "example-org/app#060"]) == {
+        "example-org/app#5": github.Merge(pull=False, merged=False, mine=False),
+        "upstream-org/tool#412": github.Merge(pull=True, merged=True, mine=False),
+        "example-org/app#060": github.Merge(pull=True, merged=False, mine=True),
+    }
+    assert len(queries) == 1
+    assert 'p1: repository(owner: "upstream-org", name: "tool") { issueOrPullRequest(number: 412)' in queries[0]
+    # A key's number may have a leading zero, which GraphQL does not take.
+    assert "issueOrPullRequest(number: 60)" in queries[0]
+
+
 def test_github_failures_are_github_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Any failure to learn whether a PR merged is a GitHubError, which the put turns into a finish step."""
+    """Any failure to learn whether each PR merged is a GitHubError, which the put turns into a finish step."""
+    answered = {"__typename": "PullRequest", "merged": True, "viewerDidAuthor": True}
     answers = iter([
         subprocess.CompletedProcess([], 0, stdout="null\n", stderr=""),
         subprocess.CompletedProcess([], 0, stdout="not json", stderr=""),
         subprocess.CompletedProcess([], 1, stdout="", stderr="HTTP 502"),
-        subprocess.CompletedProcess([], 0, stdout='{"__typename": "PullRequest", "merged": true}', stderr=""),
+        subprocess.CompletedProcess([], 0, stdout=json.dumps({"p0": {"issueOrPullRequest": answered}, "p1": None}), stderr=""),
+        subprocess.CompletedProcess([], 0, stdout=json.dumps({"p0": {"issueOrPullRequest": answered}}), stderr=""),
     ])
 
     def run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         return next(answers)
 
     monkeypatch.setattr(github.subprocess, "run", run)
-    for _ in range(3):
+    for refs in (["example-org/app#20"],) * 3 + (["example-org/app#20", "example-org/gone#1"],):
         with pytest.raises(github.GitHubError):
-            github._number(github.MERGED_QUERY, "example-org/app#20")
-    assert github._number(github.MERGED_QUERY, "example-org/app#20")["merged"] is True
+            ASK_MERGES(refs)
+    assert ASK_MERGES(["example-org/app#20"])["example-org/app#20"].merged is True
 
     def missing(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         raise FileNotFoundError("gh")
 
     monkeypatch.setattr(github.subprocess, "run", missing)
     with pytest.raises(github.GitHubError):
-        github._number(github.MERGED_QUERY, "example-org/app#20")
+        ASK_MERGES(["example-org/app#20"])
 
 
 def test_a_merged_pr_with_a_step_still_open_waits_for_that_step(world: World, merged_pulls: set[str]) -> None:
@@ -598,7 +960,6 @@ def test_a_merged_pr_with_a_step_still_open_waits_for_that_step(world: World, me
     assert "no other step is open" in refused and f"Step {reply['id']} (need reply:1) is its open card" in refused
     assert _put_finish(world).status_code == 409
     assert _item_state(world, item_id)["stage"] == "review"
-    assert world.client.get("/api/state").json()["merged_closes"] == []
     assert _agent(world).post(f"/api/steps/{reply['id']}/done", json={"note": "sent"}, headers=world.agent()).status_code == 200
     put = _put(world, stage="done", note="app#20 merged")
     assert (put["merged"], put["finish_step"]) == ("example-org/app#20", None)
@@ -608,10 +969,10 @@ def test_a_merged_pr_with_a_step_still_open_waits_for_that_step(world: World, me
 def test_when_github_does_not_answer_the_close_needs_a_finish_step(
     world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    def fails(ref: str) -> bool:
+    def fails(refs: list[str]) -> dict[str, github.Merge]:
         raise github.GitHubError("gh exited with 1")
 
-    monkeypatch.setattr(github, "pull_merged", fails)
+    monkeypatch.setattr(github, "ask_merges", fails)
     item_id = _item(world)
     with caplog.at_level(logging.ERROR):
         assert "GitHub confirms the merge" in _refused_close(world, stage="done", note="app#20 merged")

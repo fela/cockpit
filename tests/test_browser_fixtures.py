@@ -25,7 +25,7 @@ def test_preview_reads_only_temporary_records_and_checkout_sources(tmp_path, mon
             if not name.startswith("__"):
                 monkeypatch.setattr(target, name, value)
     monkeypatch.setattr(module.spend, "refresh_codex_forever", lambda *args: None)
-    monkeypatch.setattr(module.spend_worker, "start", lambda index: SimpleNamespace(stop=lambda: None))
+    monkeypatch.setattr(module.spend_worker, "start", lambda index, saved: SimpleNamespace(stop=lambda: None))
     monkeypatch.setattr(machine, "read", dict)
     apps = []
 

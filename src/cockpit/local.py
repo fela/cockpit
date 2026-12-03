@@ -56,6 +56,8 @@ def initialize(repo: Path, provider: str, name: str, timezone: str, port: int) -
         raise ValueError("--repo must name your Cockpit checkout (with docs/SPEC.md)")
     branch = subprocess.run(["git", "-C", str(repo), "branch", "--show-current"],
                             capture_output=True, text=True, check=True).stdout.strip()
+    if not branch:
+        raise ValueError(f"{repo} has a detached HEAD; check out a branch first, because setup records it as the branch Cockpit deploys")
     values = {
         "name": name, "email": f"{getpass.getuser()}@localhost", "auth_mode": "local",
         "origin": config.loopback_base(port), "providers": [provider], "default_provider": provider,

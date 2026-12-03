@@ -4,8 +4,9 @@
 //
 // `CockpitShell.lines(command)` splits the command into its parts, one per line: at `;` and line breaks, which it
 // drops, and after `&&`, `||`, `|` and `&`, which end their line, so the text still runs when copied. A `{ }` or `( )`
-// group opens a line of its own and indents what is inside it by two spaces; a line continued with `\` keeps its break
-// and indents the next line. Quoted text, `$( )`, backticks and a heredoc's body stay as written.
+// group opens a line of its own and indents what is inside it by two spaces. A `\` continuation preceded by whitespace
+// indents the next line; continuations within words retain their exact join. Quoted text, `$( )`, backticks and a
+// heredoc's body stay as written.
 //
 // Each line is `{ indent, tokens }`, each token `{ kind, text }`: kind is "command" (the word a part runs), "keyword"
 // (if, then, for, do, done...), "option" (-x, --flag), "string" (quoted text), "variable" ($NAME, ${...}, $( ),
@@ -14,7 +15,8 @@
 // the command, save the dropped `;` and the spaces around the breaks.
 //
 // It reads no more than a person skimming would need: it does not check that the command is valid, and a part it cannot
-// read (an unclosed quote) runs to the end of the command as written.
+// read (an unclosed quote) runs to the end of the command as written. A parameter expansion that holds a command
+// substitution, does not close, or starts across a continuation shows the whole command as written.
 
 (() => {
   const KEYWORDS = new Set(["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "select", "function", "!"]);
@@ -22,6 +24,42 @@
   const NAMING = new Set(["for", "select", "case"]);
   const ENDS_LINE = new Set(["&&", "||", "|", "|&", "&"]);
   const WORD_END = /[\s;&|<>()'"`$]/;
+
+  // Bash removes escaped newlines before recognizing the character following a dollar sign.
+  function afterDollar(s, start) {
+    let i = start + 1;
+    while (s[i] === "\\" && s[i + 1] === "\n") i += 2;
+    return i;
+  }
+
+  // Find the matching } of a parameter expansion, past quoted text inside it such as ${DIR:-"tmp"}, or null when it
+  // holds a command substitution or does not close, which are left to the original command.
+  function parameterEnd(s, start) {
+    let depth = 1;
+    for (let i = start + 1; i < s.length; i++) {
+      const c = s[i];
+      if (c === "}" && --depth === 0) return i + 1;
+      if (c === "\\") {
+        i++;
+        continue;
+      }
+      if (c === "'" || c === '"' || c === "`") {
+        const end = closing(s, i);
+        // Bash pairs the quotes of a ${ } nested inside "..." differently from this skip: ${A:-"${B:-"};x"}"}.
+        if (c === '"' && /\$(\\\n)*\{/.test(s.slice(i, end))) return null;
+        i = end - 1;
+        continue;
+      }
+      if ((c === "<" || c === ">") && s[i + 1] === "(") return null;
+      if (c !== "$") continue;
+      const opener = afterDollar(s, i);
+      // A $'...' string may hold an escaped \' that this skip would take as its end: ${A:-$'a\'};b'}.
+      if (s[opener] === "(" || s[opener] === "'") return null;
+      if (s[opener] === "{") depth++;
+      if (s[opener] === "{" || s[opener] === "$") i = opener;
+    }
+    return null;
+  }
 
   // Where a quote or $( ) that starts at `start` ends (one past its close), or the command's length.
   function closing(s, start) {
@@ -109,9 +147,9 @@
         i += m[0].length;
         wordStart = true;
       } else if (c === "\\" && s[i + 1] === "\n") {
-        push("continue", "\\");
+        // An escaped newline inside a word joins its parts without adding whitespace.
+        push(wordStart ? "continue" : "word", wordStart ? "\\" : "\\\n");
         i += 2;
-        wordStart = true;
       } else if (c === "#" && wordStart) {
         const end = s.indexOf("\n", i) < 0 ? s.length : s.indexOf("\n", i);
         push("comment", s.slice(i, end));
@@ -183,9 +221,19 @@
         i = end;
         wordStart = false;
       } else if (c === "$") {
-        m = /^\$(\{[^}]*\}?|[A-Za-z_]\w*|[0-9?#@*$!-])?/.exec(rest);
-        push("variable", m[0]);
-        i += m[0].length;
+        const opener = afterDollar(s, i);
+        let end;
+        if (s[opener] === "{") {
+          // Keep an outer opener split by a continuation as written.
+          if (opener !== i + 1) return null;
+          end = parameterEnd(s, opener);
+          if (end === null) return null;
+        } else {
+          m = /^\$([A-Za-z_]\w*|[0-9?#@*$!-])?/.exec(rest);
+          end = i + m[0].length;
+        }
+        push("variable", s.slice(i, end));
+        i = end;
         wordStart = false;
       } else {
         // A backslash keeps the character after it in the word, such as find's `\;`.
@@ -200,6 +248,8 @@
   }
 
   function lines(command) {
+    const parts = tokens(command);
+    if (parts === null) return [{ indent: "", tokens: [{ kind: "text", text: command }] }];
     const out = [];
     let depth = 0;
     let line = null;
@@ -226,7 +276,7 @@
       else line.tokens.push({ kind, text });
     };
     let afterWord = false;
-    for (const token of tokens(command)) {
+    for (const token of parts) {
       switch (token.kind) {
         case "space":
           if (line && line.tokens.length) add("text", " ");

@@ -115,11 +115,52 @@ def test_first_sentence_keeps_the_built_in_ones(world: World) -> None:
 
 
 def test_bad_rules_are_refused(world: World) -> None:
-    for rule in ("Bash", "Bash(*)", "rm -rf /", "Bash(", "(Bash)"):
+    for rule in ("Bash", "Bash(*)", "rm -rf /", "Bash(", "(Bash)", "Edit", "Edit(../**)", "Edit(./**)", "Bash(./*)",
+                 "Bash(bash:*)", "Bash(python3 *)", "Bash(python3 -u *)", "Bash(env FOO=1 *)", "Bash(sh -c *)", "Bash(*.sh)", "Grep(./**)", "Read(~)",
+                 "WebFetch(domain:*)", "Bash(git\x1bstatus)"):
         assert add(world, "allow", rule).status_code == 400, rule
-    for sentence in ("short", "two\nlines are not one sentence", "$defaults"):
+    for sentence in ("short", "two\nlines are not one sentence", "$defaults", "a sentence with a\ttab in it"):
         assert add(world, "auto", sentence).status_code == 400, sentence
     assert settings_of(world)["permissions"]["allow"] == ["Bash(gh pr view *)"]
+
+
+@pytest.mark.parametrize("rule", ["Bash(env python3 *)", "Bash(env /usr/bin/python3 -u *)", "Bash(sudo bash *)",
+                                  "Bash(sudo env python3:*)", "Bash(xargs sh -c:*)", "Bash(exec node *)", "Bash(eval sh *)", "Bash(env py* x)", "Bash(/usr/*/env git status:*)", "Bash(sudo /usr/*/env git status:*)"])
+def test_a_wrapper_passes_the_check_on_to_the_command_it_runs(rule: str) -> None:
+    assert permissions.too_broad(rule) is True
+
+
+@pytest.mark.parametrize("rule", ["Bash(git status:*)", "Bash(python3 scripts/x.py)", "Bash(python3 scripts/x.py *)",
+                                  "Bash(env python3 -u scripts/x.py:*)", "Bash(python3.12 scripts/x.py:*)",
+                                  'Bash(command "python3" scripts/x.py:*)',
+                                  'Bash(python3 -c "print(1)")', "Bash(bash -e x.sh)", "Bash(./run-tests.sh)",
+                                  "Bash(env python3 scripts/x.py:*)", "Bash(sudo bash x.sh *)", "Bash(env python3)",
+                                  "Bash(sudo systemctl restart caddy)",
+                                  "Edit(./src/**)", "Edit(../docs/**)", "Read(**/*.md)", "Grep(./src/**)", "Read",
+                                  "WebFetch", "WebFetch(domain:*.example.com)", "mcp__files__read"])
+def test_a_rule_that_names_what_it_allows_is_accepted(rule: str) -> None:
+    assert permissions.too_broad(rule) is False
+
+
+def test_tool_rules_refuse_byte_order_marks(world: World) -> None:
+    assert add(world, "allow", "Bash(printf hel\ufefflo)").status_code == 400
+
+
+@pytest.mark.parametrize("tool_name,tool_input", [
+    ("Read", {"file_path": "/elsewhere/notes.txt"}),
+    ("Grep", {"path": "/"}),
+    ("Write", {}),
+])
+def test_suggestions_leave_out_rules_that_allow_too_much(tool_name, tool_input) -> None:
+    suggested = permissions.suggest_rules(tool_name, tool_input, "/", Path("/home/x"))["rules"]
+    assert all(not permissions.too_broad(rule["rule"]) for rule in suggested)
+    assert all(not rule["rule"].endswith("(/**)") and rule["rule"] != tool_name for rule in suggested)
+
+
+def test_suggestions_are_rules_the_user_can_save() -> None:
+    suggested = permissions.suggest_rules("Bash", {"command": "git\tstatus"}, "/", Path("/home/x"))["rules"]
+    assert [rule["rule"] for rule in suggested] == ["Bash(git status *)"]
+    assert permissions.suggest_rules("WebFetch", {"url": "https://example.com\x7f/x"}, "/", Path("/home/x"))["rules"] == []
 
 
 def test_only_user_changes_rules(world: World) -> None:

@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import dataclasses
+import io
 import json
+import os
 import re
+import subprocess
+import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from cockpit import cli, config, db, spec
+from cockpit import cli, config, db, sessions, spec, sweep_lists
 from tests.conftest import ORIGIN, PUBLIC_ORIGIN, SESSION_A, SESSION_B, World
+from tests.test_hub import until
 
 
 @pytest.mark.parametrize("method,path", [("GET", "/api/state"), ("POST", "/api/permissions/requests")])
@@ -82,6 +89,96 @@ def test_summary_and_lean_json(world: World) -> None:
     assert all("last_message_html" not in session for session in lean["waiting_sessions"])
 
 
+def test_the_sweep_board_lists_the_page_queue_in_a_line_per_step(world: World) -> None:
+    agent = TestClient(world.client.app, base_url=ORIGIN)
+    steps = [("note:a", "Pick **A**", 80), ("note:b", "Read the long " + "b" * 100, 60)]
+    steps += [(f"note:{name}", f"Look at {name}", score) for name, score in (("c", 50), ("d", 40))]
+    steps += [("note:e", "Check the  export\n\nthen tell me", 30)]
+    for key, ask, score in steps:
+        agent.put("/api/items", json={"key": key, "title": key[5:].upper(), "stage": "building"}, headers=world.agent())
+        put = agent.post("/api/steps", json={"item_key": key, "need": "decide", "ask": ask, "score": score}, headers=world.agent())
+        assert put.status_code == 200, put.text
+    state = world.client.get("/api/state").json()
+    first = state["queue"][0]
+    world.client.post(f"/api/steps/{first['id']}/timer/start", headers=world.user())
+    state = world.client.get("/api/state").json()
+    board = world.client.get("/api/sweeps/board").json()
+
+    assert [(step["id"], step["score"]) for step in board["queue"]] == [(step["id"], step["score"]) for step in state["queue"]]
+    assert [step["id"] for step in board["ready_next"]] == [step["id"] for step in state["ready_next"]]
+    first_line, second = board["queue"][0], (board["queue"] + board["ready_next"])[1]
+    assert first_line["user_on_it"] and not second["user_on_it"]
+    assert board["unread_feedback"] == state["unread_feedback"]
+    text = cli.board_text(board)
+    assert f"  1. step {first['id']}, score 80, item {first['item_id']} note:a, need decide, SAM IS ON IT: Pick **A**\n" in text
+    assert f" step {second['id']}, score 60, item {second['item_id']} note:b, need decide: Read the long {'b' * 100}" in text
+    assert "Last sweep: never" in text
+    # The fifth step waits in Ready next, its two-paragraph ask on its own line.
+    waiting = board["ready_next"][0]
+    assert f"Ready next:\n  - step {waiting['id']}, score 30, item {waiting['item_id']} note:e, need decide: Check the  export then tell me" in text
+    assert "queued messages created over 30 min ago 0" in text
+    waiting["expires_at"] = "2020-01-01T00:00:00+00:00"
+    assert "need decide, expired at 2020-01-01T00:00:00+00:00: Check the  export" in cli.board_text(board)
+    assert board["hub"] is None and "Model hub" not in text
+    week = {"pace": "near", "used": 25, "elapsed": 40, "resets_at": "2026-02-09T04:00:00Z"}
+    board["hub"] = {
+        "error": None, "read_at": "2026-02-03T10:00:00Z",
+        "tightness": {"claude": {"reading": "room", "hours_left": None, "next_reset": "2026-02-09T04:00:00Z", "why": "."}},
+        "accounts": [{"provider": "claude", "state": "working", "week": week},
+                     {"provider": "claude", "state": "signed_out", "week": None},
+                     {"provider": "codex", "state": "working", "week": week | {"pace": "under", "used": 4}}],
+    }
+    assert cli.board_text(board).endswith(
+        "Model hub: each provider's tightness, then each account's 7-day pace and week used:\n"
+        "  claude: room, next reset 2026-02-09T04:00:00Z; accounts near 25%, week unread (signed_out)\n"
+        "  codex: no reading; accounts under 4%"
+    )
+    # During a hub outage the board keeps the last read's figures and says when that read was.
+    board["hub"]["error"] = "reading the CLIProxyAPI hub: HTTP 502"
+    assert cli.board_text(board).endswith(
+        "Model hub: each provider's tightness, then each account's 7-day pace and week used:\n"
+        "  the hub's last read failed, so these figures are from its read at 2026-02-03T10:00:00Z\n"
+        "  claude: room, next reset 2026-02-09T04:00:00Z; accounts near 25%, week unread (signed_out)\n"
+        "  codex: no reading; accounts under 4%"
+    )
+    board["hub"]["error"] = None
+    # A week whose numbers reset since they were read, a tightness still being worked out, and a hub not read yet.
+    board["hub"]["accounts"][0]["week"] = week | {"pace": None, "used": None, "elapsed": None, "resets_at": None}
+    board["hub"]["tightness"] = None
+    assert cli.board_text(board).endswith(
+        "Model hub: each provider's tightness, then each account's 7-day pace and week used:\n"
+        "  tightness not worked out yet, or its working out failed (the server's log says)\n"
+        "  claude: no reading; accounts week unread, week unread (signed_out)\n"
+        "  codex: no reading; accounts under 4%"
+    )
+    board["hub"]["accounts"] = None
+    assert cli.board_text(board).endswith(
+        "\nModel hub: accounts not read yet (the hub's first read since Cockpit started is under way)"
+    )
+
+
+@pytest.mark.usefixtures("hub_on")
+def test_the_sweep_board_reads_while_the_hub_is_not_read_yet(world: World) -> None:
+    board = world.client.get("/api/sweeps/board", headers=world.agent())
+    assert board.status_code == 200, board.text
+    assert board.json()["hub"] == {"error": None, "read_at": None, "tightness": None, "accounts": None}
+    assert "Model hub: accounts not read yet" in cli.board_text(board.json())
+    # The stand-in hub address answers nothing, so the read fails with no saved accounts, and the board says so.
+    failed = until(lambda: (hub := world.client.get("/api/sweeps/board", headers=world.agent()).json()["hub"])["error"] and hub)
+    assert failed["accounts"] == [] and failed["read_at"]
+    text = cli.board_text(world.client.get("/api/sweeps/board", headers=world.agent()).json())
+    assert "the hub's last read failed, and Cockpit has no saved account figures to show" in text
+    assert "these figures are from its read at" not in text
+
+
+def test_the_sweep_board_says_an_archive_failed_without_its_error() -> None:
+    archive = {key: None for key in sweep_lists.ARCHIVE_FIELDS}
+    failed = archive | {"failure": "claude stop failed: signed in as someone@example.com"}
+    state = {"items": [], "sessions": [], "snoozed": [], "waiting_sessions": [], "recent_archives": [archive | {"failure": ""}, failed]}
+    part = sweep_lists.board_part(state, datetime.now(UTC))
+    assert [archive["failure"] for archive in part["recent_archives"]] == ["", "the stop failed (`cockpit get` has the error)"]
+
+
 def test_get_lists_items_user_added_first_while_they_wait_for_the_sweeper(world: World) -> None:
     head = (
         "Items Sam added whose session did not start. Add normally starts one. Start one for each"
@@ -108,6 +205,8 @@ def test_get_lists_items_user_added_first_while_they_wait_for_the_sweeper(world:
         "\nQueue (Sam's order):"
     )
     assert block in text
+    # The sweep board lists them the same way, after its steps.
+    assert block.removesuffix("\nQueue (Sam's order):") in cli.board_text(world.client.get("/api/sweeps/board").json())
     assert "Renew passport" not in text.split("Queue (Sam's order):")[0]
 
 
@@ -126,6 +225,10 @@ def test_get_lists_work_no_one_moves_that_is_not_an_untriaged_to_do(world: World
     assert f"  item {left['id']} note:left Fix the test hang (normal, stage planning)\n    sessions: none; unchanged" in listed
     # Work with a session is the agents', and the untriaged to-do has its own list above.
     assert "Build exports" not in listed and "Call the bank" not in listed
+    # The sweep board picks its lists from the same state by the same rules, from the listed work alone.
+    board, now = world.client.get("/api/sweeps/board").json(), datetime.now(UTC)
+    assert cli._attention_lines(board, now) == cli._attention_lines(state, now)
+    assert cli._untriaged_lines(board["items"]) == cli._untriaged_lines(state["items"])
     # A step the user snoozed is the item's next move.
     agent.put("/api/items", json={"key": "note:later", "title": "Clean up old notes"}, headers=world.agent())
     later = agent.post("/api/steps", json={"item_key": "note:later", "need": "define", "ask": "Which notes go?"},
@@ -334,6 +437,27 @@ def test_image_add_sends_a_file_by_its_signature_and_remove_takes_back_your_own(
     assert [image["id"] for image in images] == [by_id]
 
 
+def test_image_cover_makes_an_image_the_items_picture(world: World, tmp_path: Path, monkeypatch, capsys) -> None:
+    agent = TestClient(world.client.app, base_url=ORIGIN)
+    item = agent.put("/api/items", json={"key": "gh:example-org/app#40", "title": "PR 40"},
+                     headers=world.agent()).json()
+    route_cli_to(world, monkeypatch)
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(range(256)))
+    assert cli.main(["image", "add", item["key"], "--file", str(shot), "--as", "app-pr"]) == 0
+    image_id = int(capsys.readouterr().out)
+
+    assert cli.main(["image", "cover", str(image_id), "--as", "app-pr"]) == 0
+    assert capsys.readouterr().out == f"image {image_id} is item {item['id']}'s picture now\n"
+    shown = agent.get("/api/items", params={"key": item["key"]}, headers=world.agent()).json()
+    assert (shown["cover_image_id"], shown["cover_hidden"]) == (image_id, 0)
+
+    assert cli.main(["image", "cover", "999", "--as", "app-pr"]) == 1
+    assert capsys.readouterr().err == "cockpit: POST /api/item-images/999/cover: HTTP 404: image 999 does not exist\n"
+    shown = agent.get("/api/items", params={"key": item["key"]}, headers=world.agent()).json()
+    assert shown["cover_image_id"] == image_id
+
+
 def test_page_add_update_get_and_remove(world: World, tmp_path: Path, monkeypatch, capsys) -> None:
     agent = TestClient(world.client.app, base_url=ORIGIN)
     item = agent.put("/api/items", json={"key": "gh:example-org/app#40", "title": "PR 40"},
@@ -385,6 +509,180 @@ def test_page_unpublish_stops_sharing_a_page(world: World, tmp_path: Path, monke
     assert cli.main(["page", "update", str(page_id), "--file", str(report), "--title", "Plain", "--as", "app-pr"]) == 0
 
 
+DOWNLOADS = {
+    "page": ["page", "get", "7", "--out"],
+    "image": ["image", "get", "7", "--out"],
+    "spec": ["spec", "get", "--out"],
+}
+
+
+SCRATCH_ID = "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b"
+
+
+@pytest.fixture
+def download_places(tmp_path: Path, monkeypatch, claude_accounts) -> dict[str, Path]:
+    """The places a download may go to, all in the test's own folder: a checkouts folder holding one checkout with a
+    worktree and a worktree of that, a system temp folder, a job folder in each Claude account, and a Gemini
+    conversation's scratch folder in a home folder that also holds a key and a profile. The commands read from stubs
+    that record each request."""
+    checkouts = tmp_path / "checkouts"
+    worktree = checkouts / "app/.claude/worktrees/wt"
+    for folder in ("app/.git/hooks", "app/.claude/hooks", "app/docs", "app/.claude/worktrees/wt/docs",
+                   "app/.claude/worktrees/wt/.claude/worktrees/inner"):
+        (checkouts / folder).mkdir(parents=True)
+    (worktree / ".git").write_text("gitdir: ../../../.git/worktrees/wt\n")
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "authorized_keys").write_text("ssh-ed25519 KEY\n")
+    (home / ".bashrc").write_text("# profile\n")
+    brain = home / ".gemini/antigravity-cli/brain"
+    scratch = brain / SCRATCH_ID / "scratch"
+    scratch.mkdir(parents=True)
+    (home / ".gemini/settings.json").write_text("{}")
+    monkeypatch.setattr(config, "HOME", home)
+    personal, work = claude_accounts
+    for account in claude_accounts:
+        (account.jobs / "a1b2c3d4" / "tmp").mkdir(parents=True)
+    (personal.folder / "settings.json").write_text("{}")
+    setup = config.setup()
+    monkeypatch.setattr(config, "setup", lambda: dataclasses.replace(setup, checkouts=checkouts))
+    monkeypatch.setattr(cli, "SYSTEM_TEMP", temp)
+    requests = []
+    monkeypatch.setattr(cli, "fetch", lambda method, path, data, name: requests.append(path) or (b"<p>got</p>", "image/png"))
+    monkeypatch.setattr(cli, "call", lambda method, path, body, name: requests.append(path) or {"text": "<p>got</p>", "version": "v1"})
+    return {"checkouts": checkouts, "worktree": worktree, "temp": temp, "home": home, "brain": brain,
+            "scratch": scratch, "personal": personal.folder, "work": work.folder, "requests": requests}
+
+
+def in_place(places: dict[str, Path], out: str) -> Path:
+    """`out` with its first folder name replaced by the place of that name in `download_places`."""
+    first, _, rest = out.partition("/")
+    return places[first] / rest if rest else places[first]
+
+
+@pytest.mark.parametrize("command", DOWNLOADS)
+@pytest.mark.parametrize("out", [
+    "checkouts/app/docs/report.html",
+    "checkouts/report.html",
+    "temp/report.html",
+    "temp/deeper/../report.html",
+    "personal/jobs/a1b2c3d4/tmp/report.html",
+    "work/jobs/a1b2c3d4/tmp/report.html",
+    "worktree/report.html",
+    "worktree/docs/report.html",
+    "worktree/.claude/worktrees/inner/report.html",
+    "scratch/report.html",
+])
+def test_downloads_go_to_checkouts_temp_and_job_temp_folders(download_places, command, out) -> None:
+    (download_places["temp"] / "deeper").mkdir()
+    target = in_place(download_places, out)
+    assert cli.main([*DOWNLOADS[command], str(target)]) == 0
+    assert target.resolve().read_text() == "<p>got</p>"
+
+
+@pytest.mark.parametrize("command", DOWNLOADS)
+def test_a_relative_download_path_counts_from_the_current_folder(download_places, monkeypatch, command) -> None:
+    monkeypatch.chdir(download_places["checkouts"] / "app")
+    assert cli.main([*DOWNLOADS[command], "docs/report.html"]) == 0
+    assert (download_places["checkouts"] / "app" / "docs" / "report.html").read_text() == "<p>got</p>"
+    assert cli.main([*DOWNLOADS[command], ".claude/settings.json"]) == 1
+    assert not (download_places["checkouts"] / "app" / ".claude" / "settings.json").exists()
+
+
+@pytest.mark.parametrize("command", DOWNLOADS)
+@pytest.mark.parametrize("out", [
+    "home/.ssh/authorized_keys",
+    "home/.bashrc",
+    "home/new-file",
+    "personal/settings.json",
+    "personal/skills/cockpit/SKILL.md",
+    "personal/jobs/a1b2c3d4/state.json",
+    "personal/jobs/a1b2c3d4/tmp",
+    "checkouts/app/.claude/settings.json",
+    "checkouts/app/.git/hooks/pre-commit",
+    "checkouts/app/.git",
+    "checkouts/app/.GIT/config",
+    "checkouts/app/.Claude/settings.json",
+    "checkouts/app/.Claude/worktrees/wt/report.html",
+    "temp/clone/.git/config",
+    "personal/jobs/a1b2c3d4/tmp/.claude/settings.json",
+    "checkouts/app/../../home/.bashrc",
+    "temp/../home/.bashrc",
+    "checkouts",
+    "checkouts/app/.claude/hooks/check.sh",
+    "checkouts/app/.claude/worktrees/wt",
+    "checkouts/app/.claude/worktrees/../settings.json",
+    "checkouts/app/.claude/worktrees/.git/config",
+    "checkouts/app/.git/.claude/worktrees/wt/report.html",
+    "worktree/.git",
+    "worktree/.claude/settings.json",
+    "worktree/.claude/worktrees/inner",
+    "worktree/.claude/worktrees/inner/.git",
+    "temp/.claude/worktrees/wt/report.html",
+    "scratch",
+    "scratch/.claude/settings.json",
+    "scratch/.git/config",
+    "scratch/../../settings.json",
+    f"brain/{SCRATCH_ID.upper()}/scratch/report.html",
+    "brain/0f1e2d3c/scratch/report.html",
+    f"brain/{SCRATCH_ID}/report.html",
+    "home/.gemini/settings.json",
+])
+def test_downloads_anywhere_else_stop_before_fetching_and_write_nothing(
+    download_places, tmp_path: Path, capsys, command, out
+) -> None:
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    target = in_place(download_places, out)
+    assert cli.main([*DOWNLOADS[command], str(target)]) == 1
+    assert capsys.readouterr().err.startswith(f"cockpit: --out {target} resolves to ")
+    assert download_places["requests"] == []
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
+
+
+@pytest.mark.parametrize("command", DOWNLOADS)
+def test_a_link_inside_an_allowed_folder_cannot_lead_a_download_out(download_places, tmp_path: Path, command) -> None:
+    home, temp = download_places["home"], download_places["temp"]
+    (download_places["checkouts"] / "app" / "docs" / "profile").symlink_to(home / ".bashrc")
+    (temp / "keys").symlink_to(home / ".ssh")
+    (temp / "missing").symlink_to(home / "not-yet")
+    (download_places["personal"] / "jobs" / "linked").symlink_to(download_places["personal"])
+    (temp / "hooks").symlink_to(download_places["checkouts"] / "app" / ".git" / "hooks")
+    (temp / "claude").symlink_to(download_places["checkouts"] / "app" / ".claude")
+    (download_places["scratch"] / "gemini").symlink_to(home / ".gemini")
+    for out in (download_places["checkouts"] / "app" / "docs" / "profile", temp / "keys" / "authorized_keys",
+                temp / "missing", download_places["personal"] / "jobs" / "linked" / "tmp" / "x",
+                temp / "hooks" / "pre-push", temp / "claude" / "settings.json",
+                download_places["scratch"] / "gemini" / "settings.json"):
+        assert cli.main([*DOWNLOADS[command], str(out)]) == 1
+    assert (home / ".bashrc").read_text() == "# profile\n"
+    assert (home / ".ssh" / "authorized_keys").read_text() == "ssh-ed25519 KEY\n"
+    assert not (home / "not-yet").exists()
+    assert not (download_places["personal"] / "tmp").exists()
+    assert not (download_places["checkouts"] / "app" / ".git" / "hooks" / "pre-push").exists()
+    assert not (download_places["checkouts"] / "app" / ".claude" / "settings.json").exists()
+    assert (home / ".gemini" / "settings.json").read_text() == "{}"
+    assert download_places["requests"] == []
+    # A link that stays inside an allowed folder is followed.
+    (temp / "inside").symlink_to(download_places["checkouts"] / "app" / "docs")
+    assert cli.main([*DOWNLOADS[command], str(temp / "inside" / "report.html")]) == 0
+    assert (download_places["checkouts"] / "app" / "docs" / "report.html").read_text() == "<p>got</p>"
+
+
+def test_a_refused_download_names_the_places_downloads_go(download_places, tmp_path: Path, capsys) -> None:
+    out = download_places["checkouts"] / "app" / ".git" / ".." / ".git" / "config"
+    assert cli.main(["page", "get", "7", "--out", str(out)]) == 1
+    assert capsys.readouterr().err == (
+        f"cockpit: --out {out} resolves to {tmp_path / 'checkouts/app/.git/config'}, where Cockpit writes no file."
+        f" The checkouts folder is {tmp_path / 'checkouts'}; files go only inside the checkouts folder or a Claude Code"
+        " worktree in it (.claude/worktrees/<name>), /tmp, a Claude Code job's temp folder"
+        " (<account folder>/jobs/<job>/tmp) or a Gemini conversation's scratch folder"
+        " (~/.gemini/antigravity-cli/brain/<conversation>/scratch), and never in a .claude or .git folder below one of"
+        " those\n"
+    )
+
+
 def page_id_in(out: str) -> int:
     """The id in `page <id>: <origin>/pages/<id>`, checking the link names the same id."""
     match = re.fullmatch(rf"page (\d+): {re.escape(ORIGIN)}/pages/(\d+)\n", out)
@@ -395,11 +693,22 @@ def page_id_in(out: str) -> int:
 def test_attach_says_why_listing_the_sessions_failed(monkeypatch, capsys) -> None:
     # What systemd-run prints over an SSH command without the user's login PATH (SPEC SESSION-6).
     failing = ["sh", "-c", "echo 'Failed to find executable claude: No such file or directory' >&2; exit 1"]
-    monkeypatch.setattr(cli.sessions, "claude_command", lambda account, args: failing)
+    monkeypatch.setattr(sessions, "claude_command", lambda account, args: failing)
     assert cli.main(["attach", "aaaaaaaa"]) == 1
     assert capsys.readouterr().err == (
         "cockpit: listing Claude sessions failed: `claude agents --json --all` exited with code 1. Its output:"
         " Failed to find executable claude: No such file or directory\n"
+    )
+
+
+def test_attach_keeps_the_end_of_a_long_listing_output(monkeypatch, capsys) -> None:
+    # The error becomes a page warning, and a warning's text is a draft key with a length limit.
+    failing = ["sh", "-c", "head -c 3000 /dev/zero | tr '\\0' x >&2; echo ' the end' >&2; exit 1"]
+    monkeypatch.setattr(sessions, "claude_command", lambda account, args: failing)
+    assert cli.main(["attach", "aaaaaaaa"]) == 1
+    assert capsys.readouterr().err == (
+        "cockpit: listing Claude sessions failed: `claude agents --json --all` exited with code 1. Its output:"
+        f" (its last 500 characters) …{'x' * 492} the end\n"
     )
 
 
@@ -438,3 +747,32 @@ def test_readme_example_creates_an_item_and_step_and_reads_them(world, monkeypat
     stored = json.loads(capsys.readouterr().out)
     assert stored["title"] == json.loads(bodies[0])["title"]
     assert stored["steps"][0]["ask"] == json.loads(bodies[1])["ask"]
+
+
+def test_the_cli_starts_without_the_servers_modules() -> None:
+    # Every agent command pays for what `cockpit` loads before it runs; the store alone pulls in most of the server.
+    script = (
+        "import contextlib, io, sys\n"
+        "from cockpit import cli\n"
+        "with contextlib.suppress(SystemExit), contextlib.redirect_stdout(io.StringIO()):\n"
+        "    cli.main([\"--help\"])\n"
+        "print(\" \".join(sys.modules))"
+    )
+    source = str(Path(cli.__file__).parents[1])
+    loaded = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True,
+                            env=os.environ | {"PYTHONPATH": source}).stdout.split()
+    assert not {"cockpit.store", "cockpit.sessions", "cockpit.permissions", "cockpit.moves"} & set(loaded)
+
+
+def test_the_model_switch_hook_allows_only_the_switch_cockpit_makes(world: World, monkeypatch, capsys) -> None:
+    allowed = {"hookSpecificOutput": {"hookEventName": "PreModelSwitch", "permissionDecision": "allow"}}
+    for session_id, model, printed in (
+        (SESSION_A, "claude-sonnet-5-5", allowed),
+        (SESSION_B, "claude-sonnet-5-5", None),
+        (SESSION_A, "claude-haiku-5-5", None),
+    ):
+        payload = {"session_id": session_id, "hook_event_name": "PreModelSwitch", "requested_model": model}
+        monkeypatch.setattr(cli.sys, "stdin", io.StringIO(json.dumps(payload)))
+        assert cli.main(["allow-model-switch", SESSION_A, "claude-sonnet-5-5"]) == 0
+        out = capsys.readouterr().out
+        assert (json.loads(out) if out else None) == printed, (session_id, model)

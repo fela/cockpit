@@ -26,6 +26,7 @@ A prompt is answered by its words:
 - "[[LATER]]": "Started it." and the turn ends; once the file `go` exists beside $FAKE_ACP_ARGS, a late reply follows
   with no prompt open, "It finished.", and once `go-end` exists, the usage update that closes it.
 - one holding "[[WAIT]]": nothing until the client cancels the turn.
+- "[[CRASH]]": an error on stderr, then the agent exits.
 - anything else: "Hello from the fake" in two chunks and one finished tool call.
 `session/load` replays one old message before it answers, which the client must not log again.
 """
@@ -135,6 +136,10 @@ def ask(session: str, call: str, marker: str) -> dict:
 def prompt(request_id: int, params: dict) -> None:
     session = params["sessionId"]
     text = "".join(part.get("text", "") for part in params["prompt"])
+    if "[[CRASH]]" in text:
+        sys.stderr.write("Error: out of memory\n    at main (agent.js:1:1)\n")
+        sys.stderr.flush()
+        os._exit(1)
     if "[[WAIT]]" in text:
         with answered:
             answered.wait_for(lambda: session in cancelled)

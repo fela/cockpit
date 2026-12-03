@@ -6,7 +6,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
-from cockpit import db
+from cockpit import db, store
 from tests.conftest import SESSION_A, World
 from tests.test_api import hand_off
 from tests.test_complete_task import _agent
@@ -34,7 +34,7 @@ def _refused(response) -> bool:
     return response.status_code == 400 and "need complete" in response.json()["detail"]
 
 
-def test_its_session_closes_it_with_a_note_that_the_next_step_names(world: World) -> None:
+def test_its_session_closes_it_with_a_note(world: World) -> None:
     item_id = _run(world)
     refused = _put(world, stage="done")
     assert refused.status_code == 400 and "recurring run" in refused.json()["detail"]
@@ -43,9 +43,7 @@ def test_its_session_closes_it_with_a_note_that_the_next_step_names(world: World
     body = put.json()
     assert (body["stage"], body["finish_step"], body["merged"], body["alone"]) == ("done", None, None, True)
     state = world.client.get("/api/state").json()
-    assert [(entry["item_id"], entry["pull"], entry["recurring"], entry["note"]) for entry in state["merged_closes"]] == [
-        (item_id, None, True, "Nothing to report today"),
-    ]
+    assert [(entry["id"], entry["note"]) for entry in state["closed_recently"]["items"]] == [(item_id, "Nothing to report today")]
 
 
 def test_an_open_step_keeps_it_for_the_user(world: World) -> None:
@@ -82,7 +80,11 @@ def test_only_the_scheduler_makes_a_run_s_item(world: World) -> None:
 
 
 def test_a_run_s_item_needs_a_finish_step_once_the_next_run_started(world: World) -> None:
-    _run(world)
+    item_id = _run(world)
+    # The user answers the run, so the next run leaves it on its own item (SPEC BG-44).
+    target = {"item_id": item_id, "new_cwd": str(world.checkout)}
+    conn = db.connect(world.db_path)
+    store.create_message(conn, "user", "Looks fine, keep going.", target, world.settings.checkouts_dir)
     assert len(check(world, MONDAY_RUN + timedelta(days=7))) == 1
     assert _refused(_put(world, stage="done", note="Nothing to report today"))
 
@@ -117,16 +119,3 @@ def test_a_finish_step_the_user_handed_back_or_is_timing_keeps_it_for_the_user(w
     hand_off(world, finish, text="Also check the weekly totals")
     handed = _put(world, stage="done", note="Nothing to report today").json()
     assert (handed["stage"], handed["alone"], _status(world, finish)) == ("building", False, "open")
-
-
-def test_the_close_line_keeps_its_label_when_the_item_s_flag_changes_later(world: World) -> None:
-    item_id = _run(world)
-    assert _put(world, stage="done", note="Nothing to report today").status_code == 200
-    conn = db.connect(world.db_path)
-    try:
-        conn.execute("UPDATE items SET recurring = 0, fire_and_forget = 1 WHERE id = ?", (item_id,))
-        conn.commit()
-    finally:
-        conn.close()
-    closes = world.client.get("/api/state").json()["merged_closes"]
-    assert [(entry["item_id"], entry["recurring"]) for entry in closes] == [(item_id, True)]

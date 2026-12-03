@@ -9,14 +9,19 @@ window.CockpitOffline = (() => {
   const PREFIX = "cockpit-offline-v1-";
   const OWNER = "cockpit.offline-owner";
   const signedOut = "cockpit.offline-sign-out";
+  const FIRST_SHELL_RETRY_MS = 5000;
+  const MAX_SHELL_RETRY_MS = 60000;
   const reads = new Map(), writes = new Map(), inflight = new Map();
   const stale = new Set();
   const readGenerations = new Map(), mutations = new Map();
   const touched = (paths) => { for (const path of paths) mutations.set(path, (mutations.get(path) || 0) + 1); };
   const channel = "BroadcastChannel" in window ? new BroadcastChannel("cockpit-offline") : null;
+  // A page served without a sign-in, such as the demo, has no device copy and no sign-in to run out.
+  const expired = () => Boolean(user) && until * 1000 <= Date.now();
   let database = null, adapter = null, stopped = !/^[a-f0-9]{64}$/.test(user) || until * 1000 <= Date.now(), replaying = false, failure = null, shellReady = false;
   let serial = Promise.resolve();
   let saving = 0, replayAgain = false, shellPreparation = null;
+  let wakeShellRetry = null;
   let replayAbort = null;
   let cleared = false;
   let materialized = null, changeTimer = null;
@@ -101,9 +106,13 @@ window.CockpitOffline = (() => {
       const paths = [...changedPaths]; changedPaths.clear();
       if (stopped) return;
       const view = projected();
-      for (const path of paths) if (view.has(path)) dispatchEvent(new CustomEvent("cockpit:offline-update", {
-        detail: { path, data: structuredClone(view.get(path)), savedAt: reads.get(path)?.savedAt || Date.now(), cached: writes.size > 0 || stale.has(path) },
-      }));
+      // A path's copy is made only when a listener reads `data`, so a poll copies just the paths that listeners read.
+      for (const path of paths) if (view.has(path)) {
+        let copy;
+        const detail = { path, savedAt: reads.get(path)?.savedAt || Date.now(), cached: writes.size > 0 || stale.has(path),
+          get data() { if (copy === undefined) copy = structuredClone(view.get(path)); return copy; } };
+        dispatchEvent(new CustomEvent("cockpit:offline-update", { detail }));
+      }
       document.dispatchEvent(new CustomEvent("cockpit:offline-changed", { detail: { paths } }));
       emit();
     }, 0);
@@ -143,11 +152,12 @@ window.CockpitOffline = (() => {
       pipe.port1.onmessage = ({ data }) => {
         if (data.progress) { waiting(); return; }
         if (!data.error) { finish(null, data); return; }
-        // Workers from before this version sent the message alone.
-        const legacyDownload = /^(?:Could not download the offline page|Could not save offline file [^:]+): (.+)$/.exec(data.error);
-        const download = data.download ?? ["Failed to fetch", "Load failed", "NetworkError when attempting to fetch resource."]
-          .includes(legacyDownload?.[1]);
-        finish(Object.assign(new Error(data.error), { download, version: data.version }), data);
+        // Older workers omit the connection failure flag, and the earliest also omit the download flag.
+        const downloadMessage = /^(?:Could not download the offline page|Could not save offline file [^:]+): (.+)$/.exec(data.error);
+        const connectionFailure = data.connectionFailure ?? ["Failed to fetch", "Load failed", "NetworkError when attempting to fetch resource."]
+          .includes(downloadMessage?.[1]);
+        const download = data.download ?? connectionFailure;
+        finish(Object.assign(new Error(data.error), { download, connectionFailure, version: data.version }), data);
       };
       waiting();
       try { worker.postMessage(message, [pipe.port2]); }
@@ -168,32 +178,50 @@ window.CockpitOffline = (() => {
       return Boolean(window.pageOutdated?.());
     }
   }
+  async function canPrepareShell() {
+    if (stopped || !navigator.onLine || await outdatedShellPage()) return false;
+    return !stopped && navigator.onLine;
+  }
+  function waitForShellRetry(delay) {
+    return new Promise((resolve) => {
+      wakeShellRetry = () => { clearTimeout(timer); wakeShellRetry = null; resolve(); };
+      const timer = setTimeout(wakeShellRetry, delay);
+    });
+  }
   async function prepareShell() {
     if (stopped || window.pageOutdated?.() || !("serviceWorker" in navigator)) return;
     if (shellPreparation) return shellPreparation;
     shellPreparation = (async () => {
       try {
-        if (!navigator.onLine || await outdatedShellPage() || stopped) return;
+        if (!await canPrepareShell()) return;
         await navigator.serviceWorker.register("/offline-worker.js", { scope: "/", updateViaCache: "none" });
         await navigator.serviceWorker.ready;
         if (stopped || !navigator.onLine || window.pageOutdated?.()) return;
         const message = { cockpitOffline: "prepare", user, until, version, supportsProgress: true };
         const differentVersion = (result) => version && result.version && version !== result.version;
-        // A current tab can join a save whose download started before the deploy. It asks again once
-        // that save has finished, unless the server has since moved past this tab's version.
-        for (let attempt = 0; attempt < 2; attempt++) {
+        let retriedVersion = false, retryDelay = FIRST_SHELL_RETRY_MS;
+        for (;;) {
           let result;
           try { result = await workerMessage(message); }
           catch (error) {
-            if (attempt || !error.download || !differentVersion(error)) throw error;
+            if (!error.download || (!error.connectionFailure && (retriedVersion || !differentVersion(error)))) throw error;
             result = error;
           }
           if (stopped) return;
+          if (result.connectionFailure) {
+            if (!await canPrepareShell()) return;
+            if (retryDelay === FIRST_SHELL_RETRY_MS) console.warn("Retrying the offline download after a connection failure", result);
+            await waitForShellRetry(retryDelay);
+            if (!await canPrepareShell()) return;
+            retryDelay = Math.min(retryDelay * 2, MAX_SHELL_RETRY_MS);
+            continue;
+          }
           if (!differentVersion(result)) {
             if (!result.skipped) { shellReady = true; emit(); }
             return;
           }
-          if (attempt || !navigator.onLine || await outdatedShellPage() || stopped) return;
+          if (retriedVersion || !await canPrepareShell()) return;
+          retriedVersion = true;
         }
       } catch (error) {
         // The server could have changed while the worker was downloading.
@@ -256,23 +284,33 @@ window.CockpitOffline = (() => {
   async function peek(path) {
     await ready;
     const normalized = key(path);
-    if (until * 1000 <= Date.now()) { await forget(); return null; }
+    if (expired()) { await forget(); return null; }
     if (stopped || !normalized || !reads.has(normalized)) return null;
     const entry = reads.get(normalized);
     return { data: structuredClone(projected().get(normalized)), savedAt: entry.savedAt };
   }
-  async function save(path, data) {
+  // `readAt` is when the data came from Cockpit. The page saves its board up to 30 seconds later (UI-94), so another
+  // tab may have stored a newer copy meanwhile; the check and the write share one transaction so no tab rolls it back,
+  // and this tab takes that newer copy as its own.
+  async function save(path, data, readAt) {
     await ready;
     const normalized = key(path);
     if (stopped || !normalized) return;
     if (normalized === "/api/state" && ("changes" in data || "removed" in data)) throw new Error("Offline state needs a complete snapshot");
-    const entry = { path: normalized, data: normalized === "/api/state" ? sanitize(data) : structuredClone(data), savedAt: Date.now() };
+    const entry = { path: normalized, data: normalized === "/api/state" ? sanitize(data) : structuredClone(data), savedAt: readAt };
+    let newer = null;
     try {
-      await transaction(["reads"], (tx) => tx.objectStore("reads").put(entry));
+      await transaction(["reads"], (tx) => {
+        const store = tx.objectStore("reads");
+        store.get(normalized).onsuccess = (event) => {
+          if (event.target.result?.savedAt > readAt) newer = event.target.result;
+          else store.put(entry);
+        };
+      });
       if (stopped) return;
-      reads.set(normalized, entry); stale.delete(normalized); failure = null;
+      reads.set(normalized, newer || entry); stale.delete(normalized); failure = null;
       changed([normalized]);
-      channel?.postMessage({ user, until, scope, kind: "changed" });
+      if (!newer) channel?.postMessage({ user, until, scope, kind: "changed" });
     } catch (error) { throw problem(error); }
   }
   function revalidate(path, networkFn, force) {
@@ -284,7 +322,7 @@ window.CockpitOffline = (() => {
     const request = Promise.resolve().then(networkFn).then(async (data) => {
       if (stopped) throw new Error("Sign in again before reopening saved data");
       if (readGenerations.get(normalized) === generation && (mutations.get(normalized) || 0) === mutation) {
-        await save(path, data);
+        await save(path, data, Date.now());
       } else if (force) {
         const newer = inflight.get(normalized);
         return newer && newer !== request ? newer : revalidate(path, networkFn, true);
@@ -432,6 +470,7 @@ window.CockpitOffline = (() => {
   async function forget(broadcast = true) {
     if (stopped && !database && !reads.size && !writes.size) { announceCleared(); return; }
     stopped = true; reads.clear(); writes.clear(); inflight.clear(); stale.clear(); shellReady = false;
+    wakeShellRetry?.();
     replayAbort?.abort();
     materialized = null; changedPaths.clear();
     announceCleared();
@@ -477,7 +516,7 @@ window.CockpitOffline = (() => {
     return response;
   };
   addEventListener("submit", (event) => {
-    if (event.target.getAttribute?.("action") !== "/auth/sign-out") return;
+    if (!user || event.target.getAttribute?.("action") !== "/auth/sign-out") return;
     event.preventDefault(); event.stopImmediatePropagation();
     localStorage.setItem(signedOut, "1");
     forget().then(async () => {
@@ -494,12 +533,13 @@ window.CockpitOffline = (() => {
     });
   }, true);
   addEventListener("online", () => { replayAbort?.abort(); replay(); prepareShell(); emit(); });
-  addEventListener("offline", emit);
+  addEventListener("offline", () => { wakeShellRetry?.(); emit(); });
+  (window.leaveLoses ??= []).push(() => saving > 0);
   addEventListener("beforeunload", (event) => {
     if (saving > 0) { event.preventDefault(); event.returnValue = ""; }
   });
   addEventListener("DOMContentLoaded", () => { ready.then(() => { prepareShell(); replay(); }); });
-  setInterval(() => { if (until * 1000 <= Date.now()) forget(); else replay(); }, 15000);
+  setInterval(() => { if (expired()) forget(); else replay(); }, 15000);
   ready.catch(problem);
   // A part of this install keeps its reads and edits on the device by registering itself before the page's first
   // read: `name` names it in messages, `label(path)` names the kind of record an edit to `path` changes, the GETs under

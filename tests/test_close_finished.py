@@ -6,6 +6,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from cockpit import db, store
@@ -84,10 +85,99 @@ def test_one_press_completes_the_listed_tasks_and_undo_reopens_them(world: World
     finally:
         conn.close()
     # Undo is each item's reopen, then the step's.
-    assert world.client.post(f"/api/items/{first}/reopen", headers=world.user()).status_code == 200
-    assert world.client.post(f"/api/steps/{listing['id']}/reopen", json={}, headers=world.user()).status_code == 200
-    assert _item_state(world, first)["stage"] == "building"
+    for item_id in (first, second):
+        assert world.client.post(f"/api/items/{item_id}/reopen", headers=world.user()).status_code == 200
+        assert _item_state(world, item_id)["stage"] == "building"
+    reopened = world.client.post(f"/api/steps/{listing['id']}/reopen",
+                                 json={"item_id": listing["item_id"]}, headers=world.user())
+    assert reopened.status_code == 200, reopened.text
+    assert reopened.json()["status"] == "open"
     assert {step["status"] for step in _steps(world, first)} == {"open"}
+
+
+def test_undo_leaves_the_listing_step_closed_after_its_item_merges(world: World) -> None:
+    listed = _item(world, "note:a")
+    destination = _item(world, "note:destination")
+    main_step = _step(world, "note:destination", "review")
+    listing = _list(world, [listed]).json()["step"]
+    closed = _press(world, listing["id"], [listed], world.user())
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["finished"] == [listed]
+    assert closed.json()["step"]["status"] == "done"
+
+    merged = world.client.post("/api/items/merge", headers=world.user(), json={
+        "side": "note:cleanup", "into": "note:destination", "note": "Both cover the same cleanup.",
+    })
+    assert merged.status_code == 200, merged.text
+    assert listing["id"] in merged.json()["merged"]["steps"]
+
+    assert world.client.post(f"/api/items/{listed}/reopen", headers=world.user()).status_code == 200
+    for body in ({"item_id": listing["item_id"]}, {}):
+        reopened = world.client.post(f"/api/steps/{listing['id']}/reopen", json=body, headers=world.user())
+        assert reopened.status_code == 409, reopened.text
+        assert reopened.json()["detail"] == f"step {listing['id']} moved from item {listing['item_id']} to item {destination}"
+    assert [(step["id"], step["status"]) for step in _steps(world, destination)] == [
+        (main_step["id"], "open"), (listing["id"], "done"),
+    ]
+    assert _item_state(world, listed)["stage"] == "building"
+
+
+@pytest.mark.parametrize("notice_state", ["queued", "sent"])
+def test_batch_undo_tells_the_session_when_the_moved_card_stays_closed(world: World, notice_state: str) -> None:
+    listed = _item(world, "note:a")
+    destination = _item(world, "note:destination")
+    listing = _list(world, [listed]).json()["step"]
+    headers = world.user()
+    assert _press(world, listing["id"], [listed], headers).json()["finished"] == [listed]
+    conn = db.connect(world.db_path)
+    try:
+        conn.execute("UPDATE messages SET state = ? WHERE step_id = ? AND author = 'cockpit'", (notice_state, listing["id"]))
+    finally:
+        conn.close()
+    merged = world.client.post("/api/items/merge", headers=headers, json={
+        "side": "note:cleanup", "into": "note:destination", "note": "Both cover the same cleanup.",
+    })
+    assert merged.status_code == 200, merged.text
+
+    # The page reopens the listed task first, then the card, which moved.
+    assert world.client.post(f"/api/items/{listed}/reopen", headers=headers).status_code == 200
+    body = {"item_id": listing["item_id"], "undo_unconfirmed": []}
+    reopened = world.client.post(f"/api/steps/{listing['id']}/reopen", headers=headers, json=body)
+    assert reopened.status_code == 409, reopened.text
+    assert reopened.json()["detail"] == f"step {listing['id']} moved from item {listing['item_id']} to item {destination}"
+    assert _step_status(world, listing["id"]) == "done"
+
+    conn = db.connect(world.db_path)
+    try:
+        closed, undo = db.rows(conn.execute(
+            "SELECT text, dismissed_by FROM messages WHERE step_id = ? AND author = 'cockpit' ORDER BY id",
+            (listing["id"],),
+        ).fetchall())
+    finally:
+        conn.close()
+    assert closed["dismissed_by"] == ("user" if notice_state == "queued" else None)
+    assert undo["text"].endswith(
+        f"The card stays closed, since step {listing['id']} moved to item {destination}. The tasks on it are open again."
+    )
+
+
+def test_undo_with_an_older_page_works_after_dismissing_a_republished_list(world: World) -> None:
+    listed = _item(world, "note:a")
+    destination = _item(world, "note:destination")
+    listing = _list(world, [listed]).json()["step"]
+    merged = world.client.post("/api/items/merge", headers=world.user(), json={
+        "side": "note:cleanup", "into": "note:destination", "note": "Both cover the same cleanup.",
+    })
+    assert merged.status_code == 200, merged.text
+    [moved] = _steps(world, destination)
+    restored = _step(world, "note:destination", moved["need"])
+    assert restored["id"] == listing["id"] and not restored["withdrawn_at"]
+
+    headers = world.user()
+    assert world.client.post(f"/api/steps/{listing['id']}/dismiss", json={}, headers=headers).status_code == 200
+    reopened = world.client.post(f"/api/steps/{listing['id']}/reopen", json={}, headers=headers)
+    assert reopened.status_code == 200, reopened.text
+    assert reopened.json()["status"] == "open"
 
 
 def test_an_unticked_task_stays_open(world: World) -> None:
@@ -227,6 +317,120 @@ def test_undo_sets_the_message_to_the_listing_session_aside(world: World) -> Non
     finally:
         conn.close()
     assert told == [{"state": "failed", "dismissed_by": "user"}]
+
+
+@pytest.mark.parametrize(("notice_state", "reports_failure"), [("queued", True), ("sent", True), ("sent", False)])
+def test_partial_batch_undo_does_not_claim_every_task_reopened(
+    world: World, notice_state: str, reports_failure: bool,
+) -> None:
+    first, second = _item(world, "note:a"), _item(world, "note:b")
+    destination = _item(world, "note:destination")
+    listing = _list(world, [first, second]).json()["step"]
+    headers = world.user()
+    assert _press(world, listing["id"], [first, second], headers).json()["finished"] == [first, second]
+    conn = db.connect(world.db_path)
+    try:
+        conn.execute("UPDATE messages SET state = ? WHERE step_id = ? AND author = 'cockpit'", (notice_state, listing["id"]))
+    finally:
+        conn.close()
+
+    merged = world.client.post("/api/items/merge", headers=headers, json={
+        "side": "note:a", "into": "note:destination", "note": "Both tasks cover the same work.",
+    })
+    assert merged.status_code == 200, merged.text
+    refused = world.client.post(f"/api/items/{first}/reopen", headers=headers)
+    assert refused.status_code == 409, refused.text
+    assert world.client.post(f"/api/items/{second}/reopen", headers=headers).status_code == 200
+    body = {"item_id": listing["item_id"], "undo_unconfirmed": [first]} if reports_failure else {}
+    reopened = world.client.post(f"/api/steps/{listing['id']}/reopen", headers=headers, json=body)
+    assert reopened.status_code == 200, reopened.text
+    assert _item_state(world, first)["merged_into"] == destination
+    assert _item_state(world, second)["stage"] == "building"
+
+    conn = db.connect(world.db_path)
+    try:
+        closed, undo = db.rows(conn.execute(
+            "SELECT text, dismissed_by FROM messages WHERE step_id = ? AND author = 'cockpit' ORDER BY id",
+            (listing["id"],),
+        ).fetchall())
+    finally:
+        conn.close()
+    assert closed["dismissed_by"] == ("user" if notice_state == "queued" else None)
+    assert f"reopened the card on step {listing['id']}" in undo["text"]
+    assert (f"Undo could not confirm reopening item {first}." in undo["text"]) == reports_failure
+    assert "open again" not in undo["text"]
+
+
+def test_a_full_batch_undo_after_the_notice_went_out_says_the_tasks_reopened(world: World) -> None:
+    first, second = _item(world, "note:a"), _item(world, "note:b")
+    listing = _list(world, [first, second]).json()["step"]
+    headers = world.user()
+    assert _press(world, listing["id"], [first, second], headers).json()["finished"] == [first, second]
+    conn = db.connect(world.db_path)
+    try:
+        conn.execute("UPDATE messages SET state = 'sent' WHERE step_id = ? AND author = 'cockpit'", (listing["id"],))
+    finally:
+        conn.close()
+    for item_id in (first, second):
+        assert world.client.post(f"/api/items/{item_id}/reopen", headers=headers).status_code == 200
+    body = {"item_id": listing["item_id"], "undo_unconfirmed": []}
+    assert world.client.post(f"/api/steps/{listing['id']}/reopen", headers=headers, json=body).status_code == 200
+    conn = db.connect(world.db_path)
+    try:
+        undo = conn.execute(
+            "SELECT text FROM messages WHERE step_id = ? AND author = 'cockpit' ORDER BY id DESC LIMIT 1",
+            (listing["id"],),
+        ).fetchone()["text"]
+    finally:
+        conn.close()
+    assert undo.endswith(f"reopened the card on step {listing['id']} using Undo. The tasks on it are open again.")
+
+
+def test_undo_of_dismissal_preserves_a_queued_batch_undo_report(world: World) -> None:
+    listed = _item(world, "note:a")
+    listing = _list(world, [listed]).json()["step"]
+    headers = world.user()
+    assert _press(world, listing["id"], [listed], headers).status_code == 200
+    conn = db.connect(world.db_path)
+    try:
+        conn.execute("UPDATE messages SET state = 'sent' WHERE step_id = ?", (listing["id"],))
+        reopen = f"/api/steps/{listing['id']}/reopen"
+        body = {"item_id": listing["item_id"], "undo_unconfirmed": [listed]}
+        assert world.client.post(reopen, headers=headers, json=body).status_code == 200
+        undo = conn.execute("SELECT MAX(id) FROM messages WHERE step_id = ?", (listing["id"],)).fetchone()[0]
+        conn.execute("UPDATE messages SET state = 'queued' WHERE id = ?", (undo,))
+        assert world.client.post(f"/api/steps/{listing['id']}/dismiss", headers=headers, json={}).status_code == 200
+        assert world.client.post(reopen, headers=headers, json={}).status_code == 200
+        assert conn.execute("SELECT state FROM messages WHERE id = ?", (undo,)).fetchone()[0] == "queued"
+    finally:
+        conn.close()
+
+
+def test_failed_batch_undo_report_leaves_the_card_and_notice_as_they_were(world: World, monkeypatch) -> None:
+    listed = _item(world, "note:a")
+    listing = _list(world, [listed]).json()["step"]
+    assert _press(world, listing["id"], [listed], world.user()).status_code == 200
+    conn = db.connect(world.db_path)
+    try:
+        conn.execute("UPDATE messages SET state = 'queued' WHERE step_id = ?", (listing["id"],))
+        notice = conn.execute("SELECT id FROM messages WHERE step_id = ?", (listing["id"],)).fetchone()[0]
+
+        def failed_prompt(*args, **kwargs):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        client = TestClient(world.client.app, base_url=ORIGIN, raise_server_exceptions=False)
+        client.cookies = world.client.cookies
+        reopen = f"/api/steps/{listing['id']}/reopen"
+        body = {"item_id": listing["item_id"], "undo_unconfirmed": [listed]}
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "cockpit_prompt", failed_prompt)
+            assert client.post(reopen, headers=world.user(), json=body).status_code >= 500
+        assert _step_status(world, listing["id"]) == "done"
+        assert conn.execute("SELECT state FROM messages WHERE id = ?", (notice,)).fetchone()[0] == "queued"
+        assert client.post(reopen, headers=world.user(), json=body).status_code == 200
+        assert _step_status(world, listing["id"]) == "open"
+    finally:
+        conn.close()
 
 
 def test_a_rewrite_of_only_a_tasks_why_is_new_text_with_its_own_writing_mark(world: World) -> None:

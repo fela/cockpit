@@ -7,6 +7,9 @@ The parent `SKILL.md` and [Writing a card](writing-a-card.md) apply too.
 ## Screenshots and images
 
 Show more screenshots, not fewer. Take them where the work runs, or on a preview with realistic data.
+A change to how something looks gets two screenshots of the same view, before and after, each showing the spot that changed.
+For something removed, the before shows it and the after shows the same spot without it.
+Fill the preview with data that makes the changed part appear, and look at each screenshot before placing it.
 When a live page needs a sign-in you lack, say so and show the preview instead.
 Attach screenshots and graphs with `cockpit image add`. Place each relied-on image where the reader needs it:
 `![The corrected sign-up form](image:ID)`. Other images remain under the item's collapsed image list.

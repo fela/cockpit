@@ -181,6 +181,33 @@ def test_cockpit_get_lists_the_idle_sessions_the_sweeper_may_close(world: World,
     assert entries[SESSION_B]["close_refusal"] == "its turn is under way"
 
 
+def test_the_session_lists_name_items_the_session_is_on_through_a_wait_or_a_step(world: World, tmp_path: Path) -> None:
+    # The lists name the items the page counts a session on: its own, those waiting on it, those whose step names it.
+    world.cache.sessions = [idle(tmp_path, name="Alex asks")]
+    agent = TestClient(world.client.app, base_url=ORIGIN)
+    item = {"key": "note:w", "title": "waits on it", "waiting_on": [{"kind": "agent", "who": SESSION_A}]}
+    agent.put("/api/items", json=item, headers=world.agent())
+    state = world.client.get("/api/state").json()
+    waits = f"{state['items'][0]['id']} waits on it"
+    assert f"\n    items: {waits}\n" in cli.summary(state) + "\n"
+    assert f"\n    items: {waits}\n" in cli.board_text(world.client.get("/api/sweeps/board").json()) + "\n"
+    # An open step keeps the session off the idle list; busy only through background work, it is on the quiet list.
+    world.cache.sessions = [
+        replace(make_session(SESSION_A, pid=99, state="working"), status="busy", tempo="idle", job_state="idle",
+                in_flight=["local_bash"])
+    ]
+    agent.put("/api/items", json={"key": "note:s", "title": "its step"}, headers=world.agent())
+    step = {"item_key": "note:s", "need": "decide", "ask": "A or B?", "session_id": SESSION_A}
+    put = agent.post("/api/steps", json=step, headers=world.agent())
+    assert put.status_code == 200, put.text
+    state = world.client.get("/api/state").json()
+    # Both items are named, in the state's order, which sorts by a time with one-second steps.
+    named = {waits, f"{put.json()['step']['item_id']} its step"}
+    for text in (cli.summary(state), cli.board_text(world.client.get("/api/sweeps/board").json())):
+        lines = [line.removeprefix("    items: ") for line in text.splitlines() if line.startswith("    items: ")]
+        assert [set(line.split("; ")) for line in lines] == [named]
+
+
 # SPEC SESSION-15: Cockpit stops a session itself once it has been idle an hour.
 NOW = datetime.fromisoformat("2026-01-06T12:00:00Z")
 

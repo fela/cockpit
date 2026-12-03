@@ -303,6 +303,22 @@ def test_local_setup_preserves_unicode_in_toml(tmp_path, monkeypatch):
         config.setup.cache_clear()
 
 
+def test_local_setup_tells_you_to_check_out_a_branch_when_head_is_detached(tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "cockpit"
+    (repo / "docs").mkdir(parents=True)
+    (repo / "docs" / "SPEC.md").write_text("spec\n")
+    folder = tmp_path / "config"
+    monkeypatch.setattr(config, "CONFIG_DIR", folder)
+    monkeypatch.setattr(config, "SETUP_PATH", folder / "setup.toml")
+    monkeypatch.setattr(config, "LOCAL_LOGIN_PATH", folder / "local-login-token")
+    monkeypatch.setattr(local, "codex_command", lambda: "codex")
+    monkeypatch.setattr(local.subprocess, "run", lambda args, **kwargs: subprocess.CompletedProcess(args, 0, ""))
+
+    assert local.main(["setup", "--local", "--repo", str(repo)]) == 1
+    assert "check out a branch first" in capsys.readouterr().err
+    assert not folder.exists()
+
+
 def deploy_world(tmp_path, monkeypatch, *, imports=True):
     """A Cockpit checkout on `release` with a committed file and an uncommitted edit, a LaunchAgent naming the
     service's Python, and fakes for uv, the scratch import and the restart; returns what they were asked to do."""
@@ -646,6 +662,55 @@ def test_server_start_tightens_only_its_private_data_directories(tmp_path, monke
     data.rmdir()
     config.private_data_dirs()
     assert data.stat().st_mode & 0o777 == backups.stat().st_mode & 0o777 == 0o700
+
+
+def test_daily_backup_keeps_seven_daily_copies(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from cockpit import db, server
+
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "cockpit.db")
+    monkeypatch.setattr(config, "BACKUP_DIR", backups)
+    db.connect(config.DB_PATH).close()
+    today = datetime(2026, 11, 28, 23, 59, tzinfo=UTC)
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return today
+
+    monkeypatch.setattr(server, "datetime", FixedClock)
+
+    def copy(days_ago):
+        return backups / f"cockpit-{(today - timedelta(days=days_ago)).strftime('%Y-%m-%d')}.db"
+
+    for days_ago in (1, 6, 7, 14):
+        copy(days_ago).write_bytes(b"")
+    server.backup_once()
+    assert sorted(path.name for path in backups.iterdir()) == sorted(copy(days_ago).name for days_ago in (6, 1, 0))
+
+
+def test_daily_backup_leaves_the_days_copy_and_replaces_a_cut_off_one(tmp_path, monkeypatch):
+    from cockpit import db, server
+
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "cockpit.db")
+    monkeypatch.setattr(config, "BACKUP_DIR", backups)
+    db.connect(config.DB_PATH).close()
+    server.backup_once()
+    (copy,) = backups.iterdir()
+    copy.write_bytes(b"the day's copy")
+    (backups / f"{copy.name}.part").write_bytes(b"cut off")
+    server.backup_once()
+    assert sorted(path.name for path in backups.iterdir()) == [copy.name, f"{copy.name}.part"]
+    assert copy.read_bytes() == b"the day's copy"
+    copy.unlink()
+    server.backup_once()
+    assert [path.name for path in backups.iterdir()] == [copy.name]
+    assert copy.read_bytes().startswith(b"SQLite format 3")
 
 
 def test_google_mode_keeps_its_browser_requests_unchanged(world):
