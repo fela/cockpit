@@ -90,12 +90,12 @@ def test_failures_start_an_item_and_a_session_in_cockpits_checkout_that_hold_the
     item_id = store.handed_warnings(conn)["hub-failing-codex"]
     item = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
     assert item["title"] == "Codex hub requests failing"
-    assert item["summary"].startswith("Cockpit started this on its own: 55 of 155 Codex requests")
+    assert item["summary"].startswith("Cockpit started this on its own after 55 of 155 Codex account attempts")
     assert item["priority"] == "high"
     world.deliverer.send(sent[0])
     args, cwd = world.runner.calls[-1]
     assert cwd == world.checkout
-    assert any("Cockpit started this investigation on its own" in arg and "55 of 155 Codex requests" in arg
+    assert any("Cockpit started this investigation on its own" in arg and "55 failed attempts out of 155" in arg
                for arg in args)
 
     # The next reads while the failures go on start nothing more.

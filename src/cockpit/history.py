@@ -85,6 +85,8 @@ STORY_ENTRIES = 40
 STORY_LINE = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2})(?: UTC)?: (\S.*)")
 # The story's first line: one sentence on the whole task so far, which the step card keeps in view (NEXT-52).
 STORY_SUMMARY = "Summary: "
+# How the model's notes to itself have opened; an untimed entry of the story opens otherwise, e.g. "You asked …".
+STORY_NOTE_START = re.compile(r"(let me fix|wait|correction|fix)\b", re.IGNORECASE)
 ATTEMPTS = 2
 # Summaries pause this long after a limit whose end Claude's answer does not name, such as a short model cooldown.
 LIMIT_PAUSE = timedelta(minutes=30)
@@ -117,12 +119,13 @@ class Limited(SummaryError):
         self.resets = resets
 
 
+# A long item's history parses and writes many timestamps, and strptime and strftime are slow.
 def _iso(moment: datetime) -> str:
-    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return moment.isoformat(timespec="seconds")[:19] + "Z"
 
 
 def _parse(stamp: str) -> datetime:
-    return datetime.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=UTC)
+    return datetime.fromisoformat(stamp[:19]).replace(tzinfo=UTC)
 
 
 def record_version(conn: sqlite3.Connection, step_id: int, actor: str, at: str) -> None:
@@ -149,8 +152,9 @@ def record_version(conn: sqlite3.Connection, step_id: int, actor: str, at: str) 
 def _timestamp(value: Any) -> str | None:
     if not isinstance(value, str) or len(value) < 19:
         return None
+    # strptime, unlike _parse, refuses a time without seconds, a zone offset in place of them, or a space for the T.
     try:
-        return _iso(_parse(value))
+        return _iso(datetime.strptime(value[:19], "%Y-%m-%dT%H:%M:%S"))
     except ValueError:
         return None
 
@@ -447,7 +451,7 @@ def item_history(conn: sqlite3.Connection, item_id: int, now: datetime, working:
     # A Codex turn's times are kept to the millisecond (two turns can end in one second); every time below is
     # compared as text in whole seconds, where "10:00:00.500Z" would sort before "10:00:00Z".
     for turn in turns:
-        turn["started_at"], turn["ended_at"] = _iso(_parse(turn["started_at"])), _iso(_parse(turn["ended_at"]))
+        turn["started_at"], turn["ended_at"] = turn["started_at"][:19] + "Z", turn["ended_at"][:19] + "Z"
     others = db.rows(
         conn.execute(
             f"SELECT id, author, text, created_at, sent_at FROM messages WHERE author != 'user'"
@@ -751,6 +755,40 @@ def story_lines(text: str) -> list[dict[str, str]]:
     return lines
 
 
+def _story_note(line: str) -> bool:
+    """Whether a line of a story reply is the model's note to itself, such as "Wait, I must copy times exactly.":
+    neither a summary nor a dated line, and with no digits, which a misdated entry would carry."""
+    return not line.startswith(STORY_SUMMARY) and STORY_LINE.fullmatch(line) is None and not any(
+        char.isdigit() for char in line
+    )
+
+
+def _story_reply(text: str) -> tuple[str, list[str]]:
+    """The story to keep from the model's reply, and the correction notes dropped from it. The model sometimes
+    stops, writes a note and starts over: the last note followed by a new summary line opens the rewrite, which
+    replaces everything before it, and notes that open like a correction (STORY_NOTE_START) between the summary line
+    and the first dated line are dropped. Any other note could stand for a lost or changed line, so that story is
+    refused."""
+    lines = text.splitlines()
+    notes = []
+    restarts = [i for i in range(len(lines) - 1) if _story_note(lines[i]) and lines[i + 1].startswith(STORY_SUMMARY)]
+    if restarts:
+        notes.append(lines[restarts[-1]])
+        lines = lines[restarts[-1] + 1:]
+    while (
+        len(lines) > 1 and lines[0].startswith(STORY_SUMMARY) and _story_note(lines[1])
+        and STORY_NOTE_START.match(lines[1])
+    ):
+        notes.append(lines.pop(1))
+    if len(lines) > 1 and lines[0].startswith(STORY_SUMMARY) and lines[1].startswith(STORY_SUMMARY):
+        raise SummaryError("the story has more than one summary line")
+    story = "\n".join(lines)
+    story_lines(story)
+    if story_summary(story) is None:
+        raise SummaryError(f"the story has no summary line first: {story[:200]}")
+    return story, notes
+
+
 def _clip(text: str) -> str:
     flat = " ".join(text.split())
     return flat if len(flat) <= STORY_TEXT_CHARS else flat[:STORY_TEXT_CHARS] + " […]"
@@ -976,9 +1014,12 @@ def summarize_next(conn: sqlite3.Connection, ask: Ask) -> str | None:
         try:
             line = ask(kind, record["text"])
             if kind == "story":
-                story_lines(line)
-                if story_summary(line) is None:
-                    raise SummaryError(f"the story has no summary line first: {line[:200]}")
+                line, notes = _story_reply(line)
+                if notes:
+                    log.info(
+                        "accepted %s after dropping the model's correction notes: %s", record["ref"],
+                        " | ".join(notes)[:400],
+                    )
             if kind == "goals":
                 line = goals_label(line)
         except (Limited, Stopped):

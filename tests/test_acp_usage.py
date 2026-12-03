@@ -1,4 +1,4 @@
-"""Gemini's and Grok's use per session for the Usage page (SPEC SESSION-32), and Grok Build's sign-in step (SESSION-30),
+"""Gemini's and Grok's use per session for the Usage page (SPEC SESSION-38), and Grok Build's sign-in step (SESSION-30),
 against the stand-in agent (fake_acp.py)."""
 
 from __future__ import annotations

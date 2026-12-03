@@ -2,9 +2,15 @@
 // Serves this checkout with serve_preview.py and adds one Codex command request to each /api/state and /api/listed
 // answer, so no Codex runs. The answer endpoint is held for two seconds:
 // - Run takes the card and its Inbox row off before the server answers, and they stay off once it accepted;
-// - a refused Deny brings the card back with the server's reason on it.
-// Prints one line per check, saves screenshots as codex-card-<width>-*.png in the work folder, and exits 1 when one
-// failed.  Usage, from the checkout: node tests/browser/codex_request_card.cjs
+// - a refused Deny brings the card back with the server's reason on it;
+// - an answer that meets Cockpit restarting (its proxy's bare 502, to the answer and to state reads) brings the card
+//   back saying Cockpit may be restarting, with its buttons held. While the card's words are out of view a toast says
+//   it instead, and it goes once they come into view, so the two never show together. At 1280 px the card is
+//   Gemini's, answered with Allow once, and the restart ends its request: once Cockpit is back the card is gone. At
+//   390 px it is Codex's, answered with Run while the user goes to Inbox, and the card takes answers again once a
+//   state read gets through.
+// Prints one line per check, saves screenshots as codex-card-<width>-*.png in the work folder (the 1280 px restart one
+// as gemini-card-1280-restarting.png), and exits 1 when one failed.  Usage, from the checkout: node tests/browser/codex_request_card.cjs
 
 "use strict";
 
@@ -24,13 +30,22 @@ const HOLD = 2000;
 
 // The request the user runs and the one whose Deny is refused ask different things, so the screenshots tell them apart.
 function codexRequest(id) {
-  const run = id.startsWith("run");
+  const run = !id.startsWith("deny");
+  // As acp_agent.py puts a Gemini shell call on the page.
+  if (id === "away1280") return {
+    id, request_id: 7, method: "session/request_permission", provider: "gemini",
+    params: { threadId: "44444444-4444-4444-8444-444444444444", reason: "May I list the exports to check the weekly reminder file?",
+      cwd: "/home/u/dev/tasks", command: "ls /tmp/tasks-export", shell: true, paths: [], diffs: [], outsideSandbox: false,
+      availableDecisions: ["accept", "decline", "cancel"] },
+  };
   return {
     id, request_id: 7, method: "item/commandExecution/requestApproval",
     params: { threadId: "44444444-4444-4444-8444-444444444444", turnId: "t1", itemId: "i1",
       reason: run ? "May I list the exports to check the weekly reminder file?" : "May I delete last month's exports?",
       command: run ? "/bin/bash -lc 'ls /tmp/tasks-export'" : "/bin/bash -lc 'rm -r /tmp/tasks-export/2026-10'",
-      cwd: "/home/u/dev/tasks" },
+      cwd: "/home/u/dev/tasks",
+      // A card with the checker's review note too, so the toast follows the answer's notice and not that note.
+      ...(id.startsWith("away") && { review: "The checker found nothing risky in this call." }) },
   };
 }
 
@@ -53,14 +68,20 @@ async function main() {
       // Each look has its own two requests: one the user runs, one whose Deny the server refuses.
       const accepted = `run${width}`;
       const refused = `deny${width}`;
-      const open = new Set([accepted, refused]);
+      const restarting = `away${width}`;
+      const open = new Set([accepted, refused, restarting]);
       const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme: scheme });
       await context.setExtraHTTPHeaders({ cookie: `${info.name}=${info.value}` });
       const requests = () => [...open].map(codexRequest);
+      // While Cockpit restarts, its proxy answers every request with a bare 502.
+      let down = false;
       await context.route("**/api/state", async (route) => {
+        if (down) return route.fulfill({ status: 502, body: "" }).catch(() => {});
         const full = await fullState(route).catch(() => null);
         if (!full) return;
-        const state = await full.response.json();
+        // A read still under way when the look's context closes has nothing left to answer.
+        const state = await full.response.json().catch(() => null);
+        if (!state) return;
         await route.fulfill({ ...full, json: { ...state, codex_requests: requests(), away: null } }).catch(() => {});
       });
       await context.route("**/api/listed", async (route) => {
@@ -76,6 +97,10 @@ async function main() {
         answers.push({ id, body: route.request().postDataJSON(), at: Date.now() });
         await sleep(HOLD);
         answered.set(id, Date.now());
+        if (id === restarting) {
+          await route.fulfill({ status: 502, body: "" }).catch(() => {});
+          return;
+        }
         if (id === refused) {
           await route.fulfill({ status: 409, contentType: "application/json", json: { detail: "Codex already ended that turn" } }).catch(() => {});
           return;
@@ -153,6 +178,70 @@ async function main() {
       check(reason.card && reason.error.includes("Codex already ended that turn"),
         `${at}: a refused answer brings the card back with the reason ${JSON.stringify(reason)}`);
       await page.screenshot({ path: path.join(work, `codex-card-${width}-refused.png`) });
+
+      await openCard(restarting);
+      const held = () => page.evaluate((key) => {
+        const card = [...document.querySelectorAll(`#next [data-codex="${key}"]`)].find((el) => !el.closest(".motion-ghost, .close-copy"));
+        const note = card?.querySelector(".answer-notice");
+        const box = note?.getBoundingClientRect();
+        return { card: Boolean(card), row: Boolean(document.querySelector(`#sidebar li.warn-row[data-codex="${key}"]`)),
+          note: note?.textContent || "", noteInView: Boolean(box && box.height > 0 && box.top >= 0 && box.bottom <= window.innerHeight),
+          error: card?.querySelector(".request-error")?.textContent || "",
+          buttons: [...(card?.querySelectorAll("button.button") || [])].map((button) => button.disabled),
+          toast: document.getElementById("toast").hidden ? "" : document.getElementById("toast").textContent };
+      }, restarting);
+      const sentBefore = answers.length;
+      down = true;
+      await page.locator(`#next [data-codex="${restarting}"]`).getByRole("button", { name: phone ? "Run" : "Allow once", exact: true }).click();
+      // On the phone the user goes to Inbox while the answer is on its way, so the card's words are hidden.
+      if (phone) await page.evaluate(() => setPhoneScreen(true, false));
+      await sleep(HOLD + 800);
+      const first = await held();
+      check(!(first.toast && first.noteInView) && (first.noteInView || first.toast.includes("Cockpit may be restarting"))
+        && (!phone || !first.noteInView), `${at}: the failed answer says so once, on the card or in a toast ${JSON.stringify(first)}`);
+      // On a short screen the toast stays while the card's words are only partly in view, and goes once all of them are.
+      if (phone) {
+        await page.setViewportSize({ width, height: 300 });
+        await openCard(restarting);
+        // Size the window so its bottom edge cuts through the note, whatever the page's scroll height.
+        const noteBox = () => page.evaluate((key) => {
+          const card = [...document.querySelectorAll(`#next [data-codex="${key}"]`)].find((el) => !el.closest(".motion-ghost, .close-copy"));
+          const box = card.querySelector(".answer-notice").getBoundingClientRect();
+          return { top: box.top, bottom: box.bottom };
+        }, restarting);
+        const box = await noteBox();
+        await page.setViewportSize({ width, height: Math.round((box.top + box.bottom) / 2) });
+        await sleep(300);
+        const cut = await noteBox();
+        const partly = cut.top < page.viewportSize().height && cut.bottom > page.viewportSize().height;
+        const clipped = await held();
+        check(partly && clipped.toast.includes("Cockpit may be restarting"),
+          `${at} short: the toast stays while the card's words are partly in view ${JSON.stringify({ partly, ...clipped })}`);
+        await page.setViewportSize({ width, height: 900 });
+        await sleep(300);
+        const whole = await held();
+        check(whole.noteInView && !whole.toast, `${at} short: the toast goes once the card's words are in view ${JSON.stringify(whole)}`);
+      }
+      if (!first.noteInView) await openCard(restarting);
+      const away = await held();
+      const words = phone ? "Cockpit may be restarting. Answer again once it is back."
+        : "Cockpit may be restarting, which would end Gemini's request.";
+      check(away.card && away.noteInView && away.note.includes(words) && !away.error && away.buttons.length > 0
+        && away.buttons.every(Boolean) && !away.toast && answers.length === sentBefore + 1,
+        `${at}: the card comes back saying Cockpit may be restarting, its buttons held, and no toast with it ${JSON.stringify(away)}`);
+      await page.screenshot({ path: path.join(work, `${phone ? "codex" : "gemini"}-card-${width}-restarting.png`) });
+      // A restart ends a Gemini request (acp_agent.py), so Cockpit comes back without it; a Codex request outlives it.
+      if (!phone) open.delete(restarting);
+      down = false;
+      const settled = (state) => (phone ? state.card && !state.note : !state.card && !state.row);
+      let freed = await held();
+      for (let waited = 0; !settled(freed) && waited < 20e3; waited += 250) {
+        await sleep(250);
+        freed = await held();
+      }
+      check(settled(freed) && freed.buttons.every((disabled) => !disabled), phone
+        ? `${at}: once a state read gets through, the card takes answers again ${JSON.stringify(freed)}`
+        : `${at}: once Cockpit is back without the request, its card and row are gone ${JSON.stringify(freed)}`);
 
       const fits = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
       check(fits, `${at}: nothing is wider than the window`);

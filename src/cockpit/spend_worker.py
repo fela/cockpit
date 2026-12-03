@@ -28,6 +28,14 @@ class _PublishingIndex(spend.SpendIndex):
 
     def _read(self, path: Path, known: spend.Transcript | None, size: int) -> None:
         super()._read(path, known, size)
+        self._publish(path)
+
+    def load(self, path: Path, now: datetime) -> None:
+        super().load(path, now)
+        for file in self._files:
+            self._publish(file)
+
+    def _publish(self, path: Path) -> None:
         # send serializes before returning, so a later refresh cannot mutate a record still being sent.
         try:
             self.output.send(("transcript", path, self._files[path], self.unpriced))
@@ -44,12 +52,14 @@ class _ForwardLogs(logging.Handler):
         self.output.send(("log", record.name, record.levelno, self.format(record)))
 
 
-def _run(projects_dir: Path, output: Connection) -> None:
+def _run(projects_dir: Path, saved: Path, output: Connection) -> None:
     root = logging.getLogger()
     root.handlers = [_ForwardLogs(output)]
     root.setLevel(logging.INFO)
     index = _PublishingIndex(projects_dir, output)
+    saved_at: float | None = None
     try:
+        index.load(saved, datetime.now(UTC))
         while True:
             started = time.monotonic()
             try:
@@ -63,6 +73,9 @@ def _run(projects_dir: Path, output: Connection) -> None:
             else:
                 output.send(("ready", index.ready_at))
                 log.info("Claude use counted in %.1f s", time.monotonic() - started)
+                if saved_at is None or time.monotonic() - saved_at >= spend.SAVE_SECONDS:
+                    saved_at = time.monotonic()
+                    spend.save_timed(index.save, saved, "Claude")
             time.sleep(spend.REFRESH_SECONDS)
     except (BrokenPipeError, EOFError):
         pass  # The web server closed its end of the private pipe.
@@ -89,6 +102,11 @@ class Worker:
                         self.index.unpriced = unpriced
                         self.index._version += 1
                 elif kind == "ready":
+                    try:
+                        self.index.precompute()
+                    except Exception:
+                        # The receiver keeps taking updates; the page works the results out itself and fails there.
+                        log.exception("working out the page's Claude usage ahead of its polls failed")
                     self.index.ready_at = values[0]
                 elif kind == "log":
                     name, level, message = values
@@ -112,11 +130,12 @@ class Worker:
             self.thread.join(1)
 
 
-def start(index: spend.SpendIndex) -> Worker:
-    """Start a parser with its own Python interpreter; only the parent/child pipe carries parsed records."""
+def start(index: spend.SpendIndex, saved: Path) -> Worker:
+    """Start a parser with its own Python interpreter; only the parent/child pipe carries parsed records. The parser
+    starts from what it saved in `saved` and saves there as it goes."""
     context = multiprocessing.get_context("spawn")
     reader, writer = context.Pipe(duplex=False)
-    process = context.Process(target=_run, args=(index.projects_dir, writer), name="cockpit-usage-index", daemon=True)
+    process = context.Process(target=_run, args=(index.projects_dir, saved, writer), name="cockpit-usage-index", daemon=True)
     try:
         process.start()
     except BaseException:

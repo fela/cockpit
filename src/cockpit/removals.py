@@ -11,14 +11,13 @@ import sqlite3
 import subprocess
 import threading
 import time
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from cockpit import config, db, store
 from cockpit.accounts import retired
 from cockpit.config import Account
-from cockpit.sessions import Session
+from cockpit.sessions import Session, fields, from_fields
 
 log = logging.getLogger(__name__)
 
@@ -207,8 +206,9 @@ def ask(conn: sqlite3.Connection, session: Session, flags: list[str], tree: dict
     conn.execute(
         "INSERT OR REPLACE INTO session_removals (session_id, session, flags, worktree, asked_at)"
         " VALUES (?, ?, ?, ?, ?)",
-        # The time takes the form of a job file's `updatedAt`, so keeps compares the two as text.
-        (session.session_id, json.dumps(asdict(session)), json.dumps(flags), tree and json.dumps(tree), db.now_iso()),
+        # The time takes the form of a job file's `updatedAt`, so keeps compares the two as text. The empty `intent`
+        # keeps the record readable by the release before, whose Session still requires it.
+        (session.session_id, json.dumps(fields(session) | {"intent": ""}), json.dumps(flags), tree and json.dumps(tree), db.now_iso()),
     )
 
 
@@ -229,7 +229,7 @@ def listed(db_path: Path) -> list[Session]:
         rows = conn.execute("SELECT session, COALESCE(removed_at, asked_at) FROM session_removals").fetchall()
     finally:
         conn.close()
-    return [Session(**json.loads(session) | {"removed_at": removed_at}) for session, removed_at in rows]
+    return [from_fields(json.loads(session) | {"removed_at": removed_at}) for session, removed_at in rows]
 
 
 def flags(conn: sqlite3.Connection, session_id: str) -> list[str]:

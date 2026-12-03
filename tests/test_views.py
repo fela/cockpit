@@ -29,13 +29,17 @@ def test_spawned_page_reads_match_inline_reads_and_observe_later_changes(world):
     world.cache.sessions = [replace(world.cache.sessions[0], pid=123, job_state="working", tempo="blocked")]
     transcript(sessions.PROJECTS_DIR, SESSION_A, [assistant("answer", text("Pick A or B?"))])
     args = (world.db_path, "user", world.cache.sessions, ["a warning"], world.settings.checkouts_dir, set())
-    expected = views.read(*args)
     pool = views.Pool(config.SETUP_PATH, parts.PACKAGE, sessions.PROJECTS_DIR)
     try:
+        # Starting the worker can cross a clock minute, and the state holds minute-resolution times such
+        # as local_now. So the worker starts first, and the compared read must match an inline read on one side of it.
+        pool.read(*args)
+        before = views.read(*args)
         actual = pool.read(*args)
-        for state in (expected.state, actual.state):
+        after = views.read(*args)
+        for state in (before.state, actual.state, after.state):
             state.pop("now")
-        assert actual == expected
+        assert actual in (before, after)
         assert actual.state["waiting_sessions"][0]["last_message"] == "Pick A or B?"
 
         # The real HTTP route uses the same worker after a write, with fresh database and transcript data.

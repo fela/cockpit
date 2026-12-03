@@ -3,13 +3,14 @@ routes, tags, state or table; with it the part loads from the public code alone,
 
 from __future__ import annotations
 
+import dataclasses
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from cockpit import config, db, parts
+from cockpit import config, db, hub, parts
 from tests.conftest import World, use_hub
 from tests.fake_hub import FakeHub
 from tests.test_parts import client
@@ -121,6 +122,12 @@ def test_a_wrong_hub_field_is_named(tmp_path: Path, table: str, names: str) -> N
         read(tmp_path, table)
 
 
+@pytest.mark.parametrize("url", ["http://[::1", "http://host:abc", "http://host:65536", "http://:8317"])
+def test_a_malformed_hub_address_stops_the_setup(tmp_path: Path, url: str) -> None:
+    with pytest.raises(config.SetupError, match=r"\[hub\]\.url must be the hub's http:// or https:// address without a path"):
+        read(tmp_path, f'[hub]\nurl = "{url}"\nkey_file = "/k"\n')
+
+
 @pytest.mark.parametrize("table", [
     '[hub]\nkey_file = "/k"\n',
     '[hub]\nurl = "http://127.0.0.1:1"\n',
@@ -151,6 +158,18 @@ def test_a_hub_table_added_after_start_reaches_no_hub_reader(world: World, tmp_p
         assert parts.codex_weeks(conn) == []
         assert parts.provider_availability(conn, datetime.now(UTC)) is None
         assert parts.model_capacity(conn, datetime.now(UTC)) is None
+    finally:
+        conn.close()
+
+
+def test_rebuilding_without_the_hub_drops_its_reader(hub_on, world: World, monkeypatch) -> None:
+    conn = db.connect(world.db_path)
+    try:
+        assert hub.reader_for(conn) is not None
+        setup = dataclasses.replace(config.setup(), hub=None)
+        monkeypatch.setattr(config, "setup", lambda: setup)
+        client(world, parts.installed())
+        assert hub.reader_for(conn) is None
     finally:
         conn.close()
 

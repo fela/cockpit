@@ -762,5 +762,15 @@ def test_hook_exits_2_with_the_reason_on_stderr() -> None:
     assert (passed.returncode, passed.stderr) == (0, "")
 
 
+def test_hook_lets_a_call_through_without_loading_the_configuration() -> None:
+    passed = subprocess.run(
+        [sys.executable, "-c", "import sys; from cockpit.attribution import main; main(); "
+         "print(sorted(name for name in ('cockpit.config', 'dataclasses') if name in sys.modules))"],
+        input=json.dumps(bash(f"timeout 30 gh pr comment 10 --body {shlex.quote(SIGNED)}")),
+        capture_output=True, text=True, check=True,
+    )
+    assert passed.stdout == "[]\n"
+
+
 def test_hook_refuses_a_call_it_cannot_read() -> None:
     assert run_hook("not json").returncode == 2

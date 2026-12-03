@@ -8,6 +8,7 @@ import logging
 import os
 import sqlite3
 import stat
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -299,6 +300,63 @@ def test_completed_write_with_failed_audit_still_reports_unknown_safely(gateway,
     assert "private audit failure detail" not in caplog.text
 
 
+def test_failure_audit_that_fails_after_cancellation_is_still_logged(gateway, monkeypatch, caplog):
+    _, server, identity, _, upstream = gateway
+    server.store.update_access(identity, "read_write")
+    upstream.fail_call = True
+    audit = server.store.audit
+    auditing = threading.Event()
+    release = threading.Event()
+
+    def slow_failing_audit(conn, status, client, provider, tool):
+        if status == "write.unknown":
+            auditing.set()
+            release.wait(5)
+            raise sqlite3.OperationalError("private audit failure detail")
+        audit(conn, status, client, provider, tool)
+
+    monkeypatch.setattr(server.store, "audit", slow_failing_audit)
+
+    async def exercise():
+        pending = asyncio.create_task(server.call(identity, "linear__create_issue", {"id": "A-12"}))
+        await asyncio.to_thread(auditing.wait, 5)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        release.set()
+
+    # asyncio.run waits for the shielded audit thread before returning.
+    asyncio.run(exercise())
+    assert "Connector audit failed" in caplog.text
+    assert "private audit failure detail" not in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+def test_argument_checks_and_failure_audits_run_off_the_event_loop(gateway, monkeypatch):
+    _, server, identity, _, upstream = gateway
+    server.store.update_access(identity, "read_write")
+    upstream.fail_call = True
+    on_loop = []
+
+    def tracked(original):
+        def run(*args):
+            try:
+                asyncio.get_running_loop()
+                on_loop.append(original.__name__)
+            except RuntimeError:
+                pass
+            return original(*args)
+        return run
+
+    monkeypatch.setattr(connector_gateway, "check_arguments", tracked(connector_gateway.check_arguments))
+    monkeypatch.setattr(server.store, "audit", tracked(server.store.audit))
+    assert connector_gateway.WRITE_UNKNOWN in call(gateway, "linear__create_issue").json()["result"]["content"][0]["text"]
+    with server.store.connection() as conn:
+        assert [row[0] for row in conn.execute("SELECT status FROM audit WHERE tool='create_issue'")] == [
+            "write.started", "write.unknown"]
+    assert on_loop == []
+
+
 def test_unavailable_connector_is_visible_without_hiding_healthy_provider(gateway, caplog):
     client, server, _, token, _ = gateway
     configure(server.store, "slack", expires=0)
@@ -332,10 +390,10 @@ def test_overlapping_catalogs_share_only_the_pending_lookup_and_filter_by_curren
             return await original(session)
 
         monkeypatch.setattr(server, "tools", hold_tools)
-        abandoned = asyncio.create_task(server.catalog(identity))
+        abandoned = asyncio.create_task(server.catalog(identity, use_cache=True))
         await pending.wait()
-        reader_check = asyncio.create_task(server.catalog(identity))
-        writer_check = asyncio.create_task(server.catalog(writer))
+        reader_check = asyncio.create_task(server.catalog(identity, use_cache=True))
+        writer_check = asyncio.create_task(server.catalog(writer, use_cache=True))
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         abandoned.cancel()
@@ -347,10 +405,83 @@ def test_overlapping_catalogs_share_only_the_pending_lookup_and_filter_by_curren
         assert "linear__create_issue" in [tool.name for tool in writer_tools]
         assert len([request for request in upstream.requests if b'"method":"tools/list"' in request.content]) == 1
 
-        await server.catalog(identity)
+        server.catalogs.clear()
+        await server.catalog(identity, use_cache=True)
         assert len([request for request in upstream.requests if b'"method":"tools/list"' in request.content]) == 2
 
     asyncio.run(exercise())
+
+
+def test_tool_lists_reuse_the_catalog_until_it_expires_or_its_authorization_changes(gateway):
+    client, server, identity, token, upstream = gateway
+
+    def listed():
+        return [tool["name"] for tool in rpc(client, token, "tools/list").json()["result"]["tools"]]
+
+    def upstream_lists():
+        return len([request for request in upstream.requests if b'"method":"tools/list"' in request.content])
+
+    assert listed() == [connector_gateway.STATUS_TOOL, "linear__get_issue"]
+    upstream.names = ["get_issue", "list_issues"]
+    assert listed() == [connector_gateway.STATUS_TOOL, "linear__get_issue"]
+    assert upstream_lists() == 1
+    # Each tool call still checks the provider's current list and schema before dispatch.
+    assert call(gateway, "linear__list_issues").json()["result"]["isError"] is False
+    assert upstream_lists() == 2
+    server.catalogs["linear"] = server.catalogs["linear"]._replace(expires=0)
+    assert listed() == [connector_gateway.STATUS_TOOL, "linear__get_issue", "linear__list_issues"]
+    assert upstream_lists() == 3
+
+    upstream.names = ["get_issue", "create_issue"]
+    server.store.signout("linear")
+    assert listed() == [connector_gateway.STATUS_TOOL]
+    configure(server.store)
+    assert listed() == [connector_gateway.STATUS_TOOL, "linear__get_issue"]
+    assert upstream_lists() == 4
+    # The cached catalog holds every published tool; each list filters it by the client's current access.
+    server.store.update_access(identity, "read_write")
+    assert listed() == [connector_gateway.STATUS_TOOL, "linear__get_issue", "linear__create_issue"]
+    assert upstream_lists() == 4
+
+
+def test_cached_catalog_reloads_once_a_grant_without_refresh_token_expires(gateway):
+    import time
+
+    client, server, _, token, upstream = gateway
+    grant = server.store.provider("linear")["grant"] | {"refresh_token": None, "expires": time.time() + 3600}
+    server.store.save_identity("linear", "grant", grant)
+
+    def listed():
+        return [tool["name"] for tool in rpc(client, token, "tools/list").json()["result"]["tools"]]
+
+    assert listed() == [connector_gateway.STATUS_TOOL, "linear__get_issue"]
+    server.store.save_identity("linear", "grant", grant | {"expires": time.time() - 1})
+    assert listed() == [connector_gateway.STATUS_TOOL]
+    linear = next(row for row in call(gateway, connector_gateway.STATUS_TOOL, {}).json()["result"]["structuredContent"][
+        "connectors"] if row["provider"] == "linear")
+    assert not linear["available"] and "expired" in linear["error"]
+    assert len([request for request in upstream.requests if b'"method":"tools/list"' in request.content]) == 1
+
+
+def test_status_tool_checks_live_availability_while_tool_lists_use_the_cache(gateway):
+    client, server, _, token, upstream = gateway
+
+    def listed():
+        return [tool["name"] for tool in rpc(client, token, "tools/list").json()["result"]["tools"]]
+
+    def status():
+        rows = call(gateway, connector_gateway.STATUS_TOOL, {}).json()["result"]["structuredContent"]["connectors"]
+        return next(row for row in rows if row["provider"] == "linear")
+
+    assert listed() == [connector_gateway.STATUS_TOOL, "linear__get_issue"]
+    assert status()["available"] is True
+
+    def unavailable():
+        raise httpx.ConnectError("connector down")
+
+    upstream.before_list = unavailable
+    assert listed() == [connector_gateway.STATUS_TOOL, "linear__get_issue"]
+    assert status()["available"] is False
 
 
 def test_catalog_rechecks_signout_while_waiting_for_other_providers(gateway, caplog, monkeypatch):
@@ -358,8 +489,8 @@ def test_catalog_rechecks_signout_while_waiting_for_other_providers(gateway, cap
     linear_finished = asyncio.Event()
     original = server.provider_catalog
 
-    async def check(provider):
-        result = await original(provider)
+    async def check(provider, *, use_cache):
+        result = await original(provider, use_cache=use_cache)
         if provider == "linear":
             linear_finished.set()
         elif provider == "slack":
@@ -506,6 +637,29 @@ def test_schema_cannot_fetch_external_resources(gateway, schema):
     response = call(gateway)
     assert response.json()["result"]["isError"] is True
     assert not gateway[-1].calls
+
+
+def test_repeated_tool_lists_check_each_schema_once_off_the_event_loop(gateway, monkeypatch):
+    client, _, _, token, _ = gateway
+    gateway[-1].schema = {"type": "object", "properties": {"only_this_test": {"type": "string"}}}
+    connector_gateway.checked_schema.cache_clear()
+    checks = []
+    original = Draft202012Validator.check_schema
+
+    def check(schema):
+        try:
+            asyncio.get_running_loop()
+            on_loop = True
+        except RuntimeError:
+            on_loop = False
+        checks.append((schema, on_loop))
+        original(schema)
+
+    monkeypatch.setattr(Draft202012Validator, "check_schema", check)
+    for _ in range(3):
+        listed = rpc(client, token, "tools/list").json()["result"]["tools"]
+        assert "linear__get_issue" in [tool["name"] for tool in listed]
+    assert checks == [(gateway[-1].schema, False)]
 
 
 @pytest.mark.parametrize("token", ["", "invalid", "t" * 40])
@@ -821,7 +975,19 @@ def test_cli_creation_requires_explicit_access_even_when_printing_token(capsys):
 
 
 @pytest.fixture
-def shared_claude(tmp_path, monkeypatch, claude_accounts):
+def private_folder():
+    """A data folder of the test's own with no `.git` above it. Codex's Linux sandbox keeps an empty /tmp/.git in
+    place while a command of its runs, and the native check refuses a data folder below one. /dev/shm stays writable
+    and clean inside that sandbox."""
+    import sys
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir="/dev/shm" if sys.platform == "linux" else None) as folder:
+        yield Path(folder)
+
+
+@pytest.fixture
+def shared_claude(tmp_path, private_folder, monkeypatch, claude_accounts):
     import sys
     import time
 
@@ -859,9 +1025,9 @@ print("FAKE_PRIVATE_NATIVE_ERROR", file=sys.stderr)
     script.chmod(0o700)
     monkeypatch.setenv("PATH", str(binary_folder) + ":" + os.environ["PATH"])
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/unrelated-profile")
-    store = Store(tmp_path / "shared-store")
+    store = Store(private_folder / "shared-store")
     gateway_claude.bind(store, "linear", account.name, "linear")
-    monkeypatch.setattr(config, "DB_PATH", tmp_path / "cockpit.db")
+    monkeypatch.setattr(config, "DB_PATH", private_folder / "cockpit.db")
     return store, account, path, key, script, record
 
 
@@ -1163,6 +1329,53 @@ def test_shared_catalog_hides_tools_if_source_disappears_during_check(gateway, s
     result = call(gateway, connector_gateway.STATUS_TOOL, {}).json()["result"]["structuredContent"]
     linear = next(row for row in result["connectors"] if row["provider"] == "linear")
     assert not linear["available"] and "existing Cockpit" in linear["error"]
+
+
+def test_shared_cached_catalog_reloads_after_the_claude_token_changes(gateway, shared_claude):
+    from cockpit import gateway_claude
+
+    client, server, _, token, upstream = gateway
+    gateway_claude.bind(server.store, "linear", "personal", "linear")
+
+    def listed():
+        return [tool["name"] for tool in rpc(client, token, "tools/list").json()["result"]["tools"]]
+
+    def upstream_lists():
+        return len([request for request in upstream.requests if b'"method":"tools/list"' in request.content])
+
+    assert listed() == [connector_gateway.STATUS_TOOL, "linear__get_issue"]
+    assert listed() == [connector_gateway.STATUS_TOOL, "linear__get_issue"]
+    assert upstream_lists() == 1
+    shared_entry(shared_claude, accessToken="switched-account-token")
+    assert listed() == [connector_gateway.STATUS_TOOL, "linear__get_issue"]
+    assert upstream_lists() == 2
+    shared_claude[2].write_text(json.dumps({"mcpOAuth": {}}))
+    assert listed() == [connector_gateway.STATUS_TOOL]
+    assert upstream_lists() == 2
+
+
+def test_shared_cached_catalog_reloads_once_the_claude_token_needs_renewal(gateway, shared_claude, monkeypatch):
+    from cockpit import gateway_claude
+
+    client, server, _, token, upstream = gateway
+    gateway_claude.bind(server.store, "linear", "personal", "linear")
+
+    def listed():
+        return [tool["name"] for tool in rpc(client, token, "tools/list").json()["result"]["tools"]]
+
+    assert listed() == [connector_gateway.STATUS_TOOL, "linear__get_issue"]
+    # The source token now has less time left than the renewal window, so the next list renews it first.
+    monkeypatch.setattr(gateway_claude, "RENEW_BEFORE", 3660)
+    renewals = []
+
+    def native_check(*_):
+        renewals.append(True)
+        shared_entry(shared_claude, accessToken="renewed-access", expiresAt=9_999_999_999_999)
+
+    monkeypatch.setattr(gateway_claude, "native_check", native_check)
+    assert listed() == [connector_gateway.STATUS_TOOL, "linear__get_issue"]
+    assert renewals == [True]
+    assert len([request for request in upstream.requests if b'"method":"tools/list"' in request.content]) == 2
 
 
 def test_shared_endpoint_preserves_read_and_read_write_roles(gateway, shared_claude):

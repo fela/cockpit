@@ -98,6 +98,10 @@
   function awayClock() {
     return { ...reading(), answered: lastAnswer };
   }
+  // Whether Cockpit was away (`awaySince`) at any time from `performance.now()` value `at` until now.
+  function metAwaySince(at) {
+    return awaySince !== null || awayEndedAt >= at;
+  }
   // The `performance.now()` when Cockpit first answered 502, 503 or 504, or a try met no connection, since it last
   // answered otherwise, or null: the start of the time Cockpit was away, which the page's error reports carry.
   let awaySince = null;
@@ -459,9 +463,11 @@
   }
 
   // Leaving the page drops the actions on their way that the browser could not keep (storage blocked or full)
-  // and the presses held back behind another, so the browser asks first while any is.
+  // and the presses held back behind another, so the browser asks first while any is, and Reload greys (UI-13).
+  const losesActions = () => holding.size > 0 || [...sending].some((action) => !stored.has(action));
+  (window.leaveLoses ??= []).push(losesActions);
   addEventListener("beforeunload", (event) => {
-    if (holding.size || [...sending].some((action) => !stored.has(action))) event.preventDefault();
+    if (losesActions()) event.preventDefault();
   });
 
   // A press the page holds back until Cockpit answered the one before it: leaving the page asks first until
@@ -1049,6 +1055,7 @@
   window.readThroughRestart = readThroughRestart;
   window.readWithin = readWithin;
   window.awayClock = awayClock;
+  window.metAwaySince = metAwaySince;
   window.noteAnswered = noteAnswered;
   window.drainAnswer = drainAnswer;
   window.sendPressed = sendPressed;

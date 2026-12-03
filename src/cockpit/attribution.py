@@ -21,10 +21,7 @@ import os
 import re
 import shlex
 import sys
-from dataclasses import dataclass
 from typing import Any
-
-from cockpit.config import user_name
 
 MARK = "[Claude Code]"
 # Linear's comment tool from the claude.ai connector, and from Linear's MCP server added to the machine as `linear`.
@@ -137,7 +134,7 @@ def refusal(call: dict[str, Any]) -> str | None:
         if tool_input.get("action") in ARTIFACT_READS:
             return None
         return (
-            f"{user_name()} shares HTML pages through Cockpit, not Claude artifacts. Write the page as one"
+            f"{_user_name()} shares HTML pages through Cockpit, not Claude artifacts. Write the page as one"
             " self-contained HTML file and run `cockpit page add ITEM --file PAGE.html --title \"...\" --as NAME`"
             " (ITEM: your item's key or id); `cockpit page update ID ...` replaces it under the same link."
             " Link the printed URL from your step or message."
@@ -148,18 +145,20 @@ def refusal(call: dict[str, Any]) -> str | None:
     return None
 
 
-@dataclass
+# Plain classes, not dataclasses: importing dataclasses slows the hook's start.
 class Shell:
     """A shell call as bash reads its words: `text` without its heredocs' text, comments and line continuations, each
     heredoc's operator holding its number in `heredocs`; each heredoc's text, with whether bash expands it; and the
     text of each command substitution inside double quotes or backticks, whose commands are no words of `text`."""
 
-    text: str
-    heredocs: list[tuple[str, bool]]
-    substitutions: list[str]
+    __slots__ = ("text", "heredocs", "substitutions")
+
+    def __init__(self, text: str, heredocs: list[tuple[str, bool]], substitutions: list[str]) -> None:
+        self.text = text
+        self.heredocs = heredocs
+        self.substitutions = substitutions
 
 
-@dataclass
 class Post:
     """A GitHub post's command as gh reads its arguments: the options that give its text, each as its kind ("text",
     "file", or for gh api's --input the file of a JSON request, "json" or "graphql") and value, the repositories it
@@ -167,27 +166,47 @@ class Post:
     queries, each as its kind (the query as "text", the "file" that holds it, or the "graphql" request file of
     --input) and value, and whether it is a `gh api` call."""
 
-    bodies: list[tuple[str, str]]
-    repos: list[str]
-    stdin: list[tuple[str, str]]
-    queries: list[tuple[str, str]]
-    api: bool
+    __slots__ = ("bodies", "repos", "stdin", "queries", "api")
+
+    def __init__(
+        self,
+        bodies: list[tuple[str, str]],
+        repos: list[str],
+        stdin: list[tuple[str, str]],
+        queries: list[tuple[str, str]],
+        api: bool,
+    ) -> None:
+        self.bodies = bodies
+        self.repos = repos
+        self.stdin = stdin
+        self.queries = queries
+        self.api = api
 
 
-@dataclass
 class Earlier:
     """What the commands before a post in its call did, as far as the hook can follow them: the folder the post runs
     in (None when the hook cannot tell); the files a plain `cat > FILE <<'EOF'` wrote, by which file it is
     (`_identity`), each with its place among the commands and its text (None when the hook cannot tell whether it
     ran); and the place of the last other command, which may have changed any file or variable (-1 for none)."""
 
-    folder: str | None
-    files: dict[str, tuple[int, tuple[str, bool] | None]]
-    changed: int
+    __slots__ = ("folder", "files", "changed")
+
+    def __init__(self, folder: str | None, files: dict[str, tuple[int, tuple[str, bool] | None]], changed: int) -> None:
+        self.folder = folder
+        self.files = files
+        self.changed = changed
+
+
+def _user_name() -> str:
+    """The user's name for a refusal's text. Cockpit's configuration loads only here: Claude Code starts the hook for
+    many calls it lets through, and those need only the call itself."""
+    from cockpit.config import user_name
+
+    return user_name()
 
 
 def _example() -> str:
-    return f"**[Claude Code]** _written and posted by Claude Code on {user_name()}'s behalf_"
+    return f"**[Claude Code]** _written and posted by Claude Code on {_user_name()}'s behalf_"
 
 
 def _slack_refusal(tool_input: dict[str, Any], field: str) -> str | None:
@@ -197,7 +216,7 @@ def _slack_refusal(tool_input: dict[str, Any], field: str) -> str | None:
     text = tool_input.get(field)
     if not text:
         return (
-            f"This Slack post goes out under {user_name()}'s account without text in `{field}`. Give it text that"
+            f"This Slack post goes out under {_user_name()}'s account without text in `{field}`. Give it text that"
             f" starts with the line: {_example()}"
         )
     return _check(text, "This Slack post")
@@ -215,8 +234,8 @@ def _check(text: str | None, what: str) -> str | None:
     if MARK in first:
         return None
     return (
-        f"{what} goes out under {user_name()}'s account, so its first line must say Claude Code wrote it "
-        f"on {user_name()}'s behalf. Start the text with: {_example()}"
+        f"{what} goes out under {_user_name()}'s account, so its first line must say Claude Code wrote it "
+        f"on {_user_name()}'s behalf. Start the text with: {_example()}"
     )
 
 

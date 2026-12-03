@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 from cockpit import db, patterns, store
 
@@ -64,7 +65,7 @@ def test_row_rejects_malformed_json(value) -> None:
         db.row(record)
 
 
-@pytest.mark.parametrize("failing_pragma", ["journal_mode", "foreign_keys", "busy_timeout"])
+@pytest.mark.parametrize("failing_pragma", ["journal_mode", "synchronous", "foreign_keys", "busy_timeout"])
 def test_failed_connection_setup_closes_the_database(tmp_path, monkeypatch, failing_pragma):
     class FailingConnection(sqlite3.Connection):
         def execute(self, sql, *args, **kwargs):
@@ -1254,7 +1255,11 @@ def test_page_agent_activity_skips_message_bodies_after_upgrade(tmp_path):
             state.pop("now")
             state.pop("local_now")
         for each in after["items"]:
-            each.pop("compared_on")  # a column a later migration adds to items
+            for column in ("compared_on", "cover_image_id", "cover_hidden"):  # columns later migrations add to items
+                each.pop(column)
+        for each in after["messages"]:
+            for column in ("return_baseline", "files"):  # columns later migrations add to messages
+                each.pop(column)
         assert after == before
         query = next(query for query in queries if "MAX(created_at) AS at FROM messages" in query)
         plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
@@ -1307,7 +1312,11 @@ def test_page_reads_sends_failures_and_sweeps_by_index_after_upgrade(tmp_path):
             state.pop("now")
             state.pop("local_now")
         for each in after[0]["items"]:
-            each.pop("compared_on")  # a column a later migration adds to items
+            for column in ("compared_on", "cover_image_id", "cover_hidden"):  # columns later migrations add to items
+                each.pop(column)
+        for each in after[0]["messages"]:
+            for column in ("return_baseline", "files"):  # columns later migrations add to messages
+                each.pop(column)
         assert after == before
         for marker, index in (("state = 'sent' AND item_id IS NOT NULL", "messages_sent_session"),
                               ("(state = 'failed' AND dismissed_at IS NULL)", "messages_state"),
@@ -1315,7 +1324,6 @@ def test_page_reads_sends_failures_and_sweeps_by_index_after_upgrade(tmp_path):
             query = next(query for query in queries if marker in query)
             plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
             assert any(index in line for line in plan), (index, plan)
-        # Nearly every message is sent, so the models read stays a table scan rather than most of messages_state.
         queries.clear()
         conn.set_trace_callback(queries.append)
         try:
@@ -1323,6 +1331,65 @@ def test_page_reads_sends_failures_and_sweeps_by_index_after_upgrade(tmp_path):
         finally:
             conn.set_trace_callback(None)
         plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + queries[0])]
-        assert not any("messages_state" in line for line in plan), plan
+        assert plan == ["SCAN messages USING INDEX messages_model_choice"], plan
     finally:
         conn.close()
+
+
+def test_a_merged_item_a_message_took_up_again_is_archived_again(tmp_path: Path) -> None:
+    conn = database_at(tmp_path / "cockpit.db", 138)
+    try:
+        at = "2026-12-01T13:00:00Z"
+        for item_id, merged_into, archived in ((1, None, 0), (2, 1, 0), (3, 1, 1)):
+            conn.execute(
+                "INSERT INTO items (id, key, title, sessions, created_at, updated_at, updated_by, user_fields, archived,"
+                " merged_into) VALUES (?, ?, 'T', '[]', ?, ?, 'user', '[]', ?, ?)",
+                (item_id, f"note:{item_id}", at, at, archived, merged_into),
+            )
+        db.migrate(conn)
+        assert dict(conn.execute("SELECT id, archived FROM items").fetchall()) == {1: 0, 2: 1, 3: 1}
+    finally:
+        conn.close()
+
+
+def test_a_commit_returns_without_waiting_for_the_disk(tmp_path: Path) -> None:
+    # The real connect: the test suite's own wrapper turns syncing off.
+    conn = db.connect.__wrapped__(tmp_path / "sync.db")
+    # 1 is NORMAL: in WAL mode the log is flushed at checkpoints, not at every commit.
+    assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    conn.close()
+
+
+def test_a_write_that_takes_access_away_waits_for_the_disk(tmp_path: Path) -> None:
+    conn = db.connect.__wrapped__(tmp_path / "durable.db")
+    try:
+        db.migrate(conn)
+        item = store.upsert_item(conn, {"key": "note:durable", "title": "Durable"}, "user")
+        page = store.add_item_page(conn, item["id"], "Report", "<p>hi</p>", "user")
+        store.set_page_sharing(conn, page["id"], "anyone", page["revision"], None, "user")
+        statements: list[str] = []
+        conn.set_trace_callback(statements.append)
+        store.set_page_sharing(conn, page["id"], "me", None, None, "user")
+        conn.set_trace_callback(None)
+        # 2 is FULL: the commit that stops the link waits for the disk; later commits go back to NORMAL (1).
+        assert statements[1] == "PRAGMA synchronous = FULL"
+        assert statements.index("COMMIT") < statements.index("PRAGMA synchronous = 1")
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+        with db.transaction(conn), pytest.raises(RuntimeError, match="on its own"):
+            with db.durable_transaction(conn):
+                pass
+    finally:
+        conn.close()
+
+
+def test_the_running_app_keeps_the_write_ahead_log_between_requests(world) -> None:
+    log = world.db_path.with_name(world.db_path.name + "-wal")
+    with TestClient(world.client.app) as client:
+        client.get("/healthz")
+        conn = db.connect(world.db_path)
+        conn.execute("INSERT INTO messages (author, session_id, text, state, created_at) VALUES ('cockpit', 's', 'x', 'queued', ?)",
+                     (db.now_iso(),))
+        conn.close()
+        assert log.exists()
+    assert not log.exists()

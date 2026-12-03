@@ -15,7 +15,7 @@ from html import escape as html_escape
 from pathlib import Path
 from typing import Any
 
-from cockpit import accounts, auth, config, db, github, history, parts, patterns, projects, rank, spend, timesheet
+from cockpit import accounts, auth, config, db, github, history, parts, patterns, projects, rank, spend, stages, timesheet
 from cockpit.config import user_name
 from cockpit.failures import failure_reason
 from cockpit.render import (
@@ -27,7 +27,7 @@ from cockpit.render import (
     step_figures,
     step_markdown_html,
 )
-from cockpit.sessions import Session, as_dict, last_message, prefixed, received, skills_loaded
+from cockpit.sessions import Session, as_dict, last_message, one_line, prefixed, received, skills_loaded
 
 log = logging.getLogger(__name__)
 
@@ -80,6 +80,13 @@ IMAGE_TYPES: dict[str, Callable[[bytes], bool]] = {
     "image/webp": lambda content: content[:4] == b"RIFF" and content[8:12] == b"WEBP",
 }
 IMAGE_FIELDS = "id, item_id, content_type, size, created_at, added_by"
+# Files of any kind the user sends with a message (SPEC MSG-18), such as a zip of logs: each at most this
+# big, and at most this many on one message. The bytes stay on disk in Cockpit's data folder, for the session to
+# read there; the database keeps only what they are and where.
+FILE_MAX_BYTES = 100 * 1024 * 1024
+MESSAGE_FILES_MAX = 10
+FILE_FIELDS = "id, item_id, name, size, content_type, path, created_at, added_by"
+FILE_NAME_MAX = 200
 # HTML pages sessions share on an item (SPEC API-3): at most this many per item, each at most this big.
 ITEM_PAGES_MAX = 10
 PAGE_MAX_BYTES = 10 * 1024 * 1024
@@ -395,6 +402,9 @@ def refuse_long_stored_title(item: sqlite3.Row | None, fields: dict[str, Any], a
     kept it, so a whole sentence headed the item's card for as long as the task lived. A to-do of a text run on
     several models (SPEC SESSION-31) counts its title without the model's name that Add put in front of it. The
     item keeps that name in `compared_on`, so words the user adds later leave the exemption in place."""
+    if item is not None:
+        # The write is refused on a merged item anyway; the agent then learns where it goes instead of renaming it.
+        refuse_on_merged_item(dict(item), actor)
     if not actor.startswith("agent:") or item is None or "title" in fields:
         return
     title = item["title"]
@@ -459,8 +469,7 @@ def upsert_item(conn: sqlite3.Connection, fields: dict[str, Any], actor: str) ->
     note on any other put is refused. An agent's put
     that leaves shipped work with no next move is refused until the agent puts the finish step (`_refuse_untended`,
     SPEC STATE-5); `finish_how` says which close asked. An agent's move to stage done of an item whose PR merged closes it with
-    no finish step (`_merged_pull`, SPEC CONTROL-15): the response names the PR in `merged`, and the user's next
-    step shows a line on it (`merged_closes`). So does an agent's move to stage done, with a note, of a to-do the
+    no finish step (`_merged_pull`, SPEC CONTROL-15): the response names the PR in `merged`. So does an agent's move to stage done, with a note, of a to-do the
     user added as fire and forget (SPEC CONTROL-24) or of a recurring item (CONTROL-33): the response's `alone` is
     true. `pinned` is
     the user's alone (SPEC CONTROL-13): it sets `pinned_at`, which keeps the time of the
@@ -468,12 +477,16 @@ def upsert_item(conn: sqlite3.Connection, fields: dict[str, Any], actor: str) ->
     """
     now = db.now_iso()
     note = fields.get("note", "")
-    merged = _merged_pull(conn, fields, actor)
+    merge = _merged_pull(conn, fields, actor)
+    merged = None
     with db.transaction(conn):
         _check_goal(conn, fields)  # here: asking GitHub above takes seconds, and the user can drop the goal meanwhile
         existing = db.row(conn.execute("SELECT * FROM items WHERE key = ?", (fields["key"],)).fetchone())
         if existing is not None:
             refuse_on_merged_item(existing, actor)
+            if existing["merged_into"] is not None and "archived" in fields and not fields["archived"]:
+                main = joined_item(conn, existing["id"])
+                raise Conflict(f"Item {existing['id']} ({existing['title']}) was merged into item {main}. Open item {main} instead.")
         # Only a put that leaves shipped work with no next move is refused (SPEC STATE-5): one that finds it so goes
         # through, so a finish step the user dismissed is not asked for again on every put.
         untended = existing is not None and _shipped_untended(conn, existing, None)
@@ -494,11 +507,14 @@ def upsert_item(conn: sqlite3.Connection, fields: dict[str, Any], actor: str) ->
             if actor != "user":
                 raise Forbidden(f"only {user_name()} pins or unpins an item")
             changes["pinned_at"] = ((existing and existing["pinned_at"]) or now) if fields["pinned"] else None
+        # Hide picture and Show picture on the card's ⋯ are the user's alone (SPEC NEXT-68).
+        if "cover_hidden" in fields and actor != "user":
+            raise Forbidden(f"only {user_name()} hides or shows an item's picture")
         kept: list[str] = []
         closing = bool(changes.get("archived")) or changes.get("stage") == "done"
         finishes = None
         alone = False
-        # Which exception an agent's close with no finish step used, kept on its event (`merged_closes`).
+        # Which exception an agent's close with no finish step used, kept on its event.
         alone_recurring = False
         if actor != "user":
             # What the agent's close would have done: the user decides it on the finish step. A task the user
@@ -511,14 +527,14 @@ def upsert_item(conn: sqlite3.Connection, fields: dict[str, Any], actor: str) ->
                 finishes = "close"
             elif changes.get("stage") == "done":
                 finishes = "complete"
-            # The PR GitHub confirmed must still be the item's: a put in between may have changed its links.
+            # The PRs GitHub was asked about must still be the item's: a put in between may have changed its links.
             if (
-                finishes == "complete" and merged is not None and existing is not None
-                and _pull_of(existing, fields) == merged and _merge_closes(conn, existing)
+                finishes == "complete" and merge is not None and existing is not None
+                and _pulls_of(existing, fields) == merge[1] and _merge_closes(conn, existing)
             ):
                 finishes = None
+                merged = merge[0]
             else:
-                merged = None
                 # A fire-and-forget to-do's session closes it itself (SPEC CONTROL-24), and so does the session of
                 # a schedule's latest run's own item when the run has nothing to report (CONTROL-33), on the terms a
                 # merge does. A recurring item that several runs share stays open for the next run.
@@ -769,27 +785,33 @@ def _free_finish_need(taken: set[str]) -> str:
     return next(need for need in ("complete", *(f"complete:{n}" for n in range(2, len(taken) + 2))) if need not in taken)
 
 
-def _merged_pull(conn: sqlite3.Connection, fields: dict[str, Any], actor: str) -> str | None:
-    """The PR of the item, as `owner/repo#number`, when an agent's put moves the open item to stage done and GitHub
-    reports the PR merged: a merge needs no finish step from the user (SPEC CONTROL-15)."""
+def _merged_pull(conn: sqlite3.Connection, fields: dict[str, Any], actor: str) -> tuple[str, list[str]] | None:
+    """The item's first own PR, as `owner/repo#number`, and every PR the item names, when an agent's put moves the
+    open item to stage done and GitHub reports each own PR merged: a merge needs no finish step from the user (SPEC
+    CONTROL-15). The item's own PRs are its `gh:` key's and the linked ones the user opened; a linked PR someone
+    else opened is there for reference."""
     if actor == "user" or fields.get("stage") != "done" or fields.get("archived"):
         return None
     existing = db.row(conn.execute("SELECT * FROM items WHERE key = ?", (fields["key"],)).fetchone())
     if existing is None or existing["archived"] or existing["stage"] == "done":
         return None
-    ref = _pull_of(existing, fields)
-    if ref is None:
+    refs = _pulls_of(existing, fields)
+    if not refs:
         return None
+    keyed = github.GH_KEY.match(existing["key"])
+    key = f"{keyed[1]}#{keyed[2]}" if keyed else None
     try:
-        return ref if github.pull_merged(ref) else None
+        merges = github.ask_merges(refs)
     except github.GitHubError as exc:
-        log.error("could not ask GitHub whether %s merged, so item %s gets a finish step: %s", ref, existing["id"], exc)
+        log.error("could not ask GitHub whether %s merged, so item %s gets a finish step: %s", ", ".join(refs), existing["id"], exc)
         return None
+    own = [ref for ref in refs if merges[ref].mine or (ref == key and merges[ref].pull)]
+    return (own[0], refs) if own and all(merges[ref].merged for ref in own) else None
 
 
-def _pull_of(item: dict[str, Any], fields: dict[str, Any]) -> str | None:
-    """The PR of the item as the put leaves it: the put's links replace the item's."""
-    return github.pull_ref(item | ({"links": fields["links"]} if "links" in fields else {}))
+def _pulls_of(item: dict[str, Any], fields: dict[str, Any]) -> list[str]:
+    """The PRs the item names as the put leaves it: the put's links replace the item's."""
+    return stages.pull_refs(item | ({"links": fields["links"]} if "links" in fields else {}))
 
 
 def _merge_closes(conn: sqlite3.Connection, item: dict[str, Any]) -> bool:
@@ -812,7 +834,7 @@ def _close_by_agent(
     """Record an agent's close that asks no finish step: an `item.merged` event for an item whose PR merged (SPEC
     CONTROL-15), an `item.finished_alone` event for a fire-and-forget to-do (CONTROL-24) or a recurring item
     (CONTROL-33). Also a closure, which the
-    item's row in Finished this week names (`how_done`); the user's next step names the event (`merged_closes`). Its
+    item's row in Finished this week names (`how_done`). Its
     finish steps close as done."""
     _record_closure(conn, "item", item_id, item_id, "stage done", actor, now, note)
     patterns.record(conn, kind, actor, item_id, None, None, data)
@@ -957,21 +979,101 @@ def _reply_lines(asked: dict[str, Any], who: str, note: str) -> list[str]:
     return [f"**You wrote{when}:** {_clip(asked['text'], 300)}", reply]
 
 
+def _version_snapshot(row: sqlite3.Row) -> tuple[Any, ...]:
+    """Compare step_versions rows semantically, normalizing JSON fields so compact and spaced JSON match."""
+    values: list[Any] = []
+    for field in history.VERSION_FIELDS:
+        raw = row[field]
+        if field in history.VERSION_JSON and isinstance(raw, str):
+            try:
+                values.append(json.loads(raw))
+                continue
+            except ValueError:
+                pass
+        values.append(raw)
+    return tuple(values)
+
+
+def _rewritten_since_handoff(
+    conn: sqlite3.Connection, step_id: int, asked: dict[str, Any], *, finishing: bool
+) -> bool:
+    """Whether an agent changed the step's text after the user handed it over (`asked`).
+
+    On a finish step, uses `return_baseline` (captured after pre-hand-off held edits applied, separate from
+    `step_version` which NEXT-17 uses for the card the user saw). Legacy pre-migration hand-offs have
+    `return_baseline = NULL` and compare strictly later timestamps so an unchanged same-second card is not mistaken
+    for a rewrite. Ordinary steps keep using `step_version`. Comparing normalized snapshots ensures reverting to the
+    exact pre-hand-off card does not keep stale buttons."""
+    baseline_id = asked.get("return_baseline") if finishing else asked["step_version"]
+    if baseline_id is None:
+        if finishing:
+            return bool(conn.execute(
+                "SELECT 1 FROM step_versions WHERE step_id = ? AND actor != 'user'"
+                " AND julianday(at) > julianday(?)",
+                (step_id, asked["created_at"]),
+            ).fetchone())
+        return bool(conn.execute(
+            "SELECT 1 FROM step_versions WHERE step_id = ? AND actor != 'user' AND id > 0",
+            (step_id,),
+        ).fetchone())
+    cols = ", ".join(history.VERSION_FIELDS)
+    latest = conn.execute(
+        f"SELECT {cols} FROM step_versions WHERE step_id = ? AND actor != 'user' AND id > ?"
+        " ORDER BY id DESC LIMIT 1",
+        (step_id, baseline_id),
+    ).fetchone()
+    if latest is None:
+        return False
+    baseline = conn.execute(
+        f"SELECT {cols} FROM step_versions WHERE id = ?",
+        (baseline_id,),
+    ).fetchone()
+    return baseline is None or _version_snapshot(latest) != _version_snapshot(baseline)
+
+
+def _legacy_stale_controls(conn: sqlite3.Connection, step: dict[str, Any], asked: dict[str, Any]) -> dict[str, str]:
+    """On a pre-migration handed finish step whose ask was rewritten before upgrade, drop answers or reply_hint
+    carried over unchanged from the pre-hand-off card (SPEC NEXT-37)."""
+    if asked.get("return_baseline") is not None or not asked.get("step_ask") or step["ask"] == asked["step_ask"]:
+        return {}
+    before = conn.execute(
+        "SELECT answers, reply_hint FROM step_versions WHERE step_id = ? AND julianday(at) <= julianday(?)"
+        " ORDER BY id DESC LIMIT 1",
+        (step["id"], asked["created_at"]),
+    ).fetchone()
+    if before is None:
+        return {}
+    cleared: dict[str, str] = {}
+    try:
+        old_answers = json.loads(before["answers"]) if isinstance(before["answers"], str) else before["answers"]
+    except ValueError:
+        old_answers = before["answers"]
+    if step["answers"] and step["answers"] == old_answers:
+        cleared["answers"] = "[]"
+    if step["reply_hint"] and step["reply_hint"] == before["reply_hint"]:
+        cleared["reply_hint"] = ""
+    return cleared
+
+
 def _answer_on_step(conn: sqlite3.Connection, step: dict[str, Any], actor: str, note: str, now: str) -> None:
     """An agent gives back a step the user handed it: its reply to the user's message goes first on that step
-    (SPEC NEXT-37), inside the caller's transaction. A finish step is written again from the item and the reply
-    (`_returned_finish_text`), whose note `_require_done_note` asks for: an agent's rewrite of it since the hand-off
-    says what was still left, which the reply now answers. Another step that
-    an agent wrote again since the hand-off keeps that text; one left as it was opens with the message and the note,
-    and without a note it stays with the agent, since its text answers nothing yet."""
+    (SPEC NEXT-37), inside the caller's transaction. A finish step that an agent rewrote since the hand-off keeps
+    that card and opens its body with the user's message and the reply; one left as it was is written again from
+    the item and the reply (`_returned_finish_text`), whose note `_require_done_note` asks for, dropping the old
+    buttons and reply hint. Another step that an agent wrote again since the hand-off keeps that text; one left as
+    it was opens with the message and the note, and without a note it stays with the agent, since its text answers
+    nothing yet."""
     asked = get_message(conn, step["handoff_message_id"])
     who = actor.removeprefix("agent:")
-    if rank.finishing(step):
-        text = _returned_finish_text(get_item(conn, step["item_id"]), who, note, asked)
-    elif conn.execute(
-        "SELECT 1 FROM step_versions WHERE step_id = ? AND actor != 'user' AND id > ?",
-        (step["id"], asked["step_version"] or 0),
-    ).fetchone():
+    finishing = rank.finishing(step)
+    rewritten = _rewritten_since_handoff(conn, step["id"], asked, finishing=finishing)
+    if finishing:
+        if rewritten:
+            text = {"body": "\n\n".join([*_reply_lines(asked, who, note), step["body"]]).rstrip()}
+            text |= _legacy_stale_controls(conn, step, asked)
+        else:
+            text = _returned_finish_text(get_item(conn, step["item_id"]), who, note, asked)
+    elif rewritten:
         return
     elif not note.strip():
         words = asked["text"] if len(asked["text"]) <= 200 else asked["text"][:199] + "…"
@@ -1005,8 +1107,8 @@ def _keep_handed_finish(conn: sqlite3.Connection, step: dict[str, Any]) -> str:
         f" this message: \"{words}\". Give it back once all of that is done, with a note that says what was done,"
         " such as --note \"The Tasks CSV export now includes completed tasks. The export check passed.\""
         " While part of it is pending,"
-        " such as a PR to merge and ship or a review, keep the step. Rewrite its ask as what is left and who holds"
-        " it, and set the item's waiting_on."
+        " such as a PR to merge and ship or a review, keep the step and set the item's waiting_on (if you rewrite"
+        " the step's ask while waiting, rewrite it again to the finished card before returning it)."
     )
 
 
@@ -1153,8 +1255,8 @@ def add_item(
             )
             conn.execute("UPDATE items SET summary = ? WHERE id = ?", (summary + attached, item_id))
         patterns.record(conn, "item.added", "user", item_id, None, None, {})
-        item: dict[str, Any] = _on_board(get_item(conn, item_id), {}, set(), set(), set(), set(), set(), {}, untriaged_ids(conn), {}, {}) | {"step_sessions": [], "stalled_since": None, "ended": None}
-        item |= work_group(item, {}, {}, False, "", datetime.now(UTC), None, True)
+        item: dict[str, Any] = _on_board(get_item(conn, item_id), {}, set(), set(), set(), set(), set(), {}, untriaged_ids(conn), {}) | {"step_sessions": [], "related_sessions": [], "stalled_since": None, "ended": None}
+        item |= work_group(item, {}, {}, False, "", None, datetime.now(UTC), None, True)
         item["activity"] = "Agent starting"
         refs = mention_refs(conn)
         item |= {"summary_html": mentions_html(item["summary"], refs), "agent_summary_html": mentions_html(item["agent_summary"], refs)}
@@ -1228,14 +1330,15 @@ def fork(
 
 
 def add_more(
-    conn: sqlite3.Connection, item_id: int, text: str, images: list[int], checkouts_dir: Path
+    conn: sqlite3.Connection, item_id: int, text: str, images: list[int], files: list[int], checkouts_dir: Path
 ) -> dict[str, Any]:
     """The user adds words to a to-do they added, such as one sent before they finished writing (SPEC CONTROL-18).
     The words join the end of the item's text and go to its session. While the session is still starting, they
     join its first message, so it reads them together; with no session and no first message, the sweeper starts
     the session on the whole text. A first message still starting its session raises Conflict, as
-    `add_follow_up` does. `images`, ids of images the user put on the item with the words, go on a message to a
-    running session (SPEC MSG-18); a session that starts reads every image on the item. Returns the item and the
+    `add_follow_up` does. `images` and `files`, ids of images and files the user put on the item with the words, go on
+    a message to a running session (SPEC MSG-18); a session that starts reads every image and file on the item.
+    Returns the item and the
     message that carries the words, or None."""
     text = text.strip()
     if not text:
@@ -1258,6 +1361,7 @@ def add_more(
             target = {"item_id": item_id, "step_id": None, "session_id": session_id, "new_cwd": None}
             message = create_message(conn, "user", f"More for this to-do:\n\n{text}", target, checkouts_dir)
             message = attach_message_images(conn, message, images)
+            message = attach_message_files(conn, message, files)
         elif first is not None:
             message = add_follow_up(conn, first[0], text, checkouts_dir)
         else:
@@ -1384,7 +1488,7 @@ def _with_attachments(conn: sqlite3.Connection, items: list[dict[str, Any]]) -> 
         pages[page["item_id"]].append(
             {key: page[key] for key in ("id", "title", "size", "created_at", "updated_at", "added_by")}
         )
-    acted = _last_user_acts(conn, list(images))
+    acted = last_user_acts(conn, list(images))
     merges = item_merges(conn, list(images), acted)
     changes = step_changes(conn, list(images), acted)
     mentioned = _mentioned_links(conn, list(images))
@@ -1436,7 +1540,10 @@ def add_item_image(
     if not IMAGE_TYPES[media_type](content):
         raise Invalid(f"the body is not an {media_type} file: its first bytes do not match that type")
     with db.transaction(conn):
-        get_item(conn, item_id)
+        refuse_on_merged_item(get_item(conn, item_id), actor)
+        # The user's page drawn before a merge uploads to the side task; the message the image goes with lands on the
+        # joined one.
+        item_id = joined_item(conn, item_id)
         count = conn.execute("SELECT COUNT(*) FROM item_images WHERE item_id = ?", (item_id,)).fetchone()[0]
         if count >= ITEM_IMAGES_MAX:
             raise Conflict(f"item {item_id} already has {ITEM_IMAGES_MAX} images, the most it holds; remove one first")
@@ -1460,6 +1567,69 @@ def remove_item_image(conn: sqlite3.Connection, image_id: int, actor: str) -> di
         conn.execute("DELETE FROM item_images WHERE id = ?", (image_id,))
         patterns.record(conn, "item.image_removed", actor, image["item_id"], None, None, {"image_id": image_id})
     return image
+
+
+def file_name(name: str) -> str:
+    """`name` as the name of a file in its own folder: its last path part, with each character other than an ASCII
+    letter, digit, space, dot, dash or underscore as _, and no leading dots, which would hide it or climb a folder."""
+    safe = re.sub(r"[^A-Za-z0-9 ._-]", "_", name.replace("\\", "/").rsplit("/", 1)[-1]).lstrip(". ").rstrip()
+    if not safe:
+        raise Invalid("the file needs a name, such as build-logs.zip")
+    if len(safe) > FILE_NAME_MAX:
+        raise Invalid(f"the file's name is over {FILE_NAME_MAX} characters; rename it shorter")
+    return safe
+
+
+def add_item_file(
+    conn: sqlite3.Connection, item_id: int, name: str, content_type: str, upload: Path, files_dir: Path, actor: str
+) -> dict[str, Any]:
+    """The user or an agent puts a file of any kind on an item, to send it with a message (SPEC MSG-18).
+
+    `upload` is the request's body, already on disk in `files_dir`; it moves to `files_dir`/ID/`name` (`file_name`),
+    a folder of its own, so files with the same name stay apart. `content_type` is the request's header, kept
+    only to describe the file. Returns its metadata, with the path the session reads it at.
+    """
+    safe = file_name(name)
+    size = upload.stat().st_size
+    if size > FILE_MAX_BYTES:
+        raise TooLarge(f"the file is over {FILE_MAX_BYTES // (1024 * 1024)} MB, the most Cockpit keeps")
+    # A browser sends no type for a file it does not know, which HTTP reads as plain bytes.
+    media_type = content_type.split(";", 1)[0].strip().lower() or "application/octet-stream"
+    with db.transaction(conn):
+        refuse_on_merged_item(get_item(conn, item_id), actor)
+        # The user's page drawn before a merge uploads to the side task; the message the file goes with lands on the
+        # joined one.
+        item_id = joined_item(conn, item_id)
+        file_id = conn.execute(
+            "INSERT INTO item_files (item_id, name, size, content_type, path, created_at, added_by)"
+            " VALUES (?, ?, ?, ?, '', ?, ?)",
+            (item_id, safe, size, media_type, db.now_iso(), actor),
+        ).lastrowid
+        patterns.record(conn, "item.file_added", actor, item_id, None, None, {"file_id": file_id})
+        # A rolled-back upload can leave a folder whose id the next upload gets again.
+        folder = files_dir / str(file_id)
+        folder.mkdir(mode=0o700, exist_ok=True)
+        path = folder / safe
+        upload.replace(path)
+        conn.execute("UPDATE item_files SET path = ? WHERE id = ?", (str(path), file_id))
+        return _file_info(conn, file_id)  # ty: ignore[invalid-argument-type]
+
+
+def _file_info(conn: sqlite3.Connection, file_id: int) -> dict[str, Any]:
+    found = db.row(conn.execute(f"SELECT {FILE_FIELDS} FROM item_files WHERE id = ?", (file_id,)).fetchone())
+    if found is None:
+        raise NotFound(f"file {file_id} does not exist")
+    return found
+
+
+def set_item_cover(conn: sqlite3.Connection, image_id: int, actor: str) -> dict[str, Any]:
+    """Make one of an item's images the picture across the top of its cards (SPEC NEXT-68). It replaces the picture the
+    item had; whether the user hid the item's picture stays as they left it. Returns the item's id and its cover."""
+    with db.transaction(conn):
+        image = _image_info(conn, image_id)
+        conn.execute("UPDATE items SET cover_image_id = ? WHERE id = ?", (image_id, image["item_id"]))
+        patterns.record(conn, "item.cover_set", actor, image["item_id"], None, None, {"image_id": image_id})
+    return {"item_id": image["item_id"], "cover_image_id": image_id}
 
 
 def _page_people(conn: sqlite3.Connection, page_ids: list[int]) -> dict[int, list[str]]:
@@ -1519,7 +1689,7 @@ def find_closed(conn: sqlite3.Connection, query: str, now: datetime) -> list[dic
         return "'#' || id = ?" if ITEM_ID_WORD.fullmatch(word) else f"instr({text}, ?) > 0"
 
     rows = db.rows(conn.execute(
-        "SELECT id, key, title, project, stage, archived, archived_at, archived_by, updated_at, updated_by, pinned_at, done_at FROM items"
+        "SELECT id, key, title, project, stage, merged_into, archived, archived_at, archived_by, updated_at, updated_by, pinned_at, done_at FROM items"
         f" WHERE (archived = 1 OR stage = 'done') AND {' AND '.join(map(matching, words))}"
         " ORDER BY updated_at DESC, id DESC",
         words,
@@ -1529,7 +1699,7 @@ def find_closed(conn: sqlite3.Connection, query: str, now: datetime) -> list[dic
     return [
         {
             "id": row["id"], "key": row["key"], "title": row["title"], "project": row["project"], "stage": row["stage"],
-            "action": "archived" if row["archived"] else "stage done",
+            "merged_into": row["merged_into"], "action": "archived" if row["archived"] else "stage done",
             "closed_at": row["archived_at"] if row["archived"] else row["done_at"] or row["updated_at"],
             "closed_by": row["archived_by"] if row["archived"] else row["updated_by"], "note": "", "ended": ended.get(row["id"]),
             "done_at": row["done_at"], "updated_at": row["updated_at"],
@@ -1612,7 +1782,7 @@ def update_item_page(conn: sqlite3.Connection, page_id: int, title: str, html: s
 
 def remove_item_page(conn: sqlite3.Connection, page_id: int, actor: str) -> dict[str, Any]:
     """The user removes any page from an item; an agent only one it added. Returns the removed page's metadata."""
-    with db.transaction(conn):
+    with db.durable_transaction(conn):
         page = _page_info(conn, page_id)
         _check_page_owner(page, actor, "remove")
         conn.execute("DELETE FROM item_page_people WHERE page_id = ?", (page_id,))
@@ -1648,7 +1818,7 @@ def set_page_sharing(conn: sqlite3.Connection, page_id: int, access: str, revisi
         raise Invalid(f"access is one of {', '.join(PAGE_ACCESS)}")
     if actor != "user" and (access != "me" or people is not None):
         raise Forbidden(f"only {user_name()} shares a page or changes who it is shared with")
-    with db.transaction(conn):
+    with db.durable_transaction(conn):
         page = _page_info(conn, page_id)
         if access != "me" and page["revision"] != revision:
             raise Conflict(f"page {page_id} changed since it was opened; read the new version before sharing it")
@@ -1674,7 +1844,7 @@ def renew_public_link(conn: sqlite3.Connection, page_id: int, actor: str) -> dic
     """Give a page a new secret link, so the old one stops working for good, such as one that reached the wrong person.
     A shared page stays shared at the new link; a page shared only with the user gets it when shared again. A page
     never shared has no link to replace."""
-    with db.transaction(conn):
+    with db.durable_transaction(conn):
         page = _page_info(conn, page_id)
         if not page["public_token"]:
             return page
@@ -2148,6 +2318,13 @@ def _cards(conn: sqlite3.Connection, item_id: int, need: str) -> list[dict[str, 
     ).fetchall())
 
 
+def joined_item(conn: sqlite3.Connection, item_id: int) -> int:
+    """The item a merged item's merges end at (SPEC NEXT-55); an item never merged is its own."""
+    while (row := conn.execute("SELECT merged_into FROM items WHERE id = ?", (item_id,)).fetchone()) and row[0] is not None:
+        item_id = row[0]
+    return item_id
+
+
 def refuse_on_merged_item(item: dict[str, Any], actor: str) -> None:
     """An agent's write to an item merged into another goes to that item instead (SPEC NEXT-55)."""
     if actor == "user" or not item.get("merged_into"):
@@ -2163,7 +2340,7 @@ SQLITE_MAX_INTEGER = 2**63 - 1
 # What an item merge moves from the side item to the item it joins, by table: every row tied to the item. Events
 # move only for the side item's steps, so the joined item's own life (created, edited, completed) stays its own.
 MERGE_MOVES = (
-    ("messages", ""), ("feedback", ""), ("item_images", ""), ("item_pages", ""), ("writing_examples", ""),
+    ("messages", ""), ("feedback", ""), ("item_images", ""), ("item_files", ""), ("item_pages", ""), ("writing_examples", ""),
     ("progress_marks", ""), ("side_chats", ""), ("page_comments", ""), ("events", " AND step_id IS NOT NULL"),
     ("closures", " AND kind = 'step'"),
 )
@@ -2244,13 +2421,15 @@ def merge_item(conn: sqlite3.Connection, side_ref: int | str, main_ref: int | st
         sessions = list(dict.fromkeys(main["sessions"] + side["sessions"]))
         urls = {link["url"] for link in main["links"]}
         links = main["links"] + [link for link in side["links"] if link["url"] not in urls]
+        # The side task's picture moved with its images; it becomes the main task's when that has none.
         conn.execute(
-            "UPDATE items SET sessions = ?, links = ?, updated_at = ?, updated_by = ? WHERE id = ?",
-            (json.dumps(sessions), json.dumps(links), now, actor, main["id"]),
+            "UPDATE items SET sessions = ?, links = ?, updated_at = ?, updated_by = ?,"
+            " cover_image_id = COALESCE(cover_image_id, (SELECT cover_image_id FROM items WHERE id = ?)) WHERE id = ?",
+            (json.dumps(sessions), json.dumps(links), now, actor, side["id"], main["id"]),
         )
         conn.execute(
             "UPDATE items SET archived = 1, archived_at = ?, archived_by = ?, merged_into = ?, updated_at = ?,"
-            " updated_by = ? WHERE id = ?",
+            " updated_by = ?, cover_image_id = NULL WHERE id = ?",
             (now, actor, main["id"], now, actor, side["id"]),
         )
         merge_id = conn.execute(
@@ -2273,7 +2452,7 @@ def merge_item(conn: sqlite3.Connection, side_ref: int | str, main_ref: int | st
     }
 
 
-def _last_user_acts(conn: sqlite3.Connection, item_ids: list[int]) -> dict[int, str]:
+def last_user_acts(conn: sqlite3.Connection, item_ids: list[int]) -> dict[int, str]:
     """When the user last wrote or pressed on each of these items: their latest message on the item or one of its
     steps, or their latest press answering one of its steps (`_USER_PRESSES`). Items they never acted on are left out."""
     marks = ", ".join("?" for _ in item_ids)
@@ -2293,7 +2472,7 @@ def item_merges(
     conn: sqlite3.Connection, item_ids: list[int], acted: dict[int, str]
 ) -> dict[int, list[dict[str, Any]]]:
     """Each item's merges the user has not acted on since (SPEC NEXT-55): the page shows them as a banner on the
-    item's card until the user's next message or press on the item. `acted` is `_last_user_acts` for these items.
+    item's card until the user's next message or press on the item. `acted` is `last_user_acts` for these items.
     Oldest first."""
     if not item_ids:
         return {}
@@ -2347,7 +2526,7 @@ def step_changes(
     press on the item, as for a merge (`item_merges`), or until the user's timer ran LOOK_SECONDS on the rewritten
     card. A rewrite counts what the user read only since their last message or press on the item before it; under
     LOOK_SECONDS is a glance and shows no band. Each change has `read_seconds`, that reading time, and `read_until`,
-    when it stopped. `acted` is `_last_user_acts` for these items. Oldest first."""
+    when it stopped. `acted` is `last_user_acts` for these items. Oldest first."""
     if not item_ids:
         return {}
     marks = ", ".join("?" for _ in item_ids)
@@ -2410,6 +2589,24 @@ def upsert_step(conn: sqlite3.Connection, fields: dict[str, Any], actor: str) ->
         sent = {name: value for name, value in fields.items() if name not in ("item_id", "need", "changed")}
         stamp = {"updated_at": now, "updated_by": actor}
         changed = {name for name, value in sent.items() if existing is None or existing[name] != value}
+        # Rewriting a handed step's ask replaces its earlier question: drop stale buttons and reply_hint unless
+        # the rewrite supplies new ones (SPEC NEXT-37). Leave move and action steps' answers intact.
+        if (
+            existing is not None
+            and existing["withdrawn_at"] is None
+            and existing["handoff_message_id"] is not None
+            and "ask" in changed
+            and not MOVE_NEED.match(fields["need"])
+            and not ACTION_NEED.match(fields["need"])
+        ):
+            if "answers" not in sent:
+                sent["answers"] = []
+                if existing["answers"]:
+                    changed.add("answers")
+            if "reply_hint" not in sent:
+                sent["reply_hint"] = ""
+                if existing["reply_hint"]:
+                    changed.add("reply_hint")
         if existing is None or existing["withdrawn_at"] is not None or changed - {"score", "reasons"}:
             # The sweeper's ranking of a step, also when it repeats the step's text, leaves who prepared it as it was.
             stamp |= {"prepared_at": now, "prepared_by": actor}
@@ -2679,6 +2876,56 @@ def queue_top(conn: sqlite3.Connection, now: datetime, count: int) -> list[dict[
     return _ranked_open(conn, _items_with_open_steps(conn), now)["queue"][:count]
 
 
+def sweep_board(conn: sqlite3.Connection, now: datetime) -> dict[str, Any]:
+    """The user's queue, ready next, handed and snoozed steps, each step in a few fields, and the counts and
+    warnings a sweep checks first: what `cockpit sweep board` shows, without the page's state."""
+    items = _items_with_open_steps(conn)
+    ordered = _ranked_open(conn, items, now)
+    on_it = running_step(conn)
+
+    def brief(step: dict[str, Any]) -> dict[str, Any]:
+        item = items[step["item_id"]]
+        return {
+            "id": step["id"], "item_id": step["item_id"], "key": item["key"], "title": item["title"],
+            "need": step["need"], "score": step["score"], "ask": step["ask"], "early": bool(step["early"]),
+            "expires_at": step["expires_at"], "snoozed_until": step["snoozed_until"], "user_on_it": step["id"] == on_it,
+        }
+
+    handoffs = {
+        message["id"]: message for message in db.rows(conn.execute(
+            "SELECT id, session_id, new_cwd, state, created_at FROM messages WHERE id IN"
+            f" ({','.join('?' * len(ordered['with_agents']))})",
+            [step["handoff_message_id"] for step in ordered["with_agents"]],
+        ).fetchall())
+    }
+    stale = _iso(now - timedelta(minutes=30))
+    sweep = db.kv_get(conn, "last_sweep")
+    running = sweep_running(conn, now) is not None
+    warnings = unlinked_warnings(conn)
+    if sweep is not None and not sweep["finished_at"] and not running:
+        warnings += stopped_sweep_warnings(conn, sweep, now)
+    return {
+        "local_now": now.astimezone(config.setup().timezone).strftime("%A %Y-%m-%d %H:%M ") + config.setup().timezone.key,
+        "last_sweep": sweep,
+        "sweep_running": running,
+        "warnings": warnings,
+        "unread_feedback": conn.execute("SELECT COUNT(*) FROM feedback WHERE read_at IS NULL").fetchone()[0],
+        "page_errors": conn.execute("SELECT COUNT(*) FROM page_errors WHERE taken_at IS NULL").fetchone()[0],
+        "failed_messages": conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE state = 'failed' AND dismissed_at IS NULL"
+        ).fetchone()[0],
+        "stale_messages": conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE state = 'queued' AND created_at < ?", (stale,)
+        ).fetchone()[0],
+        "queue": [brief(step) for step in ordered["queue"]],
+        "ready_next": [brief(step) for step in ordered["ready_next"]],
+        "snoozed": [brief(step) for step in ordered["snoozed"]],
+        "with_agents": [
+            brief(step) | {"handoff": handoffs[step["handoff_message_id"]]} for step in ordered["with_agents"]
+        ],
+    }
+
+
 def check_step(conn: sqlite3.Connection, step_id: int, note: str, actor: str) -> dict[str, Any]:
     """Record that an agent checked an open step against live state and found it still valid."""
     with db.transaction(conn):
@@ -2707,8 +2954,9 @@ def running_step(conn: sqlite3.Connection) -> int | None:
 
 def hold_step(conn: sqlite3.Connection, step_id: int) -> dict[str, Any]:
     """The user opened, pressed or started answering a queued step on the page (SPEC NEXT-16): it keeps its place
-    from now on, as a step whose timer ran there does (`_started_in_place`). A step with no place is left as it is;
-    `held` says whether this one has a place to keep."""
+    while the user is on it, as a step whose timer ran there does (`_started_in_place`), and the step they were on
+    before gives way to a stronger waiting step (`_swap_places`). A step with no place is left as it is; `held` says
+    whether this one has a place to keep."""
     moment = datetime.now(UTC)
     with db.transaction(conn):
         # A press that arrives after the step's snooze holds nothing: the snooze let the place go.
@@ -2717,8 +2965,10 @@ def hold_step(conn: sqlite3.Connection, step_id: int) -> dict[str, Any]:
         held = conn.execute(
             "UPDATE steps SET held_at = ? WHERE id = ? AND queued_at IS NOT NULL AND status = 'open'"
             " AND withdrawn_at IS NULL AND handoff_message_id IS NULL",
-            (_iso(moment), step_id),
+            (moment.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z", step_id),
         ).rowcount
+        if held:
+            _swap_places(conn, moment)
     return {"held": held == 1}
 
 
@@ -3342,7 +3592,7 @@ def fill_queue(conn: sqlite3.Connection, now: datetime) -> None:
         conn.execute("UPDATE steps SET queued_at = ?, taken_at = NULL WHERE id = ?", (_iso(now), step["id"]))
     ordinary = [step for step in waiting[free:] if not step["early"]]
     if ordinary:
-        held = _started_in_place(conn)
+        held = _kept_in_place(conn)
         early = [step for step in ranked["queue"] if step["early"] and _movable(step, held, now)]
         early.sort(key=lambda step: step["score"])
         _swap(conn, list(zip(ordinary, early)), now)
@@ -3357,7 +3607,11 @@ def _started_in_place(conn: sqlite3.Connection) -> set[int]:
     the user). Times are to the second. A span that a hand-off ended (the user's message, Run or Allow: `hand_off`)
     in the second a place started belongs to the place the hand-off took the step out of, not to the one its quick
     return gave it; Undo's old place started before it and keeps it. A hand-off, snooze or withdraw clears a hold,
-    so one at the second of the place time is the user's on this place."""
+    so one at the second of the place time is the user's on this place.
+
+    Only the step the user is on now keeps its place this way (`_user_on`): one opened yesterday and left there
+    would keep a weaker step above stronger ones, so the list would show an order the next press undoes (SPEC NEXT-16)."""
+    on = _user_on(conn)
     return {
         row[0] for row in conn.execute(
             "WITH placed AS (SELECT s.id, CASE WHEN s.taken_at IS s.queued_at THEN COALESCE((SELECT MAX(e.at)"
@@ -3369,13 +3623,42 @@ def _started_in_place(conn: sqlite3.Connection) -> set[int]:
             " julianday(p.at) AND t.ended_by NOT IN ('hand_off', 'ran', 'allowed'))"
             " UNION SELECT p.id FROM placed p JOIN steps s ON s.id = p.id WHERE julianday(s.held_at) >= julianday(p.at)"
         )
+        if row[0] in on
     }
 
 
-# How far a ready-next step's score must pass a queued step's to take its place when a step is put or returned
-# between sweeps (`_swap_places`), so one new score does not move places back and forth while the user works through
-# the queue. A sweep that rescored the queue and the user's close re-sort with no margin (SPEC RANK-19, RANK-23).
-PLACE_MARGIN = 10
+def _user_on(conn: sqlite3.Connection) -> set[int]:
+    """The steps the user is on now: the one whose timer runs, and the one their latest touch was on (opened,
+    pressed, answered in, timed, closed or handed off). A touch on a step that has since left the queue leaves no
+    queued step held, so the user's close lets the steps they opened before it go. Holds are to the millisecond, so
+    of two in one second the later wins; other times are to the second, and in a tie a hold wins over a press, and a press over a timer's stop, the order the page sends them in (the page holds the
+    step that follows a close, and pauses a timer as the user moves to another step)."""
+    touches = [
+        conn.execute(query).fetchone() for query in (
+            "SELECT id, held_at FROM steps WHERE held_at IS NOT NULL ORDER BY held_at DESC, id DESC LIMIT 1",
+            "SELECT step_id, at FROM events WHERE actor = 'user' AND step_id IS NOT NULL ORDER BY at DESC, id DESC LIMIT 1",
+            "SELECT step_id, COALESCE(ended_at, started_at) AS at FROM time_spans ORDER BY at DESC, id DESC LIMIT 1",
+        )
+    ]
+    latest = max((touch for touch in touches if touch), key=lambda touch: rank.parse_time(touch[1]), default=None)
+    return {step for step in (running_step(conn), latest[0] if latest else None) if step is not None}
+
+
+def _kept_in_place(conn: sqlite3.Connection) -> set[int]:
+    """The steps that keep their places when another step would take them: the one the user is on
+    (`_started_in_place`) and those holding the user's unsent words (`_with_draft`, SPEC NEXT-54)."""
+    return _started_in_place(conn) | _with_draft(conn)
+
+
+def _with_draft(conn: sqlite3.Connection) -> set[int]:
+    """The steps whose reply box holds words the user has not sent, as the page keeps them on Cockpit (drafts.py) and
+    its `hasDraft` reads them. A value other than a string, which a page before the draft check could store, holds no
+    words."""
+    return {
+        int(key.removeprefix("drafts/msg:step:"))
+        for key, value in conn.execute("SELECT key, value FROM drafts WHERE key LIKE 'drafts/msg:step:%' AND value != ''")
+        if isinstance(words := json.loads(value), str) and words.strip()
+    }
 
 
 def _in_queue(step: dict[str, Any], now: datetime) -> bool:
@@ -3388,12 +3671,11 @@ def _resort_after_close(conn: sqlite3.Connection, now: datetime, took_place: boo
     """`fill_queue` after the user's press took steps away (Done, Dismiss, Snooze, a hand-off, Task done, Close
     item, an archive); then, when one of them showed in the queue (`took_place`, from `_in_queue` before the
     press), each waiting step scored
-    above a movable queued step takes its place, whatever the gap (SPEC RANK-19). The places move once,
-    with the press, while the user's eyes are on the queue anyway, so the margin that keeps places still between
-    presses is not needed. The page draws the same move with the press (`resorted` in app.js)."""
+    above a movable queued step takes its place (SPEC RANK-19). The page draws the same move with the press
+    (`resorted` in app.js)."""
     fill_queue(conn, now)
     if took_place:
-        _stronger_first(conn, now, 0)
+        _stronger_first(conn, now)
 
 
 def _swap_places(conn: sqlite3.Connection, now: datetime) -> None:
@@ -3401,18 +3683,18 @@ def _swap_places(conn: sqlite3.Connection, now: datetime) -> None:
     then would weigh a new score against one not yet rescored. The sweep's finish swaps once
     (`finish_sweep`); a sweep that goes silent stops counting as running (`sweep_running`), and the next put swaps."""
     if sweep_running(conn, now) is None:
-        _stronger_first(conn, now, PLACE_MARGIN)
+        _stronger_first(conn, now)
 
 
-def _stronger_first(conn: sqlite3.Connection, now: datetime, margin: int) -> None:
-    """A ready-next step whose score passes a queued step's by more than `margin` takes its place, and the
-    other step waits as ready next (SPEC RANK-16, RANK-18): a place someone took while scores were lower does not
-    keep a stronger step out. Only movable steps (`_movable`) give up their places. The highest waiting step meets
-    the lowest movable step first. Runs with PLACE_MARGIN when a step is put or returned (`_swap_places`), and with no
-    margin when a sweep that rescored the queue finishes (`finish_sweep`) and after the user's close (`_resort_after_close`); not on every fill, so the
-    user's Undo (`_give_back_places`) leaves the queue as it was."""
+def _stronger_first(conn: sqlite3.Connection, now: datetime) -> None:
+    """A ready-next step scored above a queued step takes its place, whatever the gap, and the other step waits as
+    ready next (SPEC RANK-16, RANK-18, RANK-19): the queue's places always hold the best-ranked steps, so the list
+    at the left shows the order the user gets them in. Only movable steps (`_movable`) give up their places. The
+    highest waiting step meets the lowest movable step first. Runs when a step is put or returned (`_swap_places`),
+    when a sweep finishes (`finish_sweep`) and after the user's close (`_resort_after_close`); not on every fill, so
+    the user's Undo (`_give_back_places`) leaves the queue as it was."""
     ranked = _ranked_open(conn, _items_with_open_steps(conn), now)
-    held = _started_in_place(conn)
+    held = _kept_in_place(conn)
     movable = sorted((step for step in ranked["queue"] if _movable(step, held, now)), key=lambda step: step["score"])
     pairs = []
     # An early look takes only an early look's place, never another step's; another step takes an early look's
@@ -3421,7 +3703,7 @@ def _stronger_first(conn: sqlite3.Connection, now: datetime, margin: int) -> Non
         strong_steps = [step for step in ranked["ready_next"] if bool(step["early"]) is early]
         weak_steps = [step for step in movable if bool(step["early"]) is early]
         for strong, weak in zip(strong_steps, weak_steps):
-            if strong["score"] - weak["score"] <= margin:
+            if strong["score"] <= weak["score"]:
                 break
             pairs.append((strong, weak))
     _swap(conn, pairs, now)
@@ -3429,7 +3711,7 @@ def _stronger_first(conn: sqlite3.Connection, now: datetime, margin: int) -> Non
 
 def _movable(step: dict[str, Any], held: set[int], now: datetime) -> bool:
     """A queued step another step may take the place of: not one whose timer ran in its place or the user opened
-    there (`held`, from `_started_in_place`), not one the user took or snoozed (also once the snooze woke it), and
+    there or that holds unsent words (`held`, from `_kept_in_place`), not one the user took or snoozed (also once the snooze woke it), and
     not one useful only until a time that still runs (SPEC NEXT-60)."""
     return step["id"] not in held and not rank.taken(step) and not step["snoozed_until"] and not rank.expiring(step, now)
 
@@ -3463,8 +3745,8 @@ def _give_back_places(conn: sqlite3.Connection, back_ids: list[int], left: datet
 def _take_place(conn: sqlite3.Connection, step_id: int, now_moment: datetime) -> None:
     """Put a step at the top of the user's queue, as a take (SPEC NEXT-36). Times are to the second: a take in the
     same second as the last one is a second later, so it leads. While the queue is over QUEUE_LIMIT, its last steps
-    other than this one and the one the user is on go back to ready next: first those the user did not start in
-    their place, then, when only started ones are left, the weakest paused one (`_started_in_place`), and a step
+    other than this one and the one whose timer runs go back to ready next: first those the user is not on, then,
+    when only those are left, the weakest one the user is on or left words in (`_kept_in_place`), and a step
     whose time runs (SPEC NEXT-60) only when no other is left, so the queue keeps its four places. A snoozed step
     keeps its snooze and holds the place for when it wakes, so it counts only once it shows."""
     last = rank.parse_time(conn.execute("SELECT MAX(taken_at) FROM steps").fetchone()[0])
@@ -3477,7 +3759,7 @@ def _make_room(conn: sqlite3.Connection, step_id: int, now: datetime) -> None:
     """While the queue is over QUEUE_LIMIT, send its last steps back to ready next, other than `step_id`, which just
     took a place, and the one the user is on (`_take_place` says which go first)."""
     queue = _ranked_open(conn, _items_with_open_steps(conn), now)["queue"]
-    started = _started_in_place(conn)
+    started = _kept_in_place(conn)
     others = [other for other in queue if other["id"] not in {step_id, running_step(conn)}]
     # The last steps go first, so the steps that stay longest stand first; within each kind the queue's order holds.
     others.sort(key=lambda other: 0 if rank.expiring(other, now) else 1 if other["id"] in started else 2)
@@ -3619,6 +3901,8 @@ def step_action(
         raise Forbidden(f"only {user_name()} can {action} a step; agents can mark it done, dismiss or withdraw it")
     if action == "snooze" and "until" not in body:
         raise Invalid("snooze needs until: a time, or null to wake the step now")
+    if "item_id" in body and action != "reopen":
+        raise Invalid("item_id goes only with reopen")
     if "note" in body and action not in ("done", "dismiss", "return"):
         raise Invalid("a note goes only with done, dismiss or return")
     now_moment = datetime.now(UTC)
@@ -3627,6 +3911,17 @@ def step_action(
     returned = False
     with db.transaction(conn):
         step = get_step(conn, step_id)
+        expected_item = body.get("item_id")
+        if action == "reopen" and expected_item is None and step["closes"] and step["merged_from"] is not None:
+            # Older pages omit the owner. Merging a closed step renames its need; its close still records the old one.
+            closed = conn.execute(
+                "SELECT need FROM events WHERE step_id = ? AND kind IN ('step.done', 'step.dismiss')"
+                " ORDER BY id DESC LIMIT 1", (step_id,),
+            ).fetchone()
+            if closed is None or closed["need"] != step["need"]:
+                expected_item = step["merged_from"]
+        if expected_item is not None and step["item_id"] != expected_item:
+            raise Conflict(f"step {step_id} moved from item {expected_item} to item {step['item_id']}")
         finishing = rank.finishing(step) and step["status"] == "open" and not step["withdrawn_at"]
         if actor != "user" and action in ("done", "dismiss") and finishing:
             if step["handoff_message_id"] is None:
@@ -3770,6 +4065,8 @@ def step_action(
         } if own else None
         # and `unsent_images` the ids of the images it carried, still on the item, which go back above the box.
         step["unsent_images"] = stopped["images"] if own else []
+        # and `unsent_files` the metadata of the files it carried, which go back above the box too.
+        step["unsent_files"] = message_files(conn, stopped) if own else []
     return step
 
 
@@ -3780,12 +4077,13 @@ TAKE_BACK_LIMIT = timedelta(seconds=60)
 
 
 def hand_off_step(
-    conn: sqlite3.Connection, step_id: int, text: str, target: dict[str, Any], images: list[int], checkouts_dir: Path
+    conn: sqlite3.Connection, step_id: int, text: str, target: dict[str, Any], images: list[int], files: list[int],
+    checkouts_dir: Path,
 ) -> dict[str, Any]:
     """The user's message hands the step to an agent; the step leaves the user's queue and ready next.
 
-    `target` is {session_id, new_cwd}, both None for the step's own session. `images`: ids of images on the
-    step's item that go with the words (attach_message_images).
+    `target` is {session_id, new_cwd}, both None for the step's own session. `images` and `files`: ids of images and files
+    on the step's item that go with the words (attach_message_images, attach_message_files).
     Its place goes to the strongest ready-next step, and what agents did to it
     while its timer ran applies now. It stays with the agent until someone
     closes, withdraws or returns it.
@@ -3797,6 +4095,7 @@ def hand_off_step(
     with db.transaction(conn):
         message = hand_off(conn, step_id, "user", text, target, checkouts_dir, "hand_off")
         message = attach_message_images(conn, message, images)
+        message = attach_message_files(conn, message, files)
         reopened = reopen_for_message(conn, message["item_id"])
         until = _iso(datetime.now(UTC) + TAKE_BACK_LIMIT)
         conn.execute("UPDATE messages SET take_back_until = ? WHERE id = ?", (until, message["id"]))
@@ -3894,6 +4193,8 @@ def hand_off(
     target: dict[str, Any],
     checkouts_dir: Path,
     action: str,
+    *,
+    completing: bool = False,
 ) -> dict[str, Any]:
     """Hand the step over with a message, inside the caller's transaction; `action` names the step event.
 
@@ -3941,6 +4242,17 @@ def hand_off(
     _stop_timer(conn, step_id, action, _iso(now))
     patterns.record_step(conn, action, "user", get_step(conn, step_id))
     _resort_after_close(conn, now, _in_queue(step, now))
+    # When handing a step off to stay open (not during Task done completion, which closes the item before held
+    # merges release), apply edits held while this step's timer ran atomically inside the hand-off transaction and
+    # capture the resulting version as return_baseline without moving step_version (NEXT-17).
+    if not completing:
+        changes = db.rows(conn.execute("SELECT * FROM held_changes WHERE step_id = ? ORDER BY id", (step_id,)).fetchall())
+        if changes:
+            conn.execute("DELETE FROM held_changes WHERE step_id = ?", (step_id,))
+            for change in changes:
+                _apply_held(conn, change)
+    baseline = conn.execute("SELECT MAX(id) FROM step_versions WHERE step_id = ?", (step_id,)).fetchone()[0]
+    conn.execute("UPDATE messages SET return_baseline = ? WHERE id = ?", (baseline, message["id"]))
     return get_message(conn, message["id"])
 
 
@@ -4053,6 +4365,9 @@ def finish_text(how: str, item: dict[str, Any], reason: str, archiving: bool) ->
     )
 
 
+CLOSED_TASKS_NOTICE = " pressed Close on your list of tasks on step {step_id},"
+
+
 def closed_tasks_text(
     conn: sqlite3.Connection, step: dict[str, Any], finished: list[int], refused: list[dict[str, Any]]
 ) -> str:
@@ -4063,7 +4378,8 @@ def closed_tasks_text(
         return f"item {item_id}, {found['title']}" if found else f"item {item_id}, no longer on Cockpit"
 
     done = set(finished) | {entry["item_id"] for entry in refused}
-    parts = [f"{user_name()} pressed Close on your list of tasks on step {step['id']}, and Cockpit completed these:"]
+    notice = CLOSED_TASKS_NOTICE.format(step_id=step["id"])
+    parts = [f"{user_name()}{notice} and Cockpit completed these:"]
     parts += [f"- {named(item_id)}" for item_id in finished]
     if refused:
         parts += ["Cockpit kept these open, since they changed after you listed them:"]
@@ -4074,34 +4390,46 @@ def closed_tasks_text(
         parts += [f"- {named(item_id)}" for item_id in kept]
     parts.append(
         f"Each completed task's session heard it from Cockpit. Cockpit closed step {step['id']}. Undo on"
-        f" {user_name()}'s page reopens the tasks and the step. End this turn without a question for {user_name()}."
+        f" {user_name()}'s page tries to reopen the tasks and the step. End this turn without a question for {user_name()}."
     )
     return "\n".join(parts)
 
 
-def undo_closed_tasks(conn: sqlite3.Connection, step_id: int, checkouts_dir: Path) -> dict[str, Any] | None:
-    """Undo of a list of tasks to close (SPEC CONTROL-23) reopens its step last: Cockpit's message that named the
-    closed tasks is set aside while it still waits, or, once the session has it, a second message says the user
-    undid it. Returns that second message, to deliver now, or None."""
+def undo_closed_tasks(
+    conn: sqlite3.Connection, step_id: int, closed_at: str, unconfirmed: list[int] | None, moved_to: int | None,
+    checkouts_dir: Path,
+) -> dict[str, Any] | None:
+    """Report that Undo reopened its list card, or that the card stays closed because it moved to item `moved_to`,
+    and name any task reopen requests the page could not confirm. `unconfirmed` is None when an older page sent no
+    report, so the text says nothing about the tasks.
+
+    Replace a queued close notice with the outcome when needed. If all requests succeeded, the card reopened and the
+    close notice still waits, setting it aside is enough. Return any new message for delivery.
+    """
     told = conn.execute(
         "SELECT id, state, session_id FROM messages WHERE step_id = ? AND author = 'cockpit' AND as_prompt = 1"
-        " ORDER BY id DESC LIMIT 1",
-        (step_id,),
+        " AND created_at >= ? AND instr(text, ?) > 0 ORDER BY id DESC LIMIT 1",
+        (step_id, closed_at, CLOSED_TASKS_NOTICE.format(step_id=step_id)),
     ).fetchone()
-    if told is None:
+    if told is None or told["session_id"] is None:
         return None
-    now = _iso(datetime.now(UTC))
     if told["state"] == "queued":
-        _set_aside_unsent(conn, told["id"], now)
+        _set_aside_unsent(conn, told["id"], _iso(datetime.now(UTC)))
+        if not unconfirmed and moved_to is None:
+            return None
+    elif told["state"] not in ("sending", "sent"):
         return None
-    if told["state"] not in ("sending", "sent") or told["session_id"] is None:
-        return None
-    return cockpit_prompt(
-        conn, told["session_id"], step_id,
-        f"{user_name()} undid the close of your list on step {step_id}: the tasks on it are open again, and so is"
-        " the step. Carry on as before.",
-        checkouts_dir,
+    text = (
+        f"{user_name()} reopened the card on step {step_id} using Undo." if moved_to is None
+        else f"{user_name()} pressed Undo on the close of your list on step {step_id}. The card stays closed, since"
+        f" step {step_id} moved to item {moved_to}."
     )
+    if unconfirmed:
+        items = ", ".join(f"item {item_id}" for item_id in dict.fromkeys(unconfirmed))
+        text += f" Undo could not confirm reopening {items}."
+    elif unconfirmed is not None:
+        text += " The tasks on it are open again."
+    return cockpit_prompt(conn, told["session_id"], step_id, text, checkouts_dir)
 
 
 def get_finish(conn: sqlite3.Connection, item_id: int) -> dict[str, Any] | None:
@@ -4158,15 +4486,15 @@ def _retire_finish(conn: sqlite3.Connection, finish: dict[str, Any], now: str, w
 
 def finish_item(
     conn: sqlite3.Connection, item_id: int, step_id: int, how: str, answer: str | None, note: str, images: list[int],
-    reason: str, seen_session: str | None, session: Session | None, checkouts_dir: Path,
+    files: list[int], reason: str, seen_session: str | None, session: Session | None, checkouts_dir: Path,
 ) -> dict[str, Any]:
     """The user completes or closes the item (SPEC CONTROL-15) from its open step `step_id`.
 
     `answer` is the text of one of the step's closing answers, and `note` the last message the user typed in
     the step's reply box before Task done ("" for none): either goes to the step's session as the user's
     message, which waits for Take back like any hand-off (SPEC MSG-8) and tells the session that it completed
-    the item. `images`: ids of images on the item that go with the last message (attach_message_images, SPEC
-    MSG-18), so they need one. Close needs a reason and takes neither. `seen_session` is the step's session as the
+    the item. `images` and `files`: ids of images and files on the item that go with the last message
+    (attach_message_images, attach_message_files, SPEC MSG-18), so they need one. Close needs a reason and takes neither. `seen_session` is the step's session as the
     user's page showed it, checked again inside the transaction (`check_seen_target`), so the answer and the
     archive reach the session shown. `session` is the step's session as Cockpit lists it, None when there is none
     to tell (or it is the sweep's): with no other open steps it is archived as under
@@ -4184,6 +4512,8 @@ def finish_item(
         raise Invalid("a closing answer is the last message; send one or the other")
     if images and not note.strip():
         raise Invalid("images go with a last message; write one, or remove the images")
+    if files and not note.strip():
+        raise Invalid("files go with a last message; write one, or remove the files")
     now_moment = datetime.now(UTC)
     now = _iso(now_moment)
     with db.transaction(conn):
@@ -4221,10 +4551,11 @@ def finish_item(
         # message with no session to read it is still refused, so the page gives the words back.
         if (said and (told or answer is None)) or carries:
             target = {"session_id": None, "new_cwd": None}
-            message = hand_off(conn, step_id, "user", said, target, checkouts_dir, "hand_off")
+            message = hand_off(conn, step_id, "user", said, target, checkouts_dir, "hand_off", completing=True)
             until = _iso(now_moment + TAKE_BACK_LIMIT)
             conn.execute("UPDATE messages SET take_back_until = ?, completes = 1 WHERE id = ?", (until, message["id"]))
             message = attach_message_images(conn, get_message(conn, message["id"]), images)
+            message = attach_message_files(conn, message, files)
         status = "done" if how == "complete" else "dismissed"
         closed_ids = [record["id"] for record in closing]
         for closed in closed_ids:
@@ -4302,12 +4633,14 @@ def reopen_item(conn: sqlite3.Connection, item_id: int, checkouts_dir: Path) -> 
     now_moment = datetime.now(UTC)
     now = _iso(now_moment)
     with db.transaction(conn):
+        current = get_item(conn, item_id)
+        if current.get("merged_into"):
+            raise Conflict(f"item {item_id} was merged into item {current['merged_into']}")
         finish = get_finish(conn, item_id)
         if finish is None:
             raise Conflict(f"item {item_id} has no complete or close to undo")
         before = finish["before_fields"]
         # The finish chose only `archived` for the user; a field the user set since (a priority) stays theirs.
-        current = get_item(conn, item_id)
         user_fields = sorted(set(current["user_fields"]) - ({"archived"} - set(before["user_fields"])))
         conn.execute(
             "UPDATE items SET done_at = CASE WHEN ? = 'done' AND stage IS NOT 'done' THEN ? ELSE done_at END, stage = ?,"
@@ -4413,6 +4746,9 @@ def reopen_plainly(conn: sqlite3.Connection, item_id: int, seen_session: str | N
 def _take_up_again(conn: sqlite3.Connection, item_id: int, by: str) -> bool:
     """reopen_for_message's change, by the user's message or their Reopen (`by`, kept in the history)."""
     item = get_item(conn, item_id)
+    if item["merged_into"] is not None:
+        main = joined_item(conn, item_id)
+        raise Conflict(f"Item {item_id} ({item['title']}) was merged into item {main}. Write on item {main} instead.")
     if not item["archived"] and item["stage"] != "done":
         return False
     now = db.now_iso()
@@ -4967,6 +5303,9 @@ def create_message(
     elif author != "user" and FORGED_HEADER.search(text):
         raise Invalid("a message from an agent may not contain a line like Cockpit's sender header ('Message from … via Cockpit' or 'Message from Cockpit itself')")
     item_id = target.get("item_id")
+    if item_id is not None:
+        # A page drawn before a merge still offers the side task (SPEC NEXT-55).
+        item_id = joined_item(conn, item_id)
     step_id = target.get("step_id")
     session_id = target.get("session_id")
     new_cwd = target.get("new_cwd")
@@ -5027,11 +5366,13 @@ def create_message(
         provider = "codex" if conn.execute("SELECT 1 FROM codex_threads WHERE session_id = ?", (session_id,)).fetchone() else "claude"
     provider, new_options = start_options(conn, provider, chosen)
     cursor = conn.execute(
-        "INSERT INTO messages (author, item_id, step_id, step_ask, step_version, session_id, new_cwd, new_name, text,"
-        " state, created_at, as_prompt, provider, new_options, fork_of) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
+        "INSERT INTO messages (author, item_id, step_id, step_ask, step_version, return_baseline, session_id,"
+        " new_cwd, new_name, text, state, created_at, as_prompt, provider, new_options, fork_of)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
         (
-            author, item_id, step_id, step_ask, step_version, session_id, new_cwd, new_name, text, db.now_iso(),
-            author == "user", provider, json.dumps(new_options) if new_options is not None else None, fork_of,
+            author, item_id, step_id, step_ask, step_version, step_version, session_id, new_cwd, new_name, text,
+            db.now_iso(), author == "user", provider, json.dumps(new_options) if new_options is not None else None,
+            fork_of,
         ),
     )
     if session_id is not None:
@@ -5043,10 +5384,11 @@ def chosen_models(conn: sqlite3.Connection) -> dict[str, spend.ModelChoices]:
     """The models deliberately chosen for each session, latest choice first (SPEC SESSION-20). Only delivered
     choices count; an unsent request has not changed the session. A new session's implicit choice is MAIN_MODEL."""
     chosen: dict[str, spend.ModelChoices] = {}
-    # `+state` keeps SQLite off the messages_state index: nearly every message is sent, so reading the table newest
-    # first beats reading most of the index and sorting.
+    # Without table statistics SQLite would pick messages_state, which narrows the read far less. The WHERE clause
+    # matches messages_model_choice's word for word, as a partial index needs.
     for session_id, model, via in conn.execute(
-        "SELECT session_id, COALESCE(json_extract(new_options, '$.model'), ?), via FROM messages WHERE +state = 'sent'"
+        "SELECT session_id, COALESCE(json_extract(new_options, '$.model'), ?), via FROM messages"
+        " INDEXED BY messages_model_choice WHERE state = 'sent'"
         " AND (via = 'new' OR json_extract(new_options, '$.model') IS NOT NULL)"
         " AND session_id IS NOT NULL ORDER BY id DESC", (config.MAIN_MODEL,)
     ):
@@ -5310,6 +5652,18 @@ def _revive_archives(conn: sqlite3.Connection, session_id: str) -> None:
             )
 
 
+def _message_items(conn: sqlite3.Connection, message: dict[str, Any]) -> set[int]:
+    """The items a message's attachments may be on: its own item, or for a message to a session, an item that
+    session works on."""
+    if message["item_id"] is not None:
+        return {message["item_id"]}
+    return {
+        row[0] for row in conn.execute(
+            "SELECT i.id FROM items i, json_each(i.sessions) s WHERE s.value = ?", (message["session_id"],)
+        )
+    }
+
+
 def attach_message_images(conn: sqlite3.Connection, message: dict[str, Any], image_ids: list[int]) -> dict[str, Any]:
     """The images the user sends with a message (SPEC MSG-18), inside the caller's transaction. The page puts each on
     the message's task first: the message's own item, or for a message to a session, an item that session works on.
@@ -5318,20 +5672,35 @@ def attach_message_images(conn: sqlite3.Connection, message: dict[str, Any], ima
         return message
     if len(image_ids) > ITEM_IMAGES_MAX:
         raise Invalid(f"a message carries at most {ITEM_IMAGES_MAX} images")
-    if message["item_id"] is not None:
-        allowed = {message["item_id"]}
-    else:
-        allowed = {
-            row[0] for row in conn.execute(
-                "SELECT i.id FROM items i, json_each(i.sessions) s WHERE s.value = ?", (message["session_id"],)
-            )
-        }
+    allowed = _message_items(conn, message)
     for image_id in image_ids:
         image = _image_info(conn, image_id)
         if image["item_id"] not in allowed:
             raise Invalid(f"image {image_id} is on item {image['item_id']}, not on this message's task")
     conn.execute("UPDATE messages SET images = ? WHERE id = ?", (json.dumps(image_ids), message["id"]))
     return get_message(conn, message["id"])
+
+
+def attach_message_files(conn: sqlite3.Connection, message: dict[str, Any], file_ids: list[int]) -> dict[str, Any]:
+    """The files of any kind the user sends with a message (SPEC MSG-18), as `attach_message_images` takes images:
+    each on the message's task, inside the caller's transaction. The delivered text says where each is on disk
+    (delivery.compose). Returns the message as stored."""
+    if not file_ids:
+        return message
+    if len(file_ids) > MESSAGE_FILES_MAX:
+        raise Invalid(f"a message carries at most {MESSAGE_FILES_MAX} files")
+    allowed = _message_items(conn, message)
+    for file_id in file_ids:
+        found = _file_info(conn, file_id)
+        if found["item_id"] not in allowed:
+            raise Invalid(f"file {file_id} is on item {found['item_id']}, not on this message's task")
+    conn.execute("UPDATE messages SET files = ? WHERE id = ?", (json.dumps(file_ids), message["id"]))
+    return get_message(conn, message["id"])
+
+
+def message_files(conn: sqlite3.Connection, message: dict[str, Any]) -> list[dict[str, Any]]:
+    """The metadata of the files a message carries, in the order the user attached them."""
+    return [_file_info(conn, file_id) for file_id in message["files"]]
 
 
 def get_message(conn: sqlite3.Connection, message_id: int) -> dict[str, Any]:
@@ -5858,10 +6227,7 @@ def finish_sweep(conn: sqlite3.Connection, sweep_id: str, summary: str, error: s
         sweep |= {"finished_at": db.now_iso(), "summary": summary, "error": error}
         db.kv_set(conn, "last_sweep", sweep)
         db.kv_set(conn, "sweep_recovery", None)  # a finished sweep leaves no stopped one to restart
-        # The sweep's scores, all in (`_swap_places`). A sweep that rescored the queue re-sorts with no margin (SPEC RANK-23);
-        # a fill, which only scores the steps it brought, or a sweep that failed, keeps the margin.
-        rescored = not error and patterns.sweep_kind(summary) != "fill"
-        _stronger_first(conn, datetime.now(UTC), 0 if rescored else PLACE_MARGIN)
+        _stronger_first(conn, datetime.now(UTC))  # the sweep's scores, all in (`_swap_places`)
         patterns.record(
             conn, "sweep.finished", actor, None, None, None, {"sweep_id": sweep_id, "summary": summary, "error": error}
         )
@@ -6013,14 +6379,21 @@ TIP_CHARS = 48
 # The parts of Waiting, by what the work waits for, in the order the page shows them (SPEC VIEW-33): stuck work first,
 # which nothing moves and which left the user no step (no one has the next move, or its agent stopped over an hour
 # ago), then an agent blocked on approval, a limit or an error, then work on others' move (a person, a bot), then
-# releases nearest prod first, then agents that resume at a set time. The page adds the user's own snoozed steps last,
-# with the rests the user chose (`by_user`, wait "snoozed").
-WAIT_KINDS = ("stuck", "blocked", "person", "bot", "staging", "dev", "release", "resumes")
+# releases nearest prod first, then agents that resume at a set time, then agents whose turn is over while a command
+# they left running in the background goes on. The page adds the user's own snoozed steps last, with the rests the user
+# chose (`by_user`, wait "snoozed").
+WAIT_KINDS = ("stuck", "blocked", "person", "bot", "staging", "dev", "release", "resumes", "command")
+# The kinds of background work (Session.in_flight) that keep a session's process alive with no model turn under way:
+# a timer, an artifact watch, and a command or Monitor, which can run for days (a server, a script polling for a key).
+WAITING_KINDS = ("session_cron", "artifact_watch", "local_bash", "monitor_mcp", "monitor_ws")
+COMMAND_KINDS = ("local_bash", "monitor_mcp", "monitor_ws")
 # An agent's `doing`: what it works on now, which Busy's hover line shows (SPEC VIEW-27).
 DOING_CHARS = 60
 AGENT_NAME_CHARS = 32
 # Why an agent's work rests until its `until`, which Waiting's hover line says.
 WHY_CHARS = 60
+# Each background command an agent waits on, in Waiting's hover line.
+WAIT_COMMAND_CHARS = 80
 
 
 def _short(text: str, chars: int) -> str:
@@ -6030,21 +6403,23 @@ def _short(text: str, chars: int) -> str:
 
 
 def work_group(
-    item: dict[str, Any], handed_asks: dict[int, str], names: dict[str, str], active: bool, blocked: str, now: datetime,
-    snoozed_until: str | None, messaged: bool,
+    item: dict[str, Any], handed_asks: dict[int, str], names: dict[str, str], active: bool, blocked: str,
+    waiting: tuple[str, list[dict[str, str]]] | None, now: datetime, snoozed_until: str | None, messaged: bool,
 ) -> dict[str, Any]:
-    """The item's group on the page and its hover line (SPEC VIEW-27): {group, wait, tip, tip_at, why}. Busy's line is the
+    """The item's group on the page and its hover line (SPEC VIEW-27): {group, wait, tip, tip_at, why, command}. Busy's line is the
     agent's goal: the ask of the step the user handed it, else the `doing` the agent put, else where the item stands.
     Waiting's names what the item waits for: "review: Alex", "review-bot", "on staging", the agent and when it picks up,
     or the agent that stopped and when. `wait` sorts a Waiting item into its part of Waiting by what it waits for
     (WAIT_KINDS, or "snoozed" for a rest the user chose; None outside Waiting), and `why` says why a resting agent's
     work picks up only then. `names` holds the listed sessions' names by id; `active` says one of the
-    item's sessions works now, which keeps it Busy whatever another agent's `until`. A `snoozed_until` keeps idle
+    item's sessions works now, which keeps it Busy whatever another agent's `until`. `waiting` (waiting_commands) is
+    set when an agent's turn is over and only a command it left running goes on: Waiting's `command` then names each
+    command with how long it has run. A `snoozed_until` keeps idle
     work in the user's snoozes; `messaged` keeps work Busy while its message reaches an agent. `item["stalled_since"]` and
     `item["ball"]` are already set."""
     ball = item["ball"]
     if ball in ("you", "done"):
-        return {"group": ball, "wait": None, "tip": "", "tip_at": None, "why": ""}
+        return {"group": ball, "wait": None, "tip": "", "tip_at": None, "why": "", "command": ""}
 
     def agent(who: str) -> str:
         # A name too long to show whole is most often the opening words of a prompt, which read as a task, not a name.
@@ -6056,9 +6431,9 @@ def work_group(
     if ball == "agents":
         if snoozed_until and not active and not messaged:
             return {"group": "waiting", "wait": "snoozed", "tip": "Snoozed until",
-                    "tip_at": snoozed_until, "why": ""}
+                    "tip_at": snoozed_until, "why": "", "command": ""}
         if blocked and not active and not messaged:
-            return {"group": "waiting", "wait": "blocked", "tip": blocked, "tip_at": None, "why": ""}
+            return {"group": "waiting", "wait": "blocked", "tip": blocked, "tip_at": None, "why": "", "command": ""}
         later = sorted(
             ((rank.parse_time(entry["until"]), entry) for entry in item["waiting_on"]
              if entry["kind"] == "agent" and entry.get("until")),
@@ -6068,27 +6443,38 @@ def work_group(
         if not active and not messaged and later and all(at > now for at, entry in later):  # ty: ignore[unsupported-operator]
             resumes, entry = later[0]
             return {"group": "waiting", "wait": "snoozed" if entry.get("by_user") else "resumes",
-                    "tip": f"{agent(entry['who'])} resumes", "tip_at": _iso(resumes), "why": entry.get("why") or ""}  # ty: ignore[invalid-argument-type]  # Entries with no until were filtered out above.
+                    "tip": f"{agent(entry['who'])} resumes", "tip_at": _iso(resumes), "why": entry.get("why") or "", "command": ""}  # ty: ignore[invalid-argument-type]  # Entries with no until were filtered out above.
+        if not active and not messaged and waiting is not None:
+            waiter, commands = waiting
+            # The agent of the oldest command, which the first line names.
+            who = agent(commands[0]["who"] if commands else waiter)
+            command = "\n".join(
+                f"{one_line(entry['command'], WAIT_COMMAND_CHARS)}, started"
+                f" {rank.age_words((now - datetime.fromisoformat(entry['started_at'])).total_seconds())}"
+                for entry in commands
+            )
+            return {"group": "waiting", "wait": "command", "tip": f"{who} waits on a background command",
+                    "tip_at": None, "why": "", "command": command}
         if not active and not messaged:
             who = agent(agents[0]) if agents else "its agent"
             return {"group": "waiting", "wait": "stuck",
                     "tip": f"{who} stopped" if item["stalled_since"] else f"{who} is idle",
-                    "tip_at": item["stalled_since"], "why": ""}
+                    "tip_at": item["stalled_since"], "why": "", "command": ""}
         goal = _short(handed_asks.get(item["id"]) or item["doing"] or item["agent_summary"] or item["summary"], TIP_CHARS)
         # A to-do's summary is often its title's own words, which the hover already shows above the line.
         same = goal.rstrip("…").casefold().startswith(_short(item["title"], 24).rstrip("…").casefold())
-        return {"group": "busy", "wait": None, "tip": "" if same else goal, "tip_at": None, "why": ""}
+        return {"group": "busy", "wait": None, "tip": "" if same else goal, "tip_at": None, "why": "", "command": ""}
     if ball in ("people", "bots"):
         entry = next(entry for entry in item["waiting_on"] if entry["kind"] == ("person" if ball == "people" else "bot"))
         who = _short(entry["who"], 32)
         return {"group": "waiting", "wait": "person" if ball == "people" else "bot",
-                "tip": f"{entry['what']}: {who}" if entry.get("what") else who, "tip_at": None, "why": ""}
+                "tip": f"{entry['what']}: {who}" if entry.get("what") else who, "tip_at": None, "why": "", "command": ""}
     if ball == "merge":
         release = next((entry["who"] for entry in item["waiting_on"] if entry["kind"] == "release"), "release")
         tip = f"on {item['stage']}" if item["stage"] in ("dev", "staging") else _short(release, TIP_CHARS)
         wait = {"dev": "dev", "staging": "staging"}.get(item["stage"], "release")
-        return {"group": "waiting", "wait": wait, "tip": tip, "tip_at": None, "why": ""}
-    return {"group": "waiting", "wait": "stuck", "tip": "no next move", "tip_at": None, "why": ""}
+        return {"group": "waiting", "wait": wait, "tip": tip, "tip_at": None, "why": "", "command": ""}
+    return {"group": "waiting", "wait": "stuck", "tip": "no next move", "tip_at": None, "why": "", "command": ""}
 
 
 def rate_limited(session: Session) -> bool:
@@ -6100,11 +6486,52 @@ def rate_limited(session: Session) -> bool:
 
 
 def moving(session: Session) -> bool:
-    """Work running now, apart from a timer or artifact watch that merely keeps its process alive."""
-    resting = session.in_flight and all(kind in ("session_cron", "artifact_watch") for kind in session.in_flight)
+    """A model at work now: a turn under way, or a subagent or workflow it started. A timer, an artifact watch or a
+    command left running in the background (WAITING_KINDS) only keeps the process alive (SPEC VIEW-27)."""
+    resting = session.in_flight and all(kind in WAITING_KINDS for kind in session.in_flight)
     return working(session) and not session.waits_on_dialog and not rate_limited(session) and (
         session.working_now or not resting
     )
+
+
+def waits_on_command(session: Session) -> bool:
+    """The agent's turn is over and only a background command or Monitor it started goes on (COMMAND_KINDS)."""
+    return (
+        working(session) and not session.working_now and not session.waits_on_dialog and not rate_limited(session)
+        and any(kind in COMMAND_KINDS for kind in session.in_flight)
+    )
+
+
+def waiting_commands(related: list[Session]) -> tuple[str, list[dict[str, str]]] | None:
+    """When an agent's turn is over and only a background command goes on (waits_on_command): the first such session's
+    id, with the commands the item's agents wait on, oldest first, each as {command, started_at, who} with `who` its
+    session's id. The list is empty when Cockpit cannot read the commands; None when no agent waits on one."""
+    waiting = [session for session in related if waits_on_command(session)]
+    if not waiting:
+        return None
+    return waiting[0].session_id, sorted(
+        (entry | {"who": session.session_id} for session in waiting for entry in session.commands),
+        key=lambda entry: entry["started_at"],
+    )
+
+
+# A session busy only through background work it started that has not changed for this long may hold work that
+# ended or hangs; the sweeper looks at it every sweep (SPEC SWEEP-33).
+QUIET_BUSY_AFTER = timedelta(hours=1)
+
+
+def quiet_busy_since(session: Session, now: datetime) -> str | None:
+    """When a live session whose turn is over, yet which counts as busy through background work it lists (moving) or
+    waits on a command it left running (waits_on_command), last changed, once that is QUIET_BUSY_AFTER ago (SPEC
+    SWEEP-33). Claude Code can go on listing a command that has ended, which keeps the session busy and its item in
+    Busy or waiting on that command. None for the install's standing session."""
+    if (
+        not session.in_flight or not (moving(session) or waits_on_command(session)) or session.working_now
+        or parts.is_standing(session.session_id)
+    ):
+        return None
+    changed = rank.parse_time(session.updated_at)
+    return _iso(changed) if changed is not None and now - changed >= QUIET_BUSY_AFTER else None
 
 
 def work_activity(related: list[Session]) -> tuple[str, str]:
@@ -6122,6 +6549,8 @@ def work_activity(related: list[Session]) -> tuple[str, str]:
             return f"{config.PROVIDER_NAMES[session.provider]} rate limit", "Provider rate limit"
     if any(session.state == "failed" for session in related):
         return "Agent error", "Agent stopped with an error"
+    if waiting_commands(related) is not None:
+        return "Waits on a command", ""
     return ("Agent idle", "") if related else ("Status unavailable", "")
 
 
@@ -6162,10 +6591,8 @@ def _on_board(
     last_send_by_item: dict[int, str],
     untriaged: set[int],
     item_time: dict[int, dict[str, Any]],
-    pulls: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     """The item as `state.items` shows it, before its images are added."""
-    ref = github.pull_ref(item)
     return item | {
         "open_steps": queued_by_item.get(item["id"], 0),
         "ball": ball_holder(item, asking_items, reading_items, working_items, handed_items, messaged_items),
@@ -6174,8 +6601,6 @@ def _on_board(
         "last_agent_message_at": last_send_by_item.get(item["id"]),
         "untriaged": item["id"] in untriaged,
         "time_spent": item_time.get(item["id"]),
-        # The item's pull request and whether the user opened it, once GitHub has said (github.py).
-        "pull": pulls.get(ref) if ref else None,
     }
 
 
@@ -6274,7 +6699,7 @@ def _closed_recently(conn: sqlite3.Connection, now: datetime, refs: Refs) -> dic
     items = db.rows(
         conn.execute(
             "SELECT * FROM ("
-            " SELECT i.id, i.key, i.title, i.project, i.stage, 'archived' AS action, i.archived_at AS closed_at,"
+            " SELECT i.id, i.key, i.title, i.project, i.stage, i.merged_into, 'archived' AS action, i.archived_at AS closed_at,"
             " i.archived_by AS closed_by, COALESCE(c.note, (SELECT CASE WHEN e.kind = 'item.closed'"
             " THEN json_extract(e.data, '$.reason') END FROM events e WHERE e.item_id = i.id AND e.at >= (SELECT MAX(at)"
             " FROM item_finishes WHERE item_id = i.id AND how = 'close')"
@@ -6285,7 +6710,7 @@ def _closed_recently(conn: sqlite3.Connection, now: datetime, refs: Refs) -> dic
             " ON c.kind = 'item' AND c.ref_id = i.id AND c.action = 'archived' AND c.closed_at = i.archived_at"
             " WHERE i.archived = 1 AND i.archived_at >= ?"
             " UNION ALL"
-            " SELECT i.id, i.key, i.title, i.project, i.stage, 'stage done', c.closed_at, c.closed_by, c.note FROM closures c"
+            " SELECT i.id, i.key, i.title, i.project, i.stage, i.merged_into, 'stage done', c.closed_at, c.closed_by, c.note FROM closures c"
             " JOIN items i ON i.id = c.ref_id"
             " WHERE c.kind = 'item' AND c.action = 'stage done' AND c.closed_at >= ? AND i.archived = 0"
             " AND i.stage = 'done' AND c.id = (SELECT MAX(id) FROM closures WHERE kind = 'item' AND ref_id = i.id)"
@@ -6325,36 +6750,6 @@ def how_done(conn: sqlite3.Connection, item_ids: list[int]) -> dict[int, dict[st
         note = (fields["answer"] or fields.get("note") or "") if kind == "item.completed" else fields["note"] or ""
         entries.append({"by": actor, "note": note, "at": at})
     return {item_id: entries[-1] for item_id, entries in ends.items() if entries}
-
-
-def merged_closes(conn: sqlite3.Connection, now: datetime) -> list[dict[str, Any]]:
-    """The items an agent closed because their PR merged (SPEC CONTROL-15), or because it finished a fire-and-forget
-    to-do (CONTROL-24) or a recurring item (CONTROL-33, `recurring` true, as the close recorded; both with `pull` null),
-    after the user last acted
-    on a step (any `step.*` event of the user's, or Task done), in the last day, oldest first, each by its latest
-    such close and the PR GitHub confirmed then: the user's next step names them in one line, so the user sees the outcome.
-    Events order by id, since two in one second share
-    their time."""
-    merges = db.rows(
-        conn.execute(
-            "SELECT e.id, e.item_id, e.actor, e.at, e.data, i.title FROM events e JOIN items i ON i.id = e.item_id"
-            f" WHERE e.kind IN {AGENT_CLOSES} AND e.at >= ? AND i.stage = 'done' AND i.archived = 0"
-            f" AND e.id = (SELECT MAX(id) FROM events WHERE kind IN {AGENT_CLOSES} AND item_id = e.item_id) ORDER BY e.id",
-            (_iso(now - timedelta(hours=CLOSED_RECENT_HOURS)),),
-        ).fetchall()
-    )
-    if not merges:
-        return []
-    acted = conn.execute(
-        "SELECT MAX(id) FROM events WHERE at >= ? AND actor = 'user' AND (kind LIKE 'step.%' OR kind = 'item.completed')",
-        (merges[0]["at"],),
-    ).fetchone()[0] or 0
-    return [
-        {"item_id": merge["item_id"], "title": merge["title"], "pull": merge["data"].get("pull"),
-         "recurring": bool(merge["data"].get("recurring")),
-         "note": merge["data"].get("note") or "", "closed_by": merge["actor"], "closed_at": merge["at"]}
-        for merge in merges if merge["id"] > acted
-    ]
 
 
 def closed_by_user(conn: sqlite3.Connection, now: datetime) -> dict[str, list[int]]:
@@ -6506,11 +6901,10 @@ def page_state(
         )
     }
     untriaged = untriaged_ids(conn)
-    pulls = github.pulls(conn)
     item_list = _with_attachments(conn, [
         _on_board(
             item, queued_by_item, asking_items, reading_items, working_items, handed_items, messaged_items, last_send_by_item,
-            untriaged, item_time, pulls,
+            untriaged, item_time,
         )
         for item in shown.values()
         if on_all_work(item, now)
@@ -6562,11 +6956,13 @@ def page_state(
         item["stalled_since"] = stalled_since(
             item, item["step_sessions"], item["id"] in snoozed_items, item["id"] in messaged_items, by_session, now
         )
+        # The sessions the item's work is with, which the sweep's lists also name for a session (sweep_lists).
         held_by = item["sessions"] + [entry["who"] for entry in item["waiting_on"] if entry["kind"] == "agent"]
-        related = [by_session[sid] for sid in dict.fromkeys(held_by + item["step_sessions"]) if sid in by_session]
+        item["related_sessions"] = list(dict.fromkeys(held_by + item["step_sessions"]))
+        related = [by_session[sid] for sid in item["related_sessions"] if sid in by_session]
         item["activity"], blocked = work_activity(related)
         active = any(moving(session) for session in related)
-        item |= work_group(item, handed_asks, session_names_by_id, active, blocked, now,
+        item |= work_group(item, handed_asks, session_names_by_id, active, blocked, waiting_commands(related), now,
                            snoozed_until.get(item["id"]), item["id"] in messaged_items)
 
     balls = [item["ball"] for item in item_list]
@@ -6618,7 +7014,6 @@ def page_state(
         "snoozed": ordered["snoozed"],
         "with_agents": ordered["with_agents"],
         "closed_recently": closed_recently,
-        "merged_closes": merged_closes(conn, now),
         "closed_by_user": closed,
         "waiting_sessions": waiting_sessions,
         "items": item_list,
@@ -6644,6 +7039,7 @@ def page_state(
                 "archive": archives.get(session.session_id),
                 # Why the sweeper cannot close it now; None when it can (SPEC SESSION-13).
                 "close_refusal": close_refusal(conn, session) if session.alive else None,
+                "quiet_busy_since": quiet_busy_since(session, now),
                 # A move the user asked for waits for this account to take it (moves.wait); None means there is no
                 # pending move.
                 "move_waits": move_waits.get(session.session_id),

@@ -34,7 +34,7 @@ const { startPreview } = require("./work.cjs");
         return { path: "/api/example/queue", body: { kind: "counter_value", score: body.score, at },
           reads: new Map([["/api/example/counter", { score: body.score }]]) };
       } });
-      await CockpitOffline.save("/api/example/counter", { score: 4 });
+      await CockpitOffline.save("/api/example/counter", { score: 4 }, Date.now());
       await new Promise((resolve, reject) => {
         const request = indexedDB.open(`cockpit-offline-v1-${CockpitOffline.scope}`);
         request.onsuccess = () => { window.oldDatabaseBlocker = request.result; resolve(); };

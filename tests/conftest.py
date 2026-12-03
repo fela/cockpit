@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections import OrderedDict
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -82,7 +83,6 @@ def make_session(
         cwd=cwd,
         detail="doing things",
         needs="pick A or B" if state == "blocked" else "",
-        intent="",
         updated_at="2026-01-04T09:00:00Z",
         links=[],
         effort="",
@@ -199,16 +199,26 @@ def transcripts(monkeypatch, tmp_path: Path) -> Path:
     monkeypatch.setattr(sessions, "PROJECTS_DIR", folder)
     monkeypatch.setattr(sessions, "_usages", {})
     monkeypatch.setattr(sessions, "_error_stops", {})
+    monkeypatch.setattr(sessions, "_session_logs", OrderedDict())
+    monkeypatch.setattr(sessions, "_tail_answers", {})
     # Tests write a session's transcript right after looking for it; tests of the listing itself set their own time.
     monkeypatch.setattr(sessions, "TRANSCRIPTS_SECONDS", -1)
     return folder
 
 
+@pytest.fixture
+def others_pulls() -> set[str]:
+    """The PRs someone other than the user opened: a test adds their refs (`owner/repo#n`)."""
+    return set()
+
+
 @pytest.fixture(autouse=True)
-def merged_pulls(monkeypatch) -> set[str]:
+def merged_pulls(monkeypatch, others_pulls: set[str]) -> set[str]:
     """Whether a PR merged comes from this set, never from GitHub: a test adds the refs (`owner/repo#n`) it merged."""
     merged: set[str] = set()
-    monkeypatch.setattr(github, "pull_merged", lambda ref: ref in merged)
+    monkeypatch.setattr(github, "ask_merges", lambda refs: {
+        ref: github.Merge(pull=True, merged=ref in merged, mine=ref not in others_pulls) for ref in refs
+    })
     return merged
 
 
@@ -270,6 +280,7 @@ def unsynced_databases(monkeypatch) -> None:
     crash losing the last writes costs nothing."""
     connect = db.connect
 
+    @functools.wraps(connect)
     def unsynced(path: Path) -> sqlite3.Connection:
         conn = connect(path)
         conn.execute("PRAGMA synchronous = OFF")
@@ -599,6 +610,7 @@ def world(tmp_path: Path, migrated_db: Path, spec_template: Path, app_parts) -> 
         attach="claude attach {session}",
         exchange=lambda client, code, redirect, verifier: exchange_result,
         secrets_dir=tmp_path / "secrets",
+        secret_key=tmp_path / "secret-key",
         signins_dir=tmp_path / "signins",
     )
     cache = FakeCache([make_session(SESSION_A, pid=None, cwd=str(tmp_path))])

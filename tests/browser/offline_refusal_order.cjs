@@ -25,7 +25,7 @@ const { startPreview } = require("./work.cjs");
       } });
     });
     await register();
-    await page.evaluate(() => CockpitOffline.save("/api/example/counter", { score: 0 }));
+    await page.evaluate(() => CockpitOffline.save("/api/example/counter", { score: 0 }, Date.now()));
     await context.setOffline(true);
     const receipts = await page.evaluate(async () => [
       await CockpitOffline.write("/api/example/counter/value", { score: 2 }),

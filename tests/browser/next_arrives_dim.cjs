@@ -1,11 +1,10 @@
 // After a close or a Send on Next up, the step that comes next starts a shade darker under the leaving card's
 // animation and lightens into place. On a synthetic database, each round snoozes the steps there, adds three items
-// with one step each and, in light and in dark, presses Task done on the first (a close, played as Tear, which builds
-// its pieces late and keeps them in sight longest), then a one-press answer on the second (a Send). Checks:
+// with one step each and, in light and in dark, presses Task done on the first (a close, Snap where WebGL2 runs),
+// then a one-press answer on the second (a Send). Checks:
 // - the shade comes on at full strength over the whole window, with the leaving copy over it and the next step under it;
 // - clicks go through it;
-// - it only lightens, eased over at least 400 ms; it lasts 0.65 to 2.5 s, at least 1.2 s for Tear, and is off the
-//   page when it ends;
+// - it only lightens, eased over at least 400 ms; it lasts 0.65 to 2.5 s and is off the page when it ends;
 // - it darkens the pixels of the card, the margins beside it and the rail, and a press anywhere lifts it at once;
 // - the page threw no errors.
 // Saves screenshots of the page about 100 ms and 500 ms into the shade, and after it, in the test's work folder.
@@ -97,9 +96,7 @@ async function round({ browser, info, user, call, check, work, scheme }) {
     await page.locator(`#next [data-step="${finish.id}"]`).waitFor({ timeout: 30000 });
     await page.mouse.move(640, 300);
     await sleep(1500);
-    // Tear builds its pieces late, so its measure comes late.
-    await press(page, check, work, named, `close`, page.locator(`#next [data-step="${finish.id}"] .actions button.task-done`).first(), send.id,
-      "tear");
+    await press(page, check, work, named, `close`, page.locator(`#next [data-step="${finish.id}"] .actions button.task-done`).first(), send.id);
     // The close's answer comes after 2 s and the page polls; then the Send.
     await sleep(6000);
     await page.locator(`#next [data-step="${send.id}"]`).waitFor({ timeout: 20000 });
@@ -117,21 +114,7 @@ async function round({ browser, info, user, call, check, work, scheme }) {
 // Presses `key` on Next up. From the press, the page notes the shade over #next on every frame for 8 s, with the
 // shade animation's own clock: a loaded host draws the redraw after the press late, so the test's clock says little.
 // Screenshots go at about 100 ms and 500 ms on the shade's clock, and after it ends.
-async function press(page, check, work, named, kind, key, next, force) {
-  // A close picks one of its animations at random: `force` names the one to play (not a GPU one), by answering its
-  // pick. For the press's task only: the GPU closes stay out of the pick, and every random number is that answer.
-  if (force) {
-    await page.evaluate((name) => {
-      const names = Object.keys(CLOSES).filter((n) => n !== lastClose && !GPU_CLOSES.includes(n));
-      const random = Math.random;
-      const ready = GpuCloses.ready;
-      GpuCloses.ready = () => false;
-      Math.random = () => {
-        setTimeout(() => { Math.random = random; GpuCloses.ready = ready; });
-        return (names.indexOf(name) + 0.5) / names.length;
-      };
-    }, force);
-  }
+async function press(page, check, work, named, kind, key, next) {
   await page.evaluate(() => {
     window.__shade = []; window.__shadeDone = false;
     const samples = window.__shade;
@@ -158,8 +141,8 @@ async function press(page, check, work, named, kind, key, next, force) {
         events: shade.pointerEvents,
         window: box ? box.left <= 0 && box.top <= 0 && box.right >= innerWidth && box.bottom >= innerHeight : null,
         step: card ? Number(card.dataset.step) : null,
-        copies: document.querySelectorAll(".close-fx, .tear-piece").length,
-        copiesOver: layer ? [...document.querySelectorAll(".close-fx, .tear-piece")]
+        copies: document.querySelectorAll(".close-fx").length,
+        copiesOver: layer ? [...document.querySelectorAll(".close-fx")]
           .every((copy) => Number(getComputedStyle(copy).zIndex) > Number(shade.zIndex)) : null,
       });
       if (performance.now() - t0 < 8000) requestAnimationFrame(tick); else window.__shadeDone = true;
@@ -191,17 +174,10 @@ async function press(page, check, work, named, kind, key, next, force) {
   const fade = on.at(-1) && on.at(-1).fade;
   check(named(`${kind}: it lightens smoothly, over at least 400 ms`), Boolean(fade) && fade.from === 1 && fade.to === 0 && fade.ms >= 400
     && fade.easing !== "linear", JSON.stringify(fade));
-  if (force) {
-    const played = await page.evaluate(() => lastClose);
-    // Tear's pieces fly for over a second: the shade holds past the 0.6 s it takes when it cannot measure.
-    const longest = Math.max(...on.map((s) => s.duration || 0));
-    check(named(`${kind}: ${force} plays, and the shade waits for its card to leave`), played === force && longest >= 1200,
-      `${played}; longest ${longest}`);
-  }
   const last = samples.at(-1);
   check(named(`${kind}: the shade is off the page when it ends`), !last.on, shown(last));
-  // The shade lifts 500 ms after the leaving card is out of sight, which the close measures (Coin's is gone after
-  // 0.2 s); 0.6 s after the press when it cannot (a Send, the GPU closes), at most 2 s.
+  // The shade lifts 500 ms after the leaving card is out of sight, which the close measures (the fade's is gone
+  // after 0.3 s); 0.6 s after the press when it cannot (a Send, Snap), at most 2 s.
   check(named(`${kind}: it lasts 0.65 to 2.5 s on its own clock, and no longer than it says`),
     on.every((s) => s.duration >= 650 && s.duration <= 2500 && s.time <= s.duration + 50), shown(on.at(-1)));
 }

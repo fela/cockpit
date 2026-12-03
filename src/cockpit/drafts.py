@@ -19,12 +19,17 @@ counts as seen, and a box it writes before one of them arrives keeps its words o
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
 
 from cockpit import db, store
 
-KEY_CHARS = 300
+# A warning's message box is keyed by the warning's key, which holds its whole text (up to 2000 characters,
+# app.WarningSnooze).
+KEY_CHARS = len("drafts/msg:warning:") + 2000
+# A step's reply box, whose value is a JSON string.
+STEP_KEY = re.compile(r"drafts/msg:step:\d+")
 # A full Add box (store.ADD_MAX_CHARS) as JSON text, where an escaped character takes at most six.
 VALUE_CHARS = 6 * store.ADD_MAX_CHARS + 2
 CHANGES = 200

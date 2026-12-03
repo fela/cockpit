@@ -109,6 +109,7 @@ function setPhoneScreen(list, slide) {
   const change = () => {
     if (phoneScreenAsked !== list || phoneListShown() === list) return;
     document.body.classList.toggle("phone-list", list);
+    document.dispatchEvent(new CustomEvent("cockpit:shown", { detail: [document] }));
     window.scrollTo({ top: 0 });
     if (list) pauseHiddenTimer();
     // A command drawn on the card while the list hid it measured nothing; it is measured again now it shows. A step
@@ -294,6 +295,8 @@ function showOnCard(itemId, warningKey) {
 function showInSidebar(itemId) {
   if (!ui.state || !(ui.state.items.some((item) => item.id === itemId) || closedEntry(ui.state, itemId))) return null;
   selectItem(itemId);
+  const folded = foldedListOf(itemId);
+  if (folded) drawFolded(folded);
   const row = document.querySelector(`#sidebar li[data-item="${itemId}"]`);
   for (let group = row?.closest("details"); group; group = group.parentElement.closest("details")) group.open = true;
   row?.scrollIntoView({ block: "nearest" });
@@ -492,6 +495,7 @@ function workingNote(step, state) {
   const agent = handoff.session_id ? sessionLabel(session, "") : `a new session in ${repoOf(handoff.new_cwd)}`;
   const activity = item.activity || "";
   const runs = WORKING_ACTIVITY.has(activity);
+  const seen = lastKnown();
   const named = session && itermLink(session, { class: "working-agent" }, h("span", { text: agent }));
   // Where it stands, as the item's card says it (`itemCard`): the session's latest status on an item the user added,
   // the summary on others.
@@ -504,7 +508,7 @@ function workingNote(step, state) {
   return h("section", { class: `working-note${runs ? " runs" : ""}`, "data-handed": step.id, "aria-label": "What the agent is doing" },
     h("p", { class: "working-head" },
       h("span", { class: "working-light", "aria-hidden": "true" }),
-      h("strong", { text: runs ? "Working…" : activity || "With the agent" }),
+      h("strong", { class: runs ? "live-words" : null, text: runs ? (seen ? `Last seen working at ${seen}` : "Working…") : activity || "With the agent" }),
       h("span", { class: "working-who" }, " · ", named || agent, activity === "Background work" ? " · in the background" : null)),
     item.doing && h("p", { class: "working-doing", text: item.doing }),
     status && h("p", { class: "working-status" },
@@ -600,26 +604,34 @@ function renderSidebar(state) {
   // The tasks Finished this week lists, for its heading's Undo.
   const doneIds = new Set();
   const byGroup = GROUPS.filter(([group]) => group !== "you").map(([group, label]) => {
-    const rows = state.items.filter((item) => sidebarGroup(item, state) === group && !item.archived && take(item.id))
-      .map((item) => ({ id: item.id, at: endedAt(item), row: sidebarRow(item, group, sessions) }));
+    const entries = state.items.filter((item) => sidebarGroup(item, state) === group && !item.archived && take(item.id))
+      .map((item) => ({ id: item.id, at: endedAt(item), item }));
     if (group === "done") {
       for (const entry of state.closed_recently.items) {
-        if (entry.action === "archived" && !shown.has(entry.id)) rows.push({ id: entry.id, at: endedAt(entry), row: sidebarRow(entry, "done", sessions) });
+        if (entry.action === "archived" && !shown.has(entry.id)) entries.push({ id: entry.id, at: endedAt(entry), item: entry });
       }
-      rows.sort((a, b) => b.at.localeCompare(a.at));
-      for (const entry of rows) doneIds.add(entry.id);
+      entries.sort((a, b) => b.at.localeCompare(a.at));
+      for (const entry of entries) doneIds.add(entry.id);
     }
-    // A rest the user chose, such as a reminder they asked an agent for, shows as their snooze.
-    if (group === "waiting") {
-      for (const row of [...handed.waiting, ...rows.map((entry) => entry.row)]) {
-        const item = items.get(Number(row.dataset.item));
-        if (item?.wait === "snoozed" && !row.classList.contains("snoozed")) markReminder(row, item);
+    const ahead = [...(group === "busy" ? fresh : []), ...(handed[group] || []), ...(group === "waiting" ? snoozed : [])];
+    const build = () => {
+      const rows = entries.map((entry) => sidebarRow(entry.item, group, sessions));
+      // A rest the user chose, such as a reminder they asked an agent for, shows as their snooze.
+      if (group === "waiting") {
+        for (const row of [...handed.waiting, ...rows]) {
+          const item = items.get(Number(row.dataset.item));
+          if (item?.wait === "snoozed" && !row.classList.contains("snoozed")) markReminder(row, item);
+        }
       }
-    }
-    const listed = [...(group === "busy" ? fresh : []), ...(handed[group] || []), ...(group === "waiting" ? snoozed : []),
-      ...rows.map((entry) => entry.row)];
-    const all = group === "busy" ? leadArrivals(listed, items) : listed;
-    return [group, label, group === "waiting" ? waitParts(all, items) : all, !RAIL_FOLDED.has(group), all.length];
+      const listed = [...ahead, ...rows];
+      const all = group === "busy" ? leadArrivals(listed, items) : listed;
+      return group === "waiting" ? waitParts(all, items) : all;
+    };
+    const open = !RAIL_FOLDED.has(group);
+    const count = ahead.length + entries.length;
+    if (!DRAWN_WHEN_OPEN.has(group) || disclosureOpen(`sidebar:${group}`, open)) return [group, label, build(), open, count];
+    const ids = new Set([...ahead.map((row) => Number(row.dataset.item)), ...entries.map((entry) => entry.id)]);
+    return [group, label, [], open, count, { ids, build }];
   });
   // Background goes before Finished this week, the last group.
   const finished = byGroup.findIndex(([group]) => group === "done");
@@ -649,13 +661,21 @@ function renderSidebar(state) {
     waiting: newer(handsHeading(handedIds("waiting")), snoozesHeading(new Set(snoozed.map((row) => Number(row.dataset.step))))),
     done: doneHeld(doneIds),
   };
-  fill("sidebar", h("div", { class: "sidebar-groups" }, [emergency, ...groups].filter(([, , rows]) => rows.length).map(([key, label, rows, open, count = rows.length]) => {
+  fill("sidebar", h("div", { class: "sidebar-groups" }, [emergency, ...groups].filter(([, , rows, , count]) => rows.length || count).map(([key, label, rows, open, count = rows.length, later]) => {
     const holding = held[key];
+    const list = h("ul", { class: "sidebar-list" }, rows);
     const group = disclosure(`sidebar:${key}`, `sidebar-group ${key}`, [icon(GROUP_ICONS[key]), h("span", { class: "sidebar-group-name", text: label }),
       holding && holding === reopened ? reopenedHeading(count) : holding ? headingUndo(holding, count) : h("span", { class: "group-count", text: count }),
       key === "queue" && inboxSettingsKey()],
-      h("ul", { class: "sidebar-list" }, rows), open);
+      list, open);
     const summary = group.querySelector(":scope > summary");
+    if (later) {
+      list.foldedRows = later;
+      // The click comes before the toggle it causes, so the rows are there as the group opens. A press on the
+      // heading's Undo prevents the toggle and leaves the rows undrawn.
+      summary.addEventListener("click", (event) => { if (!event.defaultPrevented) drawFolded(list); });
+      group.addEventListener("toggle", () => { if (group.open) drawFolded(list); });
+    }
     summary.dataset.glide = `sidebar ${key}`;
     if (holding) {
       summary.classList.add("holding");
@@ -664,6 +684,22 @@ function renderSidebar(state) {
     return group;
   })));
   showArrived();
+}
+
+// Groups that can hold many rows, which start folded. While one stays folded, the sidebar counts its rows and draws
+// them only as it opens (`drawFolded`), since each poll redraws the sidebar.
+const DRAWN_WHEN_OPEN = new Set(["waiting", "done"]);
+
+function drawFolded(list) {
+  const later = list.foldedRows;
+  if (!later) return;
+  list.foldedRows = null;
+  list.append(...later.build());
+}
+
+// The list of the folded group that holds `itemId` and has not drawn its rows yet; null when there is none.
+function foldedListOf(itemId) {
+  return [...document.querySelectorAll("#sidebar .sidebar-list")].find((list) => list.foldedRows?.ids.has(Number(itemId))) || null;
 }
 
 // Inbox's settings (SPEC UI-70): how the sweeper ranks the work, and what it checks for new work, which open in
@@ -699,7 +735,8 @@ function moreRows(rows) {
   return shown.length === rows.length && !open ? shown : [...shown, more];
 }
 
-// The parts of Waiting, by what the work waits for, in store.WAIT_KINDS's order, the user's own snoozed steps last. Each heading's hover says more.
+// The parts of Waiting, by what the work waits for, in store.WAIT_KINDS's order, the user's own snoozed steps last.
+// A heading's hover, where it has one, says more.
 const WAIT_PARTS = [
   ["stuck", "Stuck", "No next move is set, or the agent is idle"],
   ["blocked", "Agent blocked", "Its agent is waiting for approval, a provider limit, or recovery from an error"],
@@ -709,6 +746,7 @@ const WAIT_PARTS = [
   ["dev", "On dev", "Shipped to dev; waits for the staging release"],
   ["release", "A release", "A release of another kind"],
   ["resumes", "Agent resumes later", "Its agent rests until a set time, for the reason its row's hover gives"],
+  ["command", "Agent waits on a command", null],
   ["snoozed", "Snoozed by you", "Your snoozed steps and warnings, which come back to your Inbox when they wake,\nand the reminders you asked an agent for"],
 ];
 
@@ -835,7 +873,7 @@ function showArrived() {
 function arrivedPlace(id) {
   if (onPhone() && !phoneListShown()) return document.querySelector(".phone-items.holding");
   const row = document.querySelector(`#sidebar li[data-item="${CSS.escape(String(id))}"]`);
-  const folded = row && row.closest("details:not([open])");
+  const folded = row ? row.closest("details:not([open])") : foldedListOf(id)?.closest("details");
   return folded ? folded.querySelector(":scope > summary") : row;
 }
 
@@ -923,7 +961,8 @@ function emergencyRow(session) {
   // A Codex session runs on no Claude account (SESSION-22).
   const agent = session.provider === "codex" ? "Codex" : "Claude";
   const on = session.account ? `${session.account} account` : agent;
-  const sub = session.running ? `${agent} is answering${session.account ? `, on the ${on}` : ""}`
+  const seen = lastKnown();
+  const sub = session.running ? `${agent} ${seen ? `was last seen answering at ${seen}` : "is answering"}${session.account ? `, on the ${on}` : ""}`
     : `${capitalize(on)}, ${ago(session.at)}`;
   return h("li", { class: "emergency-row" },
     // Like the items' rows, it shows only its name; where it stands is in its title.
@@ -1003,9 +1042,21 @@ function inboxEmptyRow() {
     h("span", { class: "sidebar-title", text: "Nothing waiting" })));
 }
 
-// The pulsing dot at the end of a row while one of its sessions works (UI-49), the only dot a row has.
+// The pulsing dot at the end of a row while one of its sessions works (UI-49), the only dot a row has. While Cockpit
+// cannot reach the server it holds still and grey (sidebar.css `.out-of-touch`) and says when it last saw the work.
 function workingMark() {
-  return h("span", { class: "sidebar-working", role: "img", "aria-label": "A session is working on this", title: "A session is working on this" });
+  const seen = lastKnown();
+  const words = seen ? `Last seen working at ${seen}` : "A session is working on this";
+  return h("span", { class: "sidebar-working", role: "img", "aria-label": words, title: words });
+}
+
+// A row's activity. While Cockpit cannot reach the server, running work says when the last state read showed it; a
+// blocker keeps its words, since that read's time is not when it began.
+function activityLine(activity) {
+  if (!WORKING_ACTIVITY.has(activity)) return h("span", { class: "sidebar-activity", text: activity });
+  const seen = lastKnown();
+  const words = activity === "Working now" ? "Working" : activity;
+  return h("span", { class: "sidebar-activity live-words", text: seen ? `${words} at ${seen}` : activity });
 }
 
 // An item's line: the Cockpit key on Cockpit's own work, its title, a pulsing dot while a session works on it, and
@@ -1029,7 +1080,7 @@ function sidebarRow(item, group, sessions) {
       // The title in full up to 100 characters: a to-do's title can be the user's whole message (SPEC UI-46).
       // A resting agent's row also says why its work picks up only then.
       title: (group === "busy" || group === "waiting") && workTip(item)
-        ? [clip(item.title, 100), item.why, clip(workTip(item), 60)].filter(Boolean).join("\n") : clip(item.title, 100),
+        ? [clip(item.title, 100), item.why, item.command, clip(workTip(item), 60)].filter(Boolean).join("\n") : clip(item.title, 100),
       // Search's filter belongs to the search that made it: picking another task here ends it, in this history entry
       // too, before the task's own entry, so Back and Forward show no filter its address does not hold.
       onclick: () => {
@@ -1040,7 +1091,7 @@ function sidebarRow(item, group, sessions) {
     h("span", { class: "sidebar-lead" }, Icons.projectMark(item.project)),
     h("span", { class: "sidebar-title", text: item.title }),
     (group === "busy" || (group === "waiting" && item.wait === "blocked")) && item.activity
-      && h("span", { class: "sidebar-activity", text: item.activity }),
+      && activityLine(item.activity),
     mergedSideMark(item),
     working && workingMark(),
     h("span", { class: "sidebar-draft", role: "img", "aria-label": "Unsent draft", title: "Unsent draft", "data-draft-item": item.id,
@@ -1310,7 +1361,7 @@ function showItemDraftMarks() {
 // session's transcript every few seconds while it shows.
 // `item` is the item the user opened it from, which its Back and its messages go to; `turn` counts the openings, so a
 // reading that comes back after the view closed or opened again is dropped.
-const sessionView = { id: null, item: null, from: null, followFrom: null, drawnFor: null, turn: 0, log: null, error: "", timer: null, printed: "", open: new Set() };
+const sessionView = { id: null, item: null, from: null, followFrom: null, drawnFor: null, turn: 0, log: null, error: "", timer: null, printed: "", seen: null, open: new Set() };
 
 function sessionViewButton(session, props, ...children) {
   return h("button", {
@@ -1501,8 +1552,10 @@ function drawSessionHead() {
   const session = viewedSession();
   const state = session.state ? sessionState(session) : "stopped";
   const last = sessionView.log && sessionView.log.parts.at(-1);
+  const seen = lastKnown();
   const doing = session.waits_on_dialog ? `at a dialog in its terminal: ${session.needs || "it waits for an answer"}`
     : state === "idle" && (session.busy_with || []).length ? `idle, waits on ${session.busy_with.join(", ")}`
+    : state === "working" && seen ? `last seen working at ${seen}`
     : AGENT_DOING[state] || state;
   const lastWords = last && last.at ? `last activity ${ago(last.at)}` : "";
   el.replaceChildren(stateDot(state, doing), h("strong", { text: sessionModelLabel(ui.state, session) }),
@@ -1556,9 +1609,12 @@ function drawSessionLog(first) {
   const log = sessionView.log;
   const chats = (ui.state ? ui.state.side_chats || [] : []).filter((chat) => chat.session_id === session.session_id);
   const printed = JSON.stringify([log, chats, session.working_now, sessionView.error]);
-  if (!first && printed === sessionView.printed) return;
+  // A Working line turning to last seen, or back, redraws without counting as new activity.
+  const seen = lastKnown();
+  if (!first && printed === sessionView.printed && seen === sessionView.seen) return;
   const grew = Boolean(sessionView.printed) && printed !== sessionView.printed;
   sessionView.printed = printed;
+  sessionView.seen = seen;
   const atEnd = atCardEnd();
   // A redraw replaces the tool calls; the one the keyboard was on takes the focus back.
   const focused = el.contains(document.activeElement) ? document.activeElement.closest("details[data-call]")?.dataset.call : null;
@@ -1600,7 +1656,8 @@ function drawSessionLog(first) {
   if (session.working_now) {
     const last = log && log.parts.at(-1);
     const now = last && last.kind === "call" ? `: ${last.tool_name} ${clip(callTitle(last), 80)}`.trimEnd() : "";
-    nodes.push(h("p", { class: "log-working" }, h("span", { class: "dot working", "aria-hidden": "true" }), `Working${now}`));
+    nodes.push(h("p", { class: "log-working" }, h("span", { class: "dot working", "aria-hidden": "true" }),
+      seen ? `Last seen working at ${seen}${now}` : `Working${now}`));
   }
   el.replaceChildren(...nodes);
   if (focused) el.querySelector(`details[data-call="${CSS.escape(focused)}"] > summary`)?.focus({ preventScroll: true });
@@ -1667,7 +1724,7 @@ function callRun(calls) {
 function followSessionHandover() {
   if (!sessionView.id || sessionView.followFrom !== sessionView.id || !ui.state) return false;
   const key = sessionKey();
-  if ((ui.drafts.get(key) || "").trim() || stagedImages(key).length || ui.starts.has(key)) return false;
+  if ((ui.drafts.get(key) || "").trim() || stagedFiles(key).length || ui.starts.has(key)) return false;
   const sessions = sessionMap(ui.state);
   const visited = new Set();
   let id = sessionView.id;

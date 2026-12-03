@@ -28,7 +28,7 @@ def test_public_pages_need_an_https_host_of_their_own(tmp_path: Path) -> None:
     assert config.read_setup(path, parts.setup_tables()).public_origin == address
     origin = config.read_setup(write_setup(tmp_path, {}), parts.setup_tables()).origin
     for wrong in ("http://pages.example.com", "pages.example.com", f"{address}/", f"{address}/p", origin, origin.upper(),
-                  f"{address}:443", "https://Pages.example.com"):
+                  f"{address}:443", f"{address}:", f"{address}:09443", "https://Pages.example.com", "https://[0:0:0:0:0:0:0:2]"):
         with pytest.raises(config.SetupError, match="public_origin"):
             config.read_setup(write_setup(tmp_path, {"public_origin": wrong}), parts.setup_tables())
 
@@ -145,3 +145,66 @@ def test_optional_features_are_off_unless_the_setup_lists_them(tmp_path: Path) -
 def test_a_wrong_features_list_stops_with_the_key_it_names(tmp_path: Path, value: Any) -> None:
     with pytest.raises(config.SetupError, match="features must list optional features"):
         config.read_setup(write_setup(tmp_path, {"features": value}), parts.setup_tables())
+
+
+@pytest.mark.parametrize("address", [
+    "https://cockpit.example.test:443", "https://COCKPIT.example.test:9443",
+    "https://cockpit.example.test:9443", "https://cockpit.example.test.:9443",
+    "https://user@pages.example.test", "https://user:password@pages.example.test",
+    "https://pages.example.test:invalid", "https://pages.example.test:65536",
+    "https://%63ockpit.example.test", "https://pages.example.test:0",
+])
+def test_public_pages_refuse_shared_cookie_hosts_and_invalid_authorities(tmp_path: Path, address: str) -> None:
+    with pytest.raises(config.SetupError, match="public_origin"):
+        config.read_setup(write_setup(tmp_path, {
+            "origin": "https://cockpit.example.test", "public_origin": address,
+        }), parts.setup_tables())
+
+
+def test_public_pages_allow_a_separate_hostname_with_a_port(tmp_path: Path) -> None:
+    address = "https://pages.example.test:9443"
+    assert config.read_setup(write_setup(tmp_path, {"public_origin": address}), parts.setup_tables()).public_origin == address
+
+
+@pytest.mark.parametrize(("origin", "address"), [
+    ("https://cockpit.example.test", "https://ｃockpit.example.test"),
+    ("https://ｃockpit.example.test", "https://pages.example.test"),
+    ("https://%63ockpit.example.test", "https://pages.example.test"),
+])
+def test_public_pages_require_plain_ascii_hostname_spellings(tmp_path: Path, origin: str, address: str) -> None:
+    with pytest.raises(config.SetupError, match="public_origin|origin"):
+        config.read_setup(write_setup(tmp_path, {"origin": origin, "public_origin": address}), parts.setup_tables())
+
+
+@pytest.mark.parametrize(("origin", "address"), [
+    ("https://[::1]", "https://[0:0:0:0:0:0:0:1]"),
+    ("https://127.0.0.1", "https://2130706433"),
+    ("https://cockpit.example.test", "https://cockpit.example.test\\"),
+])
+def test_public_pages_refuse_browser_equivalent_ascii_hosts(tmp_path: Path, origin: str, address: str) -> None:
+    with pytest.raises(config.SetupError, match="public_origin|origin"):
+        config.read_setup(write_setup(tmp_path, {"origin": origin, "public_origin": address}), parts.setup_tables())
+
+
+@pytest.mark.parametrize(("origin", "address"), [
+    ("https://cockpit.example.test", "https://xn--bcher-kva.example.test"),
+    ("https://cockpit.example.test", "https://pages.example.test."),
+    ("https://cockpit.example.test", "https://192.0.2.1:9443"),
+    ("https://[::1]", "https://[::2]:9443"),
+])
+def test_public_pages_allow_distinct_dns_and_ip_hosts(tmp_path: Path, origin: str, address: str) -> None:
+    assert config.read_setup(write_setup(tmp_path, {"origin": origin, "public_origin": address}), parts.setup_tables()).public_origin == address
+
+
+def test_public_pages_require_ipv4_without_a_trailing_dot(tmp_path: Path) -> None:
+    with pytest.raises(config.SetupError, match=r"public_origin must be written as browsers send it: https://192\.0\.2\.1:9443$"):
+        config.read_setup(write_setup(tmp_path, {"public_origin": "https://192.0.2.1.:9443"}), parts.setup_tables())
+
+
+@pytest.mark.parametrize(("origin", "address"), [
+    ("https://pages.example.test\\@cockpit.example.test", "https://pages.example.test"),
+    ("https://127.0.0.0", "https://127.0.0.0x"),
+])
+def test_public_pages_refuse_authority_and_empty_hex_aliases(tmp_path: Path, origin: str, address: str) -> None:
+    with pytest.raises(config.SetupError, match="public_origin|origin"):
+        config.read_setup(write_setup(tmp_path, {"origin": origin, "public_origin": address}), parts.setup_tables())

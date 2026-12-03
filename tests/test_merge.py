@@ -9,7 +9,7 @@ import pytest
 
 from cockpit import cli, db, store
 from tests.conftest import SESSION_A, SESSION_B, World
-from tests.test_api import agent_client, hand_off, run_sql
+from tests.test_api import PNG, ZIP, add_file, add_image, add_item, agent_client, agent_image, hand_off, run_sql
 from tests.test_cli import route_cli_to
 
 MAIN = "note:weekly-reminder"
@@ -305,3 +305,126 @@ def test_a_held_merge_that_can_no_longer_apply_is_an_error(world: World, caplog)
     assert _merged_into(world, side["id"]) is None
     errors = [record.getMessage() for record in caplog.records if record.levelname == "ERROR"]
     assert [f"merge of item {side['id']} into item {main['id']}" in message for message in errors] == [True]
+
+
+@pytest.mark.parametrize("how", ["complete", "close"])
+def test_undo_on_a_merged_item_keeps_its_moved_steps_closed(world: World, how: str) -> None:
+    main, side, _, side_card = _two_tasks(world)
+    body = {"step_id": side_card["id"], "how": how, "answer": None,
+            "note": "", "reason": "finished", "session_id": SESSION_B}
+    finished = world.client.post(f"/api/items/{side['id']}/finish", json=body, headers=world.user())
+    assert finished.status_code == 200, finished.text
+    merged = world.client.post("/api/items/merge", json={"side": SIDE, "into": MAIN, "note": NOTE}, headers=world.user())
+    assert merged.status_code == 200, merged.text
+    before_item = _get(world, "SELECT * FROM items WHERE id = ?", side["id"])[0]
+    before = _get(world, "SELECT * FROM steps WHERE id = ?", side_card["id"])[0]
+    assert before["item_id"] == main["id"] and before["status"] == ("done" if how == "complete" else "dismissed")
+
+    reopened = world.client.post(f"/api/items/{side['id']}/reopen", headers=world.user())
+
+    assert reopened.status_code == 409, reopened.text
+    assert f"merged into item {main['id']}" in reopened.json()["detail"]
+    assert _get(world, "SELECT * FROM steps WHERE id = ?", side_card["id"])[0] == before
+    assert _get(world, "SELECT * FROM items WHERE id = ?", side["id"])[0] == before_item
+
+
+@pytest.mark.parametrize("start", [False, True])
+def test_the_user_s_message_on_a_merged_task_goes_to_the_task_it_joined(world: World, start: bool) -> None:
+    main, side, _, _ = _two_tasks(world)
+    assert _merge(world).status_code == 200
+    before = _get(world, "SELECT stage, archived FROM items WHERE id = ?", side["id"])
+
+    # A page drawn before the merge still offers the side task, so the user writes to it.
+    target = {"item_id": side["id"]} | ({"new_cwd": str(world.checkout)} if start else {})
+    sent = world.client.post("/api/messages", json={"text": "Is this still on?", "target": target}, headers=world.user())
+
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["item_id"] == main["id"]
+    assert _get(world, "SELECT stage, archived FROM items WHERE id = ?", side["id"]) == before
+
+
+@pytest.mark.parametrize("write", ["item", "step"])
+def test_a_merged_task_with_a_long_title_names_the_task_it_joined(world: World, write: str) -> None:
+    main, side, _, _ = _two_tasks(world)
+    assert _merge(world).status_code == 200
+    run_sql(world, "UPDATE items SET title = ? WHERE id = ?",
+            ("Pick the time of day the weekly reminder goes out to the whole team", side["id"]))
+
+    if write == "item":
+        response = agent_client(world).put("/api/items", json={"key": SIDE, "summary": "Monday"}, headers=world.agent())
+    else:
+        response = _put_step(world, SIDE, "decide:day", "Monday or Tuesday?")
+
+    assert response.status_code == 409, response.text
+    assert f"merged into item {main['id']}" in response.json()["detail"]
+
+
+def test_more_words_on_a_merged_to_do_are_refused_and_name_the_task_it_joined(world: World) -> None:
+    main, _, _, _ = _two_tasks(world)
+    todo = add_item(world, "Check the reminder's wording")
+    assert _merge(world, side=todo["key"]).status_code == 200
+
+    more = world.client.post(f"/api/items/{todo['id']}/add-more", json={"text": "and its subject", "images": []},
+                             headers=world.user())
+
+    assert more.status_code == 409, more.text
+    assert f"merged into item {main['id']}" in more.json()["detail"]
+    assert _get(world, "SELECT archived FROM items WHERE id = ?", todo["id"]) == [{"archived": 1}]
+
+
+def test_a_picture_sent_from_a_page_drawn_before_the_merge_goes_with_the_message(world: World) -> None:
+    main, side, _, _ = _two_tasks(world)
+    assert _merge(world).status_code == 200
+
+    image = add_image(world, side["id"], PNG, "image/png")
+    assert image.status_code == 200, image.text
+    sent = world.client.post("/api/messages", json={"text": "Like this?", "target": {"item_id": side["id"]},
+                                                    "images": [image.json()["id"]]}, headers=world.user())
+
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["item_id"] == main["id"]
+    assert _get(world, "SELECT item_id FROM item_images WHERE id = ?", image.json()["id"]) == [{"item_id": main["id"]}]
+
+
+def test_an_agents_picture_on_a_merged_task_is_refused_and_names_the_task_it_joined(world: World) -> None:
+    main, side, _, _ = _two_tasks(world)
+    assert _merge(world).status_code == 200
+    uploaded = agent_image(world, side["id"], PNG, "image/png", "bot")
+    assert uploaded.status_code == 409, uploaded.text
+    assert f"merged into item {main['id']}" in uploaded.json()["detail"]
+    assert _get(world, "SELECT COUNT(*) AS n FROM item_images WHERE item_id IN (?, ?)", main["id"], side["id"]) == [{"n": 0}]
+
+
+def test_a_file_sent_from_a_page_drawn_before_the_merge_goes_with_the_message(world: World) -> None:
+    main, side, _, _ = _two_tasks(world)
+    assert _merge(world).status_code == 200
+
+    uploaded = add_file(world, side["id"], "build-logs.zip", ZIP, "application/zip")
+    assert uploaded.status_code == 200, uploaded.text
+    sent = world.client.post("/api/messages", json={"text": "Here it is", "target": {"item_id": side["id"]},
+                                                    "images": [], "files": [uploaded.json()["id"]]}, headers=world.user())
+
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["item_id"] == main["id"]
+    assert _get(world, "SELECT item_id FROM item_files WHERE id = ?", uploaded.json()["id"]) == [{"item_id": main["id"]}]
+
+    agents = agent_client(world).post(f"/api/items/{side['id']}/files", params={"name": "log.txt"}, content=b"x",
+                                      headers=world.agent("bot"))
+    assert agents.status_code == 409, agents.text
+    assert f"merged into item {main['id']}" in agents.json()["detail"]
+
+
+def test_unarchive_on_a_merged_task_is_refused_and_names_the_task_it_joined(world: World) -> None:
+    main, side, _, _ = _two_tasks(world)
+    assert _merge(world).status_code == 200
+
+    unarchived = world.client.patch(f"/api/items/{side['id']}", json={"archived": False}, headers=world.user())
+
+    assert unarchived.status_code == 409, unarchived.text
+    assert f"merged into item {main['id']}" in unarchived.json()["detail"]
+    assert _get(world, "SELECT archived FROM items WHERE id = ?", side["id"]) == [{"archived": 1}]
+    # Finished this week and search's closed work name the joined task, so the page offers no Unarchive.
+    finished = world.client.get("/api/state", headers=world.user()).json()["closed_recently"]["items"]
+    assert [entry["merged_into"] for entry in finished if entry["id"] == side["id"]] == [main["id"]]
+    found = world.client.get("/api/items/closed", params={"q": f"#{side['id']}"}, headers=world.user()).json()["items"]
+    assert [entry["merged_into"] for entry in found] == [main["id"]]

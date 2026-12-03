@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import threading
 from typing import Any
 
 import pytest
@@ -15,6 +16,14 @@ from tests.conftest import World
 
 class Stop(BaseException):
     """Ends the poll's endless loop after one round."""
+
+
+class OneRound(threading.Event):
+    """A stop that begins as the poll's first round ends and it waits for the next."""
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self.set()
+        return True
 
 
 class Recorder:
@@ -37,6 +46,9 @@ class Recorder:
     def places_due(self, conn: Any) -> list[int]:
         return []
 
+    def end_settled_waits(self, conn: Any) -> None:
+        pass
+
 
 def test_messages_found_due_go_out_when_a_later_part_of_the_poll_fails(
     world: World, monkeypatch: pytest.MonkeyPatch
@@ -52,14 +64,9 @@ def test_messages_found_due_go_out_when_a_later_part_of_the_poll_fails(
     def broken(conn: Any) -> None:
         raise RuntimeError("release failed")
 
-    def sleep(seconds: float) -> None:
-        raise Stop
-
     monkeypatch.setattr(store, "release_held", broken)
-    monkeypatch.setattr(server.time, "sleep", sleep)
     recorder = Recorder()
-    with pytest.raises(Stop):
-        server.wake_sweeper_forever(recorder, world.cache, world.spend_index)  # ty: ignore[invalid-argument-type]
+    server.wake_sweeper_forever(recorder, world.cache, world.spend_index, OneRound())  # ty: ignore[invalid-argument-type]
     assert recorder.sent == [42] and recorder.started == ["send-42"]
 
 
@@ -75,13 +82,8 @@ def test_a_waiting_move_counts_as_a_delivery_under_way(world: World, monkeypatch
     moved: list[dict[str, Any]] = []
     monkeypatch.setattr(server, "move_waiting", lambda deliverer, session_cache, due: moved.append(due))
 
-    def sleep(seconds: float) -> None:
-        raise Stop
-
-    monkeypatch.setattr(server.time, "sleep", sleep)
     recorder = Recorder()
-    with pytest.raises(Stop):
-        server.wake_sweeper_forever(recorder, world.cache, world.spend_index)  # ty: ignore[invalid-argument-type]
+    server.wake_sweeper_forever(recorder, world.cache, world.spend_index, OneRound())  # ty: ignore[invalid-argument-type]
     assert moved == [waiting] and "move-s-1" in recorder.started
 
 
@@ -94,14 +96,52 @@ def test_the_sweepers_message_goes_out_on_its_own_thread(world: World, monkeypat
     monkeypatch.setattr(server, "launch_projects_tidy_once", lambda deliverer: None)
     monkeypatch.setattr(server.sweeper, "pause_once", lambda conn, cwd, exists: 7)
 
-    def sleep(seconds: float) -> None:
-        raise Stop
-
-    monkeypatch.setattr(server.time, "sleep", sleep)
     recorder = Recorder()
-    with pytest.raises(Stop):
-        server.wake_sweeper_forever(recorder, world.cache, world.spend_index)  # ty: ignore[invalid-argument-type]
+    server.wake_sweeper_forever(recorder, world.cache, world.spend_index, OneRound())  # ty: ignore[invalid-argument-type]
     assert recorder.sent == [7] and recorder.started == ["send-7"]
+
+
+def test_a_poll_under_way_when_cockpit_begins_to_stop_starts_no_sweep(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stop cuts off a sweep started after it began, and the next start fails its message; the first poll after
+    the restart starts it instead. The messages the poll already found due still go out, and the poll ends."""
+    monkeypatch.setattr(config, "DB_PATH", world.db_path)
+    monkeypatch.setattr(server, "finish_withdrawals", lambda: None)
+    monkeypatch.setattr(server, "launch_briefing_once", lambda deliverer: None)
+    monkeypatch.setattr(server, "launch_projects_tidy_once", lambda deliverer: None)
+    monkeypatch.setattr(delivery, "take_back_due", lambda conn, now: [42])
+    monkeypatch.setattr(server.sweeper, "pause_once", lambda conn, cwd, exists: 7)
+    stopping = threading.Event()
+    monkeypatch.setattr(store, "release_held", lambda conn: stopping.set())
+    recorder = Recorder()
+    server.wake_sweeper_forever(recorder, world.cache, world.spend_index, stopping)  # ty: ignore[invalid-argument-type]
+    assert recorder.sent == [42] and recorder.started == ["send-42"]
+
+
+@pytest.mark.parametrize("poll", ["wakes", "schedules"])
+def test_a_poll_between_rounds_ends_as_soon_as_cockpit_begins_to_stop(
+    world: World, monkeypatch: pytest.MonkeyPatch, poll: str
+) -> None:
+    """The stop waits for the polls before it waits for the deliveries, so a poll ends at once instead of sleeping
+    out its 60 s or 600 s between rounds."""
+    monkeypatch.setattr(config, "DB_PATH", world.db_path)
+    rounds = threading.Semaphore(0)
+
+    def check_once(*args: Any) -> list[int]:
+        rounds.release()
+        return []
+
+    module = {"wakes": server.wakes, "schedules": server.schedules}[poll]
+    monkeypatch.setattr(module, "check_once", check_once)
+    forever = {"wakes": server.check_wakes_forever, "schedules": server.check_schedules_forever}[poll]
+    stopping = threading.Event()
+    thread = threading.Thread(target=forever, args=(Recorder(), stopping))
+    thread.start()
+    assert rounds.acquire(timeout=5)
+    stopping.set()
+    thread.join(5)
+    assert not thread.is_alive() and not rounds.acquire(blocking=False)
 
 
 def a_poll_that_logs(world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, deliverer: Any) -> list:
@@ -111,12 +151,7 @@ def a_poll_that_logs(world: World, monkeypatch: pytest.MonkeyPatch, caplog: pyte
     monkeypatch.setattr(server, "launch_briefing_once", lambda deliverer: None)
     monkeypatch.setattr(server, "launch_projects_tidy_once", lambda deliverer: None)
 
-    def sleep(seconds: float) -> None:
-        raise Stop
-
-    monkeypatch.setattr(server.time, "sleep", sleep)
-    with pytest.raises(Stop):
-        server.wake_sweeper_forever(deliverer, world.cache, world.spend_index)
+    server.wake_sweeper_forever(deliverer, world.cache, world.spend_index, OneRound())
     return [(r.levelno, r.message.split(":")[0]) for r in caplog.records if r.name == "cockpit.server"]
 
 

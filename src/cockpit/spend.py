@@ -42,19 +42,21 @@ import math
 import re
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from cockpit import codex, config
+from cockpit import codex, config, resume
 
 log = logging.getLogger(__name__)
 
 WEEK_LIST_USD = 2400.0
 PLAN_USD_PER_PERCENT = 0.5
 REFRESH_SECONDS = 60
+# How often a refresh saves what was read (resume), so a restart reads only what was appended since.
+SAVE_SECONDS = 600
 # Transcripts last written longer ago than this are not read; the page asks for at most this many days.
 HORIZON_DAYS = 35
 # A session's recent use, which sets how fast its lamp on the overview pulses while it works (SPEC VIEW-11).
@@ -494,8 +496,8 @@ class SpendIndex:
         self.projects_dir = projects_dir
         self._lock = threading.Lock()
         self._files: dict[Path, Transcript] = {}
-        # Message id to the output tokens counted for it.
-        self._seen: dict[str, int] = {}
+        # Message id to the output tokens counted for it and the transcript that counted them.
+        self._seen: dict[str, tuple[int, Transcript]] = {}
         self.unpriced: set[str] = set()
         # Claude settings files whose model could not be read, each logged once.
         self.unreadable: set[Path] = set()
@@ -525,6 +527,35 @@ class SpendIndex:
             except OSError as exc:
                 log.error("reading %s for Claude use failed: %s", path, exc)
         self.ready_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def save(self, path: Path) -> None:
+        """Save what was read to `path`. Called by the thread that refreshes, so nothing changes it meanwhile."""
+        resume.save(path, (self._files, self._seen, self.unpriced))
+
+    def load(self, path: Path, now: datetime) -> None:
+        """Start from what `save` saved in `path`, without the transcripts a fresh count would not read: those gone
+        from disk, unreadable or last written before HORIZON_DAYS, and the message ids they counted."""
+        state = resume.load(path, "Claude")
+        if state is None:
+            return
+        files, seen, unpriced = state
+        oldest = (now - timedelta(days=HORIZON_DAYS)).timestamp()
+        kept: dict[Path, Transcript] = {}
+        for file, known in files.items():
+            try:
+                if file.stat().st_mtime >= oldest:
+                    kept[file] = known
+            except OSError:
+                continue
+        counted_by = {id(known) for known in kept.values()}
+        for model in sorted(unpriced):
+            log.error("no price for Claude model %r; its calls count as $0", model)
+        with self._lock:
+            self._files = kept
+            self._seen = {message_id: each for message_id, each in seen.items() if id(each[1]) in counted_by}
+            self.unpriced = unpriced
+            self._version += 1
+        log.info("Claude use resumes from %s: %d of %d transcripts kept", path, len(kept), len(files))
 
     def _read(self, path: Path, known: Transcript | None, size: int) -> None:
         if known is None:
@@ -655,11 +686,12 @@ class SpendIndex:
                     known.held_minutes = 5
         # Claude Code writes one reply as several entries with the same message id. In a subagent's transcript the
         # output count grows from entry to entry, so a later entry counts the output it adds.
-        counted = self._seen.get(call.message_id)
+        seen = self._seen.get(call.message_id)
+        counted = None if seen is None else seen[0]
         output = int(call.usage.get("output_tokens") or 0)
         if call.model.startswith("<") or (counted is not None and output <= counted):
             return
-        self._seen[call.message_id] = output
+        self._seen[call.message_id] = (output, known)
         if not is_claude(call.model):
             # A session can run on another provider's model through a gateway that speaks Claude's API. Its calls
             # are no Claude use; they count apart, in tokens.
@@ -943,23 +975,36 @@ class SpendIndex:
         since = (now - timedelta(minutes=RECENT_MINUTES)).strftime("%Y-%m-%dT%H:%M:%S")
         with self._lock:
             # The sums change only with the index; the recent share changes with `now`.
-            if self._uses is None or self._uses[0] != self._version:
-                uses = []
-                for session_id, transcripts in self._sessions().items():
-                    use = Use()
-                    for transcript in transcripts:
-                        use.add(transcript.use, 1)
-                        for turn in transcript.turns:
-                            use.add(turn.use, 1)
-                    if use.calls:
-                        uses.append((session_id, use.as_dict(), transcripts))
-                self._uses = (self._version, uses)
             return {
                 session_id: use | {"recent_usd": round(
                     sum(usd for transcript in transcripts for _, usd in _since(transcript.recent, since)), 2,
                 )}
-                for session_id, use, transcripts in self._uses[1]
+                for session_id, use, transcripts in self._session_uses()
             }
+
+    def _session_uses(self) -> list[tuple[str, dict[str, Any], list[Transcript]]]:
+        """Each session's summed use with its transcripts, worked out once per change to the index; the caller holds
+        the lock."""
+        if self._uses is None or self._uses[0] != self._version:
+            uses = []
+            for session_id, transcripts in self._sessions().items():
+                use = Use()
+                for transcript in transcripts:
+                    use.add(transcript.use, 1)
+                    for turn in transcript.turns:
+                        use.add(turn.use, 1)
+                if use.calls:
+                    uses.append((session_id, use.as_dict(), transcripts))
+            self._uses = (self._version, uses)
+        return self._uses[1]
+
+    def precompute(self) -> None:
+        """Work out what the page reads per change to the index (the sums, the models and the caches) now, so the
+        page's next poll finds them ready instead of working them out while the user waits."""
+        with self._lock:
+            self._session_uses()
+        self._session_models()
+        self.caches()
 
     def caches(self) -> dict[str, dict[str, Any]]:
         """What the prompt cache holds of each Claude session's main conversation (its own transcript whose cache
@@ -1010,12 +1055,32 @@ def _since(calls: list[tuple[str, float]], since: str) -> list[tuple[str, float]
     return [(stamp, usd) for stamp, usd in calls if stamp >= since]
 
 
-def refresh_codex_forever(codex_index: codex.CodexIndex) -> None:
+def refresh_codex_forever(codex_index: codex.CodexIndex, saved: Path) -> None:
+    try:
+        codex_index.load(saved, datetime.now(UTC))
+    except Exception:
+        log.exception("resuming Codex use from %s failed; counting it all again", saved)
+    saved_at: float | None = None
     while True:
         started = time.monotonic()
         try:
             codex_index.refresh(datetime.now(UTC))
         except Exception:
             log.exception("counting Codex use from its session files failed")
-        log.info("Codex use counted in %.1f s", time.monotonic() - started)
+        else:
+            log.info("Codex use counted in %.1f s", time.monotonic() - started)
+            if saved_at is None or time.monotonic() - saved_at >= SAVE_SECONDS:
+                saved_at = time.monotonic()
+                save_timed(codex_index.save, saved, "Codex")
         time.sleep(REFRESH_SECONDS)
+
+
+def save_timed(save: Callable[[Path], None], path: Path, what: str) -> None:
+    """Run `save` on `path`, logging how long it took; a failed save is logged and the counting goes on."""
+    started = time.monotonic()
+    try:
+        save(path)
+    except Exception:
+        log.exception("saving %s use to %s failed; a restart resumes from the last save", what, path)
+    else:
+        log.info("%s use saved in %.1f s (%.0f MB)", what, time.monotonic() - started, path.stat().st_size / 1e6)

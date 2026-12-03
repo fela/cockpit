@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import replace
 from datetime import datetime
@@ -156,14 +157,14 @@ def test_a_transcript_is_read_again_only_once_it_changed_or_its_read_failed(tmp_
 def test_listing_usage_searches_once_and_keeps_transcripts_current(tmp_path, monkeypatch):
     monkeypatch.setattr(sessions, "PROJECTS_DIR", tmp_path)
     write_transcript(tmp_path, [limit_error("2026-01-06T10:00:00.500Z")])
-    glob = Path.glob
+    search = sessions._transcript_files
     searches = []
 
-    def counted(path, pattern):
-        searches.append((path, pattern))
-        return glob(path, pattern)
+    def counted():
+        searches.append(True)
+        return search()
 
-    monkeypatch.setattr(Path, "glob", counted)
+    monkeypatch.setattr(sessions, "_transcript_files", counted)
     ids = [SESSION, SESSION_A, SESSION_B]
     first = sessions.transcript_usages(ids)
     assert len(searches) == 1
@@ -178,6 +179,45 @@ def test_listing_usage_searches_once_and_keeps_transcripts_current(tmp_path, mon
     assert second[SESSION].stop is None
     assert second[SESSION_A].model == "claude-opus-5-5"
     assert sessions.last_message(SESSION_A) == "new session"
+
+
+def test_the_transcript_search_finds_what_the_glob_finds(tmp_path, monkeypatch):
+    """The search replaced PROJECTS_DIR.glob("*/*.jsonl") and must find the same files."""
+    monkeypatch.setattr(sessions, "PROJECTS_DIR", tmp_path)
+    for name in ("-home-x/a.jsonl", "-home-x/notes.txt", "-home-y/b.jsonl", "-home-y/sub/deeper.jsonl",
+                 ".hidden/c.jsonl", "-home-x/.d.jsonl", "top.jsonl"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("{}")
+    elsewhere = tmp_path.parent / f"{tmp_path.name}-linked"
+    elsewhere.mkdir()
+    (elsewhere / "e.jsonl").write_text("{}")
+    (tmp_path / "-home-linked").symlink_to(elsewhere)
+    assert sorted(sessions._transcript_files()) == sorted(tmp_path.glob("*/*.jsonl"))
+    assert {path.name for path in sessions._transcript_files()} == {"a.jsonl", "b.jsonl", "c.jsonl", ".d.jsonl", "e.jsonl"}
+    monkeypatch.setattr(sessions, "PROJECTS_DIR", tmp_path / "missing")
+    assert sessions._transcript_files() == []
+
+
+def test_one_unreadable_transcript_folder_leaves_the_others_found(tmp_path, monkeypatch, caplog):
+    """The glob skipped a folder it could not read; the search skips it too, and logs it."""
+    monkeypatch.setattr(sessions, "PROJECTS_DIR", tmp_path)
+    for name in ("-home-x/a.jsonl", "-home-locked/b.jsonl", "-home-gone/c.jsonl"):
+        (tmp_path / name).parent.mkdir()
+        (tmp_path / name).write_text("{}")
+    scandir = os.scandir
+
+    def refusing(path):
+        if str(path).endswith("-home-locked"):
+            raise PermissionError(13, "Permission denied", path)
+        if str(path).endswith("-home-gone"):
+            raise NotADirectoryError(20, "Not a directory", path)
+        return scandir(path)
+
+    monkeypatch.setattr(sessions.os, "scandir", refusing)
+    with caplog.at_level(logging.ERROR, logger="cockpit.sessions"):
+        assert [path.name for path in sessions._transcript_files()] == ["a.jsonl"]
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Cannot read the transcript folder {tmp_path / '-home-locked'}"]
 
 
 def test_listing_usage_uses_the_newest_copy_and_retries_failed_reads(tmp_path, monkeypatch):
@@ -205,6 +245,30 @@ def test_listing_usage_uses_the_newest_copy_and_retries_failed_reads(tmp_path, m
     monkeypatch.setattr(sessions, "_read_tail", read)
     newer.unlink()
     assert sessions.transcript_usages([SESSION])[SESSION].stop is not None
+
+
+def test_tail_answers_are_kept_until_the_transcript_changes(tmp_path, monkeypatch):
+    monkeypatch.setattr(sessions, "PROJECTS_DIR", tmp_path)
+    write_transcript(tmp_path, [assistant("first", text("First answer."))])
+    read = sessions._read_tail
+    reads = []
+    failures = [True]
+
+    def counted(path, size):
+        reads.append(path)
+        return None if failures and failures.pop() else read(path, size)
+
+    monkeypatch.setattr(sessions, "_read_tail", counted)
+    # A failed read is not kept: the next ask reads again.
+    assert sessions.last_message(SESSION) == ""
+    assert sessions.last_message(SESSION) == "First answer."
+    assert sessions.last_message(SESSION) == "First answer."
+    assert sessions.login_stop(SESSION) is None
+    assert sessions.login_stop(SESSION) is None
+    assert len(reads) == 3
+    write_transcript(tmp_path, [assistant("second", text("Second answer, longer."))])
+    assert sessions.last_message(SESSION) == "Second answer, longer."
+    assert len(reads) == 4
 
 
 def ended(message_id: str, *blocks: dict, stop_reason: str = "end_turn") -> dict:
@@ -518,6 +582,61 @@ def test_session_log_is_the_conversation_oldest_first_with_each_call_and_its_res
                                               "result": "REDESIGN-PLAN.md", "error": False}
     assert (log["parts"][3]["title"], log["parts"][3]["result"], log["parts"][3]["error"]) == ("/x/missing.md", "File does not exist.", True)
     assert log["parts"][4]["text"] == "Done: the page is at /next."
+
+
+def test_session_log_widens_its_read_once_per_size_and_keeps_it_until_the_transcript_changes(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(sessions, "PROJECTS_DIR", tmp_path)
+    reads: list[int] = []
+    read_tail = sessions._read_tail
+    monkeypatch.setattr(sessions, "_read_tail", lambda path, size: reads.append(size) or read_tail(path, size))
+    # 70 messages of 30 KB: the first 1 MB read holds about 33, fewer than SESSION_LOG_PARTS, so the read widens.
+    said = [assistant(f"m{n}", text(f"{n:03d}" + "x" * 30000)) | {"timestamp": "2026-01-28T15:00:00.000Z"} for n in range(70)]
+    write_transcript(tmp_path, said)
+    log = sessions.session_log(SESSION)
+    assert reads == [sessions.TRANSCRIPT_TAIL_BYTES, sessions.TRANSCRIPT_TAIL_BYTES * 4]
+    assert (log["total"], len(log["parts"])) == (70, sessions.SESSION_LOG_PARTS)
+    assert [part["text"][:3] for part in log["parts"]] == [f"{n:03d}" for n in range(10, 70)]
+
+    reads.clear()
+    assert sessions.session_log(SESSION) == log
+    assert reads == []
+
+    write_transcript(tmp_path, [*said, assistant("m70", text("070 done")) | {"timestamp": "2026-01-28T15:01:00.000Z"}])
+    log = sessions.session_log(SESSION)
+    assert reads == [sessions.TRANSCRIPT_TAIL_BYTES, sessions.TRANSCRIPT_TAIL_BYTES * 4]
+    assert (log["total"], log["parts"][-1]["text"]) == (71, "070 done")
+
+
+def test_session_log_shows_what_it_read_when_a_wider_read_fails_and_reads_again_next_time(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(sessions, "PROJECTS_DIR", tmp_path)
+    write_transcript(tmp_path, [assistant(f"m{n}", text(f"{n:03d}" + "x" * 30000)) | {"timestamp": "2026-01-28T15:00:00.000Z"} for n in range(70)])
+    reads: list[int] = []
+    read_tail = sessions._read_tail
+    monkeypatch.setattr(sessions, "_read_tail", lambda path, size: reads.append(size) or (None if len(reads) == 2 else read_tail(path, size)))
+    shown = sessions.session_log(SESSION)
+    assert 0 < shown["total"] < sessions.SESSION_LOG_PARTS
+    assert shown["parts"][-1]["text"][:3] == "069"
+    assert sessions.session_log(SESSION)["total"] == 70
+    assert reads == [sessions.TRANSCRIPT_TAIL_BYTES, sessions.TRANSCRIPT_TAIL_BYTES * 4] * 2
+
+
+def test_session_log_keeps_only_the_most_recently_viewed_sessions_and_drops_a_missing_one(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(sessions, "PROJECTS_DIR", tmp_path)
+    project = tmp_path / "-home-x"
+    project.mkdir()
+    viewed = [f"33333333-3333-4333-8333-{n:012d}" for n in range(sessions.SESSION_LOGS_KEPT + 8)]
+    for session_id in viewed:
+        (project / f"{session_id}.jsonl").write_text(json.dumps(assistant("m1", text(session_id))) + "\n")
+        assert sessions.session_log(session_id)["total"] == 1
+    sessions.session_log(viewed[-sessions.SESSION_LOGS_KEPT])
+    sessions.session_log(viewed[0])
+    assert len(sessions._session_logs) == sessions.SESSION_LOGS_KEPT
+    assert list(sessions._session_logs)[-2:] == [viewed[-sessions.SESSION_LOGS_KEPT], viewed[0]]
+    assert viewed[-sessions.SESSION_LOGS_KEPT + 1] not in sessions._session_logs
+
+    (project / f"{viewed[0]}.jsonl").unlink()
+    assert sessions.session_log(viewed[0]) == {"parts": [], "total": 0}
+    assert viewed[0] not in sessions._session_logs
 
 
 def test_session_log_without_transcript_is_empty(tmp_path: Path, monkeypatch) -> None:

@@ -672,7 +672,7 @@ def test_request_snapshots_skip_body_decoding_and_keep_offsets(tmp_path: Path, m
     assert index._files[path] is before
     assert before.offset == path.stat().st_size
     assert len(before.turns) == 1
-    assert index._seen == {"reply": 10}
+    assert index._seen == {"reply": (10, before)}
     assert index.per_session(NOW)[SESSION]["calls"] == 1
 
 

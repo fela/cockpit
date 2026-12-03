@@ -48,6 +48,10 @@ NEEDS_INPUT = re.compile(r"^\W*needs input:", re.IGNORECASE | re.MULTILINE)
 # Parses a message into blocks, to find the last one (`asks_in`).
 MARKDOWN = MarkdownIt("commonmark").enable("table")
 SUPPORTING = ("fence", "code_block", "table_open")
+# The line breaks Markdown's parse counts lines by.
+LINE_BREAK = re.compile(r"\r\n?|\n")
+# A question mark ends the line when only spaces, other line separators and closing emphasis or quotes follow it.
+ENDS_IN_QUESTION = re.compile(r"\?[\s*_`\")]*$")
 
 
 def sync(conn: sqlite3.Connection, sessions: list[Session], now: datetime) -> None:
@@ -127,20 +131,25 @@ def asks_in(text: str) -> bool:
     (such as numbered questions) or the line before that list, ends in a question mark, or a line says what input
     it needs. Code blocks and tables support the words around them and count as none. Markdown's own parse finds
     where each block starts, so a line belongs to a list item exactly when Markdown shows it in one."""
-    if NEEDS_INPUT.search(text):
+    tokens = MARKDOWN.parse(text)
+    supporting = {line for token in tokens if token.type in SUPPORTING and token.map is not None
+                  for line in range(*token.map)}
+    # Split lines as Markdown does, so its line numbers find them: `splitlines` also breaks at other separators.
+    lines = ["" if number in supporting else line for number, line in enumerate(LINE_BREAK.split(text))]
+    if NEEDS_INPUT.search("\n".join(lines)):
         return True
-    blocks = [token for token in MARKDOWN.parse(text) if token.level == 0 and token.map is not None]
-    # Code and tables support the words around them, such as the command a question asks to run.
-    blocks = [block for block in blocks if block.type not in SUPPORTING] or blocks
+    # Code and tables support the words around them, also when nested inside a list.
+    # A block left with no words of its own, such as a quote holding only code, supports the words around it too.
+    blocks = [token for token in tokens if token.level == 0 and token.map is not None and token.type not in SUPPORTING
+              and any(line.strip(" \t>") for line in lines[token.map[0]:token.map[1]])]
     if not blocks:
         return False
-    lines = text.splitlines()
     last = blocks[-1]
     if last.type in ("bullet_list_open", "ordered_list_open"):
         candidates = lines[last.map[0]:last.map[1]] + ([lines[blocks[-2].map[1] - 1]] if len(blocks) > 1 else [])  # ty: ignore[not-subscriptable]  # Blocks with no map were filtered out above.
     else:
         candidates = [lines[last.map[1] - 1]]  # ty: ignore[not-subscriptable]
-    return any(line.rstrip(" *_`\")").endswith("?") for line in candidates)
+    return any(ENDS_IN_QUESTION.search(line) for line in candidates)
 
 
 def _open_questions(conn: sqlite3.Connection) -> list[dict[str, Any]]:

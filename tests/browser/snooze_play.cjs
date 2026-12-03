@@ -75,8 +75,10 @@ async function main() {
       if (width < 600) await page.evaluate(() => setPhoneScreen(true, false));
       const group = page.locator("#sidebar details.sidebar-group.waiting");
       const sideRow = group.locator(`li.side-item.snoozed[data-step="${id}"]`);
-      await sideRow.waitFor({ state: "attached" });
+      // Waiting starts folded and draws its rows as it opens.
+      await group.waitFor({ state: "attached" });
       if (!(await group.evaluate((el) => el.open))) await group.locator(":scope > summary").click();
+      await sideRow.waitFor({ state: "attached" });
       await sideRow.locator(".side-row").click();
       const row = page.locator(`#next .next-card[data-step="${id}"]`);
       await row.waitFor();

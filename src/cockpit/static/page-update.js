@@ -133,7 +133,7 @@
     key.id = "reload";
     key.type = "button";
     key.className = "button accent icon-only";
-    key.title = "A newer Cockpit is running; reloading keeps your unsent writing";
+    key.title = READY;
     if (window.Icons) key.append(window.Icons.icon("retry"));
     const label = document.createElement("span");
     label.className = "label";
@@ -144,10 +144,23 @@
     return key;
   };
 
+  const READY = "A newer Cockpit is running; reloading keeps your unsent writing";
+  const WAITING = "Still saving; a reload now would lose it, so wait until this turns gold";
+  // Grey while leaving would lose something (UI-13), gold again once it is through.
+  const greyReload = () => {
+    if (!button || button.hidden) return;
+    const loses = (window.leaveLoses ?? []).some((check) => check());
+    if (button.classList.contains("unsaved") === loses) return;
+    button.classList.toggle("unsaved", loses);
+    button.title = loses ? WAITING : READY;
+  };
+
   const showReload = () => {
     if (!button && outdated()) button = drawReload();
     if (button) button.hidden = !outdated();
+    greyReload();
   };
+  setInterval(greyReload, 1000);
 
   const check = async () => {
     if (document.visibilityState !== "visible") return;

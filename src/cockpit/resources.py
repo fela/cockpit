@@ -481,6 +481,10 @@ class Sampler:
                 target = os.readlink(fds / name)
             except (FileNotFoundError, ProcessLookupError):
                 continue
+            except PermissionError:
+                # The program shut out its owner between the listing and this read, as a setuid start does.
+                self._shut(prog)
+                return ""
             except OSError as error:
                 self._failed("fd/*", error)
                 continue

@@ -1078,7 +1078,7 @@ function otherModelUse(other) {
   ];
 }
 
-// Gemini's and Grok's use (SPEC SESSION-32): the tokens each turn reported in the answer to its prompt, per session.
+// Gemini's and Grok's use (SPEC SESSION-38): the tokens each turn reported in the answer to its prompt, per session.
 // Cockpit has no price for their models and no meter of their weekly limits to share out, so it shows in tokens.
 const AGENT_KINDS = CODEX_KINDS;
 

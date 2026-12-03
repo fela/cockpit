@@ -66,6 +66,9 @@ function pageHelpers() {
   // The page said what happened to the task: a toast, or the task's row turned into its Undo (a hand-off's or a
   // close's), which stands in for the toast.
   window.__said = (itemId) => window.__toast() || live(`#sidebar li:is(.held-hand, .held-close)[data-item="${itemId}"]`).length > 0;
+  // A snooze says itself with the step's own Undo row in Waiting (`snoozedNotice`), which is open here; the Snooze
+  // browser test covers the folded heading's Undo and the toast.
+  window.__snoozeSaid = (stepId) => live(`#sidebar li.held-snooze[data-step="${stepId}"] > button.undo-add`).length > 0;
   // Whether Update is out of reach: it is starting, or a sweep or check runs (app.js).
   window.__busy = () => updateBlocked(ui.state);
   // Watch for `effect` (an expression over `arg`) from the next click on. Returns true when it holds already.
@@ -227,6 +230,12 @@ async function pressAll(browser, info, { run, steps, items, requests }) {
   const trafficTail = () => traffic.slice(-8).map(({ at, line }) => `${at - Date.now()} ms ${line}`).join(" | ");
   await page.goto(`${info.origin}/`);
   await page.waitForSelector("#next .next-card, #sidebar li[data-step]", { timeout: 15e3 });
+  // Waiting and Finished this week start folded and draw their rows only when open; the checks below find a step
+  // or a task's Undo by its row there.
+  await page.evaluate(() => {
+    for (const key of ["sidebar:waiting", "sidebar:done"]) { ui.open.add(key); ui.closed.delete(key); }
+    render(false);
+  });
 
   const results = [];
   // Each result as it comes, so a slow run shows where it is.
@@ -545,7 +554,7 @@ async function pressAll(browser, info, { run, steps, items, requests }) {
     const el = await card(steps.snooze);
     await (await menuEntry(el, "Snooze")).click();
     const entry = el.locator("details.step-menu .menu-choices button").first();
-    await press("Snooze (menu time)", entry, `window.__card() !== ${steps.snooze} && window.__row(${steps.snooze}) !== "queue" && window.__toast()`, {});
+    await press("Snooze (menu time)", entry, `window.__card() !== ${steps.snooze} && window.__row(${steps.snooze}) !== "queue" && window.__snoozeSaid(${steps.snooze})`, {});
   });
   await settle();
   // Once the server answered and its state is in, the step's row shows snoozed in Waiting. A poll (5 s) may

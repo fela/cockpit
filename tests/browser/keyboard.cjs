@@ -152,7 +152,8 @@ let page;
   await page.reload();
   await page.locator("#next [data-step]").waitFor();
   const grouped = await options("skill");
-  assert.deepEqual(grouped.slice(0, 2).map((text) => text.split(" ").slice(0, 3).join(" ")), ["command-other Skills G", "command-other Show matches"]);
+  assert.match(grouped[0], /^command-other command-place Skills /, grouped.slice(0, 3).join(" | "));
+  assert.match(grouped[1], /^command-other Show matches/, grouped.slice(0, 3).join(" | "));
   assert.deepEqual(grouped.filter((text) => /^command-(work|session)/.test(text)), [
     "command-work Alpha list reminders", "command-session under session 1111", "command-session under session 3333",
     "command-work Beta CSV export", "command-session under session 2222",
@@ -190,6 +191,18 @@ let page;
   await page.reload();
   await page.locator("#next [data-step]").waitFor();
   console.log("PASS Each found session lists under the found item it is on");
+
+  // Places come first when every word names them, also through a word that means the same or with one letter wrong,
+  // each with what it holds and the clicks that reach it (UI-51).
+  const config = await options("config");
+  assert.match(config[0], /^command-other command-place (Settings|Inbox ranking) /, config.slice(0, 3).join(" | "));
+  const costs = await options("cost");
+  assert.match(costs[0], /^command-other command-place Usage Tokens, costs and limits of each account Usage tab G U$/, costs.join(" | "));
+  const typed = await options("usgae");
+  assert.match(typed[0], /^command-other command-place Usage /, typed.join(" | "));
+  const emergency = await options("broken");
+  assert.match(emergency[0], /^command-other command-place Emergency session A plain page for when this one is broken Logo menu › Emergency session$/, emergency.join(" | "));
+  console.log("PASS Places come first for a synonym or a typo, with what they hold and the clicks that reach them");
 
   await page.goto(origin + "/");
   await page.locator("#next [data-step]").waitFor();
@@ -337,7 +350,7 @@ let page;
   await search.fill("ledger");
   await palette.getByRole("option").filter({ hasText: "Usage" }).waitFor();
   await search.fill("example helper");
-  await palette.getByRole("option").filter({ hasText: "A part's page" }).filter({ hasText: "Go to" }).waitFor();
+  await palette.getByRole("option").filter({ hasText: "A part's page" }).filter({ hasText: "Logo menu › A part's page" }).waitFor();
   await press("Enter");
   await page.waitForURL(origin + "/a-part-page");
   await page.unrouteAll({ behavior: "wait" });

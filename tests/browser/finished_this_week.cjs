@@ -3,6 +3,8 @@
 // - the list on the left has one group of finished work, Finished this week, last, and no Closed or Done this week group;
 // - it lists a task the user closed as not needed, whose card says "Closed as not needed by you" with the reason, and
 //   has Unarchive;
+// - it lists a task an agent merged into another, whose card has no Unarchive, as Cockpit refuses one (NEXT-55),
+//   and whose line links the task it joined (UI-74);
 // - each done task's card says how it ended and who ended it;
 // - its heading count is the tasks it lists;
 // - the page has no horizontal scroll and no page errors.
@@ -32,6 +34,7 @@ const SESSION_B = "22222222-2222-4222-8222-222222222222";
 const AGENT = { authorization: `Bearer ${"t".repeat(40)}`, "x-cockpit-as": "finished-week", "content-type": "application/json" };
 const TITLE = "Finished week: closed";
 const REASON = "Alex took it over";
+const MERGED_TITLE = "Finished week: merged";
 
 async function main() {
   const work = workFolder("cockpit-finished-week-");
@@ -56,6 +59,11 @@ async function main() {
     const item = await call(AGENT, "PUT", "/api/items", { key, title: TITLE, stage: "building", sessions: [SESSION_B] });
     const step = (await call(AGENT, "POST", "/api/steps", { item_key: key, need: "complete", ask: "Close it?", session_id: SESSION_B })).step;
     await call(headers, "POST", `/api/items/${item.id}/finish`, { step_id: step.id, how: "close", answer: null, note: "", reason: REASON, session_id: SESSION_B });
+    // A task an agent merges into another one.
+    const mergedKey = `${key}-merged`;
+    const merged = await call(AGENT, "PUT", "/api/items", { key: mergedKey, title: MERGED_TITLE, stage: "building" });
+    const main = await call(AGENT, "PUT", "/api/items", { key: `${key}-main`, title: "Finished week: main", stage: "building" });
+    await call(AGENT, "POST", "/api/items/merge", { side: mergedKey, into: `${key}-main`, note: "One task" });
 
     browser = await chromium.launch({ executablePath: CHROMIUM });
     for (const scheme of ["light", "dark"]) {
@@ -74,7 +82,7 @@ async function main() {
         await group.waitFor({ timeout: 20000 });
         if (!(await group.evaluate((el) => el.open))) await group.locator(":scope > summary").click();
         await sleep(100);
-        const seen = await page.evaluate(({ title }) => {
+        const seen = await page.evaluate(({ title, mergedTitle }) => {
           const group = document.querySelector("#sidebar details.sidebar-group.done");
           const names = [...document.querySelectorAll("#sidebar details.sidebar-group > summary .sidebar-group-name")].map((name) => name.textContent.trim());
           const rows = [...group.querySelectorAll("li.side-item[data-item]")];
@@ -84,13 +92,14 @@ async function main() {
             count: Number(group.querySelector(":scope > summary .group-count").textContent),
             rows: rows.length,
             closed: closed ? Number(closed.dataset.item) : null,
-            done: rows.filter((row) => row !== closed).map((row) => Number(row.dataset.item)),
+            done: rows.filter((row) => row !== closed && !row.querySelector(".sidebar-title")?.textContent.includes(mergedTitle))
+              .map((row) => Number(row.dataset.item)),
             overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
             // Rows whose content reaches past the screen's right edge.
             past: rows.filter((row) => [...row.querySelectorAll("*")].some((el) => el.getBoundingClientRect().right > window.innerWidth + 1))
               .map((row) => row.querySelector(".sidebar-title")?.textContent).slice(0, 3),
           };
-        }, { title: TITLE });
+        }, { title: TITLE, mergedTitle: MERGED_TITLE });
         check(`${tag}: one group of finished work, last, and no Closed or Done this week`,
           seen.names.at(-1) === "Finished this week" && !seen.names.includes("Closed") && !seen.names.includes("Done this week"), JSON.stringify(seen.names));
         check(`${tag}: the heading counts the tasks listed`, seen.count === seen.rows, JSON.stringify([seen.count, seen.rows]));
@@ -133,6 +142,19 @@ async function main() {
             check(`${tag}: Unarchive takes it out of the group and back to open work`, back.archived === false || back.archived === 0, JSON.stringify(back.archived));
           }
         }
+        // The merged task's card has no Unarchive.
+        await page.evaluate((item) => selectItem(item), merged.id);
+        const mergedCard = page.locator(`#next .item-card[data-item="${merged.id}"] .row.closed-item`);
+        await mergedCard.waitFor();
+        check(`${tag}: the merged task has no Unarchive`, (await mergedCard.locator('button[aria-label^="Unarchive"]').count()) === 0, "Unarchive shown");
+        const mergedLine = await mergedCard.locator(".ended-line").textContent().catch(() => null);
+        check(`${tag}: the merged task names the task it joined`, mergedLine === `Merged into task ${main.id} by finished-week`, String(mergedLine));
+        const mergedShot = path.join(work, `merged-card-${width}-${scheme}.png`);
+        await screenshotRedrawn(page.locator("#next"), { path: mergedShot });
+        console.error(`  screenshot ${mergedShot}`);
+        await mergedCard.locator(`.ended-line a.item-ref[href="/#item/${main.id}"]`).click();
+        const opened = await page.locator(`#next .item-card[data-item="${main.id}"]`).waitFor({ timeout: 3000 }).then(() => true, () => false);
+        check(`${tag}: its "task N" opens the task it joined`, opened, "not opened");
         check(`${tag}: no page errors`, errors.length === 0, errors.join("; "));
         await context.close();
       }

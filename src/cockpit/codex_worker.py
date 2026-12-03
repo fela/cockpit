@@ -25,8 +25,8 @@ import time
 from pathlib import Path
 
 from cockpit import config, db, server_logs
-from cockpit.codex_agent import CodexAgent, CodexError, WorkerRetired, mark_interrupted
-from cockpit.sessions import Session
+from cockpit.codex_agent import RESUME_SECONDS, CodexAgent, CodexError, WorkerRetired, mark_interrupted
+from cockpit.sessions import Session, from_fields
 
 log = logging.getLogger(__name__)
 METHODS = {"sessions", "lookup", "start", "start_for_message", "send", "stop", "requests", "answer", "log"}
@@ -35,6 +35,10 @@ NEW_WORK = {"start", "start_for_message", "send"}
 MAX_REQUEST = 4 * 1024 * 1024
 # How long a caller waits for room in the worker's full listen queue before the call fails.
 CONNECT_WAIT = 5
+# How long a caller waits for the worker's answer before the call fails as uncertain.
+CALL_WAIT = 150
+# A call that gives Codex new work may first resume its thread, and waits its turn behind another thread's resume.
+NEW_WORK_WAIT = RESUME_SECONDS + CALL_WAIT
 # How often a caller tries again to start the worker after a start failed.
 LAUNCH_RETRY = 1
 # A predecessor can take two 60 s drains plus up to 15 s to close Codex.
@@ -135,7 +139,7 @@ class WorkerClient:
         deadline = time.monotonic() + CONNECT_WAIT
         while True:
             connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            connection.settimeout(150)
+            connection.settimeout(CALL_WAIT)
             try:
                 connection.connect(str(socket_path(self.db_path)))
                 return connection
@@ -215,6 +219,8 @@ class WorkerClient:
             raise CodexError(f"Codex worker unavailable; no request was sent: {exc}") from exc
         with connection:
             try:
+                if method in NEW_WORK:
+                    connection.settimeout(NEW_WORK_WAIT)
                 connection.sendall((json.dumps({"method": method, "args": args}) + "\n").encode())
                 with connection.makefile("rb") as response:
                     line = response.readline()
@@ -226,11 +232,11 @@ class WorkerClient:
         return result
 
     def sessions(self) -> list[Session]:
-        return [Session(**row) for row in self._call("sessions", [])]
+        return [from_fields(row) for row in self._call("sessions", [])]
 
     def lookup(self, session_id: str) -> Session | None:
         row = self._call("lookup", [session_id])
-        return Session(**row) if row else None
+        return from_fields(row) if row else None
 
     def start(self, cwd: Path, name: str, text: str, model: str, effort: str, speed: str) -> str:
         return self._call("start", [str(cwd), name, text, model, effort, speed])
@@ -339,10 +345,12 @@ class Handler(socketserver.StreamRequestHandler):
             if method in NEW_WORK:
                 self.server.agent.retire_if_idle(self.server.outdated)
             result = getattr(self.server.agent, method)(*args)
+            # The empty `intent` keeps the rows readable by a client from before `intent` was dropped, which a
+            # worker outlives when Cockpit rolls back.
             if isinstance(result, Session):
-                result = dataclasses.asdict(result)
+                result = dataclasses.asdict(result) | {"intent": ""}
             elif method == "sessions":
-                result = [dataclasses.asdict(row) for row in result]
+                result = [dataclasses.asdict(row) | {"intent": ""} for row in result]
             response = {"result": result}
         except WorkerRetired as exc:
             response = {"error": str(exc), "retired": True}

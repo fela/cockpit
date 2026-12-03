@@ -141,6 +141,12 @@ A few kinds of step need one more line on the card. Keep it to that line:
 - When the user must do something by hand, write every action on the card in order: where to click, what to type and full links.
   A pointer to a page or box comes only in addition to the steps.
 
+A step about a PR or a shipped change opens its first collapsed section, "What changes", with the complete list
+of behaviour changes, one line each as "Today … After …", ordered by how much they matter to people. Refactors,
+renames and tests share one last line. The list is complete, so the user can answer "is it just X, or also Y?"
+from it alone. The section then says what the change does not do yet, with the item or PR that takes it, and
+whether it is safe to merge and to roll back.
+
 These belong in a collapsed section, with at most a clause on the card:
 how a concept works, what changed in recurring work and its load, the order and owner of several follow-ups,
 the measured saving of a shortcut and who checked a speed claim, and a return to the user's original plan when a design grew complicated.
@@ -190,7 +196,8 @@ A separate concern goes on its own item, as "One task, one card" in the parent s
 
 The collapsed sections carry the context the body leaves out, so they are usually longer than the body.
 Each one opens by saying what it covers, so it can be read alone. Give each a plain title.
-When the user needs background to decide, the first one is "The situation from scratch".
+On a step about a PR or a shipped change, the first one is "What changes". Otherwise, when the user needs
+background to decide, the first one is "The situation from scratch"; on a PR step that background comes next.
 The `writing-style` skill says what goes in it.
 
 ### Example
@@ -211,7 +218,7 @@ The user asks whether a sign-up form bug affected the page, saved records or bot
 >
 > **answers:** "Merge it"
 >
-> **details:** "The situation from scratch" (how the form saves names, which records are affected, how the fix was tested)
+> **details:** "What changes" (Today the form saves the given name as the family name and the reverse. After, each lands in its own field. Older records stay as they are; their repair has its own task. Safe to merge and to roll back.), then "The situation from scratch" (how the form saves names, which records are affected, how the fix was tested)
 
 The body is 45 words: the result, one sentence per question, and what the press does. Bold marks each sentence's keyword, and each question is a bold heading. It needs no separate `why`.
 

@@ -194,6 +194,10 @@ def finish(store: Store, provider: str, address: str) -> None:
             store.audit(conn, "provider.signed_in", None, provider, None)
 
 
+def expiring(grant: dict[str, Any]) -> bool:
+    return grant["expires"] is not None and grant["expires"] <= time.time() + 60
+
+
 def access_token(store: Store, provider: str) -> tuple[str, str]:
     # This process/file lock covers the read, refresh exchange and durable token rotation across all workers.
     with store.provider_lock(provider):
@@ -203,7 +207,7 @@ def access_token(store: Store, provider: str) -> tuple[str, str]:
         grant = row["grant"]
         if not grant:
             raise GatewayError(f"{provider} is signed out; run cockpit connectors signin {provider}")
-        if grant["expires"] is not None and grant["expires"] <= time.time() + 60:
+        if expiring(grant):
             if not grant.get("refresh_token"):
                 raise GatewayError(f"{provider} authorization expired; sign in again")
             config, found = row["config"], grant["discovery"]

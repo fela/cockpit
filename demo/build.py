@@ -160,7 +160,7 @@ def fake_sessions() -> list[sessions.Session]:
             in_flight=["local_bash"] if state == "working" else [],
             cwd=seed.cwd(WORK, folder),
             detail="Adding the theme switch to settings" if state == "working" else "",
-            needs="", intent="", updated_at=seed.iso(now - timedelta(minutes=7 + at * 23)), links=[],
+            needs="", updated_at=seed.iso(now - timedelta(minutes=7 + at * 23)), links=[],
             effort="", version="2.1.301" if alive else "", account="personal",
         ))
     return listed
@@ -217,7 +217,7 @@ def world():
         claude_settings=config.CLAUDE_SETTINGS, claude_rate_limits=config.CLAUDE_RATE_LIMITS,
         claude_accounts=config.ACCOUNTS, codex="/bin/false", claude=["/bin/false"],
         attach="claude attach {session}", exchange=lambda client, code, redirect, verifier: {},
-        secrets_dir=WORK / "secrets", signins_dir=WORK / "signins", providers=("claude",),
+        secrets_dir=WORK / "secrets", secret_key=WORK / "secret-key", signins_dir=WORK / "signins", providers=("claude",),
     )
     cache = FakeCache(fake_sessions())
     cache.account_problems = []

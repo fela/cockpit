@@ -405,7 +405,71 @@ def test_an_install_without_claude_asks_for_no_story_or_summary(world: World, mo
     assert conn.execute("SELECT COUNT(*) FROM summaries").fetchone()[0] == 0
 
 
-def test_a_story_without_a_time_on_each_line_is_not_kept(world: World) -> None:
+STORY = [
+    "Summary: You reviewed the work.",
+    "2026-01-15 09:00: You asked why it was needed.",
+    "2026-01-15 10:00: You asked to merge it.",
+]
+
+
+@pytest.mark.parametrize(("reply", "note"), [
+    (["Let me fix: times must be copied exactly.", *STORY], "Let me fix: times must be copied exactly."),
+    ([STORY[0], "Let me fix: times must be copied exactly.", *STORY[1:]], "Let me fix: times must be copied exactly."),
+    (["Summary: You reviewed it.", "2025-01-15 09:00: You asked why it was needed.", "Wait — must copy times exactly.",
+      *STORY], "Wait — must copy times exactly."),
+    (["Summary: You reviewed it.", "Wait, times must be copied from input. Fix:", *STORY],
+     "Wait, times must be copied from input. Fix:"),
+    ([*STORY[:2], "2026-01-15 10:30: You asked to merge it.", "Correction — using times from the input:", *STORY],
+     "Correction — using times from the input:"),
+    ([*STORY[:2], "Wait — must copy times exactly.", STORY[0], "Correction — using times from the input:", *STORY[1:]],
+     "Wait — must copy times exactly. | Correction — using times from the input:"),
+    ([STORY[0], "Wait, times must be copied.", "Fix:", *STORY[1:]], "Wait, times must be copied. | Fix:"),
+])
+def test_a_story_the_model_corrects_is_kept_on_the_first_try(
+    world: World, reply: list[str], note: str, caplog,
+) -> None:
+    item = put_item(world)
+    step = put_step(world)["step"]
+    conn = connect(world)
+    message(conn, item["id"], step["id"], "Why is this needed?", "2026-01-15T09:00:00Z")
+    message(conn, item["id"], step["id"], "Merge it", "2026-01-15T10:00:00Z")
+    history.item_history(conn, item["id"], NOW, set())
+    calls = []
+
+    def ask(kind: str, text: str) -> str:
+        calls.append(kind)
+        return "\n".join(reply)
+
+    with caplog.at_level("INFO", logger="cockpit.history"):
+        ref = history.summarize_next(conn, ask)
+    assert calls == ["story"]
+    record = conn.execute("SELECT summary, failed FROM summaries WHERE ref = ?", (ref,)).fetchone()
+    assert (record["summary"], record["failed"]) == ("\n".join(STORY), None)
+    assert f"after dropping the model's correction notes: {note}" in caplog.text
+    story = history.item_history(conn, item["id"], NOW, set())["story"]
+    assert story["summary"] == "You reviewed the work."
+    assert [line["at"] for line in story["lines"]] == ["2026-01-15T09:00:00Z", "2026-01-15T10:00:00Z"]
+
+
+@pytest.mark.parametrize(("reply", "error"), [
+    ("15 Jan: You asked why it is needed.\n2026-01-15 10:00: You asked to merge it.",
+     "a line of the story has no time first: 15 Jan"),
+    ("Summary: You reviewed the work.\n2026-01-15 09:00: You asked why it was needed.\n"
+     "Let me fix: times must be copied exactly.", "a line of the story has no time first: Let me fix"),
+    ("Summary: You reviewed the work.\n2026-01-15 09:00: You asked why it was needed.\n"
+     "Wait, I must copy times exactly.\n2026-01-15 10:00: You asked to merge it.",
+     "a line of the story has no time first: Wait, I must copy"),
+    ("Summary: You reviewed the work.\n15 Jan 09:00: You asked why it was needed.\n"
+     "2026-01-15 10:00: You asked to merge it.", "a line of the story has no time first: 15 Jan 09:00"),
+    ("Summary: You reviewed the work.\n2026-01-15 09:00: You asked why it was needed.\n"
+     "15 Jan 10:00: You asked to merge it.\nSummary: You reviewed it.\n2026-01-15 10:00: You asked to merge it.",
+     "a line of the story has no time first: 15 Jan 10:00"),
+    ("Summary: You reviewed the work.\nYou asked why it was needed.\nCorrection — using times from the input:\n"
+     "2026-01-15 10:00: You asked to merge it.", "a line of the story has no time first: You asked why"),
+    ("Summary: You reviewed the work.\nSummary: You reviewed it again.\n2026-01-15 10:00: You asked to merge it.",
+     "the story has more than one summary line"),
+])
+def test_a_story_with_an_untimed_entry_is_not_kept(world: World, reply: str, error: str) -> None:
     item = put_item(world)
     step = put_step(world)["step"]
     conn = connect(world)
@@ -414,14 +478,14 @@ def test_a_story_without_a_time_on_each_line_is_not_kept(world: World) -> None:
     history.item_history(conn, item["id"], NOW, set())
 
     def paragraph(kind: str, text: str) -> str:
-        return "15 Jan: You asked why it is needed.\n2026-01-15 10:00: You asked to merge it."
+        return reply
 
     with pytest.raises(history.SummaryError):
         while history.summarize_next(conn, paragraph) is not None:
             pass
     story = history.item_history(conn, item["id"], NOW, set())["story"]
     assert story["lines"] is None
-    assert story["failed"].startswith("a line of the story has no time first: 15 Jan")
+    assert story["failed"].startswith(error)
 
 
 def test_a_story_without_its_summary_line_first_is_not_kept(world: World) -> None:
@@ -878,3 +942,12 @@ def test_a_limit_that_names_no_end_pauses_for_the_fallback_time_from_the_refusal
 
     pause = history.summarize_waiting(conn, lambda: config.ACCOUNTS[0], cooling, None, lambda: clock[0])
     assert pause == history.Pause("personal", NOW + timedelta(minutes=40) + history.LIMIT_PAUSE)
+
+
+@pytest.mark.parametrize("stamp", ["2026-12-02T10:00+02:00", "2026-12-02 10:00:00Z", "2026-12-02T10:00"])
+def test_a_transcript_time_in_another_form_is_skipped(stamp: str) -> None:
+    assert history._timestamp(stamp) is None
+
+
+def test_a_transcript_time_reads_as_whole_seconds() -> None:
+    assert history._timestamp("2026-12-02T10:00:00.123Z") == "2026-12-02T10:00:00Z"

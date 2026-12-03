@@ -204,8 +204,8 @@ function hubFailingWarning(hub, provider) {
   return { key: `hub-failing-${provider}`, tone: "fail", mark: "alert", tip: null, close: null, extra: null,
     short: `${name} requests are failing`,
     title: `${name} requests through the hub are failing`,
-    more: `${failed} of ${succeeded + failed} ${name} requests failed in the last 20 minutes, so sessions using ${name} get refused. `
-      + `Usually one session runs many calls at once and the provider limits every account; that session should run fewer at a time.`,
+    more: `${failed} of ${succeeded + failed} attempts across ${name} accounts failed in the last 20 minutes. `
+      + `One request can be tried on several accounts. Usage shows recent errors and which models are on hold.`,
     fix: { words: "Open Usage", primary: true, busy: false, onclick: () => { location.href = "/usage"; } } };
 }
 

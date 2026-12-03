@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from cockpit import acp_agent, config, db, parts, safe_shell, server, sweeper
+from cockpit import acp_agent, config, db, parts, safe_shell, server, store, sweeper
 from cockpit.acp_agent import PERMISSION_METHOD, AcpAgent, AcpError, Agents, agent_args, agent_env
 from tests.conftest import SESSION_A, make_session
 from tests.test_api import put_item, put_step
@@ -102,8 +102,10 @@ def test_antigravity_starts_on_its_own_sign_in_as_t3_code_starts_it() -> None:
     assert env["PATH"].endswith(os.pathsep + "/usr/bin")
     over_ssh = {**service, "SSH_CONNECTION": "10.0.0.2 5 10.0.0.1 22"}
     assert agent_env("gemini", over_ssh)["SSH_CONNECTION"] == "10.0.0.2 5 10.0.0.1 22"
-    # Grok keeps the service's environment.
+    # Grok keeps the service's environment, but for CDPATH, which neither agent gets.
     assert agent_env("grok", service)["GEMINI_API_KEY"] == "key"
+    for provider in ("gemini", "grok"):
+        assert "CDPATH" not in agent_env(provider, {**service, "CDPATH": "/srv/me/.ssh"})
 
 
 def test_a_session_streams_its_turn_into_the_log(gemini: AcpAgent, tmp_path: Path, db_path: Path) -> None:
@@ -188,7 +190,7 @@ def test_an_antigravity_edit_shows_its_diff_with_the_lines_around_it(tmp_path: P
     notes.write_text("one\ntwo\ncolour: red\nfour\n")
     call = agy_edit(str(notes), "colour: red", "colour: blue")
     # The diff shows everything the edit asks, so the card shows no JSON.
-    assert (acp_agent._command(call), acp_agent._reason(call, "")) == ("", "Edit notes.txt")
+    assert (acp_agent._command(call, str(tmp_path)), acp_agent._reason(call, "")) == ("", "Edit notes.txt")
     assert acp_agent._diffs(call, str(tmp_path)) == [{"path": str(notes), "diff": (
         f"--- {notes}\n+++ {notes}\n@@ -1,4 +1,4 @@\n one\n two\n-colour: red\n+colour: blue\n four\n")}]
     # Text the file holds twice, or not at all, shows as the call sends it, each line on its own.
@@ -196,21 +198,21 @@ def test_an_antigravity_edit_shows_its_diff_with_the_lines_around_it(tmp_path: P
     assert acp_agent._diffs(call, str(tmp_path))[0]["diff"] == f"--- {notes}\n+++ {notes}\n@@ -1 +1 @@\n-colour: red\n+colour: blue\n"
     # A field the diff does not show keeps the whole input on the card, since Allow approves all of it.
     extra = agy_edit(str(notes), "colour: red", "colour: blue", AllowMultiple="true")
-    assert json.loads(acp_agent._command(extra)) == extra["rawInput"]
+    assert json.loads(acp_agent._command(extra, str(tmp_path))) == extra["rawInput"]
     # So does an input the diff does not match.
     other = agy_edit(str(notes), "colour: red", "colour: blue")
     other["content"][0]["newText"] = "colour: green"
-    assert json.loads(acp_agent._command(other)) == other["rawInput"]
+    assert json.loads(acp_agent._command(other, str(tmp_path))) == other["rawInput"]
     # And an edit that names no text to replace.
     blank = agy_edit(str(notes), None, "colour: blue")
-    assert json.loads(acp_agent._command(blank)) == blank["rawInput"]
+    assert json.loads(acp_agent._command(blank, str(tmp_path))) == blank["rawInput"]
 
 
 def test_an_antigravity_write_shows_what_it_overwrites(tmp_path: Path) -> None:
     hello = tmp_path / "hello.py"
     call = {"kind": "edit", "title": "File hello.py", "rawInput": {"Content": "print('hi')\n", "Path": str(hello)},
             "content": [{"type": "diff", "path": str(hello), "newText": "print('hi')\n"}]}
-    assert (acp_agent._command(call), acp_agent._reason(call, "")) == ("", "Write hello.py")
+    assert (acp_agent._command(call, str(tmp_path)), acp_agent._reason(call, "")) == ("", "Write hello.py")
     assert acp_agent._diffs(call, str(tmp_path))[0]["diff"] == f"--- /dev/null\n+++ {hello}\n@@ -0,0 +1 @@\n+print('hi')\n"
     hello.write_text("print('hello')\n")
     assert acp_agent._diffs(call, str(tmp_path))[0]["diff"] == f"--- {hello}\n+++ {hello}\n@@ -1 +1 @@\n-print('hello')\n+print('hi')\n"
@@ -232,7 +234,7 @@ def test_an_antigravity_write_shows_what_it_overwrites(tmp_path: Path) -> None:
     assert len(os.listdir("/proc/self/fd")) == opened
     # Content that is not text keeps the whole input on the card.
     empty = {**call, "rawInput": {"Content": None, "Path": str(hello)}, "content": [{"type": "diff", "path": str(hello)}]}
-    assert json.loads(acp_agent._command(empty)) == empty["rawInput"]
+    assert json.loads(acp_agent._command(empty, str(tmp_path))) == empty["rawInput"]
 
 
 def test_an_edit_card_reads_no_file_outside_the_session_folder(tmp_path: Path) -> None:
@@ -247,7 +249,7 @@ def test_an_edit_card_reads_no_file_outside_the_session_folder(tmp_path: Path) -
         assert acp_agent._diffs(write, str(work))[0]["diff"] == f"--- {path}\n+++ {path}\n@@ -0,0 +1 @@\n+x\n"
         edit = agy_edit(path, "KEY", "LOCK")
         assert acp_agent._diffs(edit, str(work))[0]["diff"] == f"--- {path}\n+++ {path}\n@@ -1 +1 @@\n-KEY\n+LOCK\n"
-        assert "PRIVATE" not in acp_agent._command(edit)
+        assert "PRIVATE" not in acp_agent._command(edit, str(work))
     # A file inside the folder still shows its whole diff, also one below a folder of it.
     (work / "docs").mkdir()
     for notes in (work / "notes.txt", work / "docs" / "notes.txt"):
@@ -460,19 +462,126 @@ def test_an_agent_that_ends_mid_turn_fails_the_turn(gemini: AcpAgent, tmp_path: 
     assert session.state == "failed" and "ended" in session.detail
 
 
-def test_a_server_restart_fails_the_turns_it_cut_off(db_path: Path) -> None:
+def test_an_agent_that_crashes_mid_turn_says_why(gemini: AcpAgent, tmp_path: Path) -> None:
+    sid = start(gemini, tmp_path, "[[CRASH]]", "default")
+    wait_until(lambda: idle(gemini, sid))
+    session = gemini.lookup(sid)
+    assert session.state == "failed" and "ended" in session.detail and "Error: out of memory" in session.detail
+
+
+def test_a_failed_prompts_late_answer_leaves_the_retry_running(gemini: AcpAgent, tmp_path: Path,
+                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    sid = start(gemini, tmp_path, "Say hello", "default")
+    wait_until(lambda: idle(gemini, sid))
+    connection = gemini._connections[("agy acp", str(tmp_path))]
+    send = connection.send
+    callbacks = []
+
+    def broken_write(method, params, on_answer):
+        # The reader took the prompt's callback as the agent ended, and the write failed as well.
+        callbacks.append(on_answer)
+        raise AcpError("Delivery uncertain: the connection to Gemini broke: Error: first crash")
+
+    monkeypatch.setattr(connection, "send", broken_write)
+    with pytest.raises(AcpError, match="first crash"):
+        gemini.send(sid, "first try", restart=False)
+    monkeypatch.setattr(connection, "send", send)
+    gemini.send(sid, "[[WAIT]] for ever", restart=False)
+    wait_until(lambda: not idle(gemini, sid))
+    try:
+        before = gemini.lookup(sid)
+        callbacks[0]({"error": {"message": "Delivery uncertain: Gemini ended: Error: first crash"}})
+        session = gemini.lookup(sid)
+        assert session.working_now and (session.state, session.detail) == (before.state, before.detail)
+        assert sid in gemini._active
+    finally:
+        gemini.interrupt(sid)
+    wait_until(lambda: idle(gemini, sid))
+
+
+# More than a pipe holds: an agent whose stderr is read only after it exits would block before it exits.
+@pytest.mark.parametrize("noise", ["", "yes 'warning: noise' | head -n 20000 >&2\n"])
+def test_an_agent_that_exits_at_start_says_why(db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, noise: str) -> None:
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    (folder / "grok").write_text(f"#!/bin/sh\n{noise}echo 'error: grok needs a newer glibc' >&2\nexit 1\n")
+    (folder / "grok").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
+    with pytest.raises(AcpError, match="error: grok needs a newer glibc"):
+        start(AcpAgent(db_path, "grok"), tmp_path, "hi", "default")
+
+
+def add_acp_sessions(db_path: Path, rows: tuple[tuple[str, str, str], ...]) -> None:
     conn = db.connect(db_path)
     try:
-        for sid, provider, state in (("cut", "gemini", "working"), ("over", "gemini", "done"), ("grok", "grok", "working")):
+        for sid, provider, state in rows:
             conn.execute("INSERT INTO acp_sessions (session_id, provider, name, cwd, model, state, updated_at)"
                          " VALUES (?, ?, 'x', '/tmp', 'default', ?, ?)", (sid, provider, state, db.now_iso()))
     finally:
         conn.close()
+
+
+def messages_to(db_path: Path, session_id: str) -> list[tuple[str, str]]:
+    conn = db.connect(db_path)
+    try:
+        return conn.execute("SELECT author, text FROM messages WHERE session_id = ? ORDER BY id",
+                            (session_id,)).fetchall()
+    finally:
+        conn.close()
+
+
+def message_session(db_path: Path, message_id: int) -> str:
+    conn = db.connect(db_path)
+    try:
+        return conn.execute("SELECT session_id FROM messages WHERE id = ?", (message_id,)).fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_a_server_restart_continues_the_turns_it_cut_off(db_path: Path, tmp_path: Path) -> None:
+    add_acp_sessions(db_path, (("cut", "gemini", "working"), ("over", "gemini", "done"), ("grok", "grok", "working")))
     agent = AcpAgent(db_path, "gemini")
-    agent.mark_interrupted()
+    sent = agent.mark_interrupted(tmp_path / "checkouts")
     states = {each.session_id: (each.state, each.detail) for each in agent.sessions()}
-    assert states == {"cut": ("failed", "Cockpit restarted during this turn; check before continuing"), "over": ("done", "")}
+    assert states == {"cut": ("failed", "Cockpit restarted during this turn and queued a message to continue it"),
+                      "over": ("done", "")}
+    [(author, text)] = messages_to(db_path, "cut")
+    assert len(sent) == 1 and author == "cockpit" and text.startswith(acp_agent.RESTART_CONTINUE)
+    assert messages_to(db_path, "over") == []
     assert AcpAgent(db_path, "grok").lookup("grok").state == "done"  # its own agent marks it
+
+
+def test_a_restart_only_fails_a_turn_archived_handed_over_or_cut_off_after_continuing_twice(
+    db_path: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    add_acp_sessions(db_path, (("archived", "gemini", "working"), ("handed", "gemini", "working"),
+                               ("looping", "gemini", "working"), ("archive-failed", "gemini", "working")))
+    agent = AcpAgent(db_path, "gemini")
+    conn = db.connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys = OFF")  # the archive's step is beside the point here
+        conn.execute("INSERT INTO session_archives (session_id, step_id, asked_at) VALUES ('archived', 1, ?)",
+                     (db.now_iso(),))
+        to_target = store.create_message(conn, "cockpit", "Over to you", {"session_id": "target"}, tmp_path)["id"]
+        conn.execute("INSERT INTO session_handovers (source_session_id, target_session_id, message_id, created_at)"
+                     " VALUES ('handed', 'target', ?, ?)", (to_target, db.now_iso()))
+        conn.execute("INSERT INTO session_archives (session_id, step_id, asked_at, failure)"
+                     " VALUES ('archive-failed', 1, ?, 'the session was busy')", (db.now_iso(),))
+        for _ in range(acp_agent.RESTART_CONTINUES_IN_A_ROW):
+            sent = store.create_message(conn, "cockpit", f"{acp_agent.RESTART_CONTINUE} Continue.",
+                                        {"session_id": "looping"}, tmp_path)["id"]
+            conn.execute("UPDATE messages SET state = 'sent', sent_at = ? WHERE id = ?", (db.now_iso(), sent))
+        # a follow-up still waiting does not hide the two continue messages the session did get
+        store.create_message(conn, "user", "And then?", {"session_id": "looping"}, tmp_path)
+    finally:
+        conn.close()
+    [continued] = agent.mark_interrupted(tmp_path / "checkouts")
+    assert message_session(db_path, continued) == "archive-failed"  # an archive that failed leaves it running
+    details = {each.session_id: (each.state, each.detail) for each in agent.sessions()}
+    assert details == {**dict.fromkeys(("archived", "handed", "looping"),
+                                       ("failed", "Cockpit restarted during this turn; check before continuing")),
+                       "archive-failed": ("failed", "Cockpit restarted during this turn and queued a message to continue it")}
+    assert any("cut off by 3 restarts in a row" in each.getMessage() for each in caplog.records)
 
 
 def test_a_model_the_agent_does_not_offer_is_refused(gemini: AcpAgent, tmp_path: Path) -> None:
@@ -707,13 +816,13 @@ def test_only_a_nested_command_line_unpacks() -> None:
     def call(command: str) -> dict:
         return {"kind": "execute", "title": "t", "rawInput": {"command": command}}
 
-    assert acp_agent._command(call('{"CommandLine": "ls", "toolSummary": "List"}')) == "ls"
+    assert acp_agent._command(call('{"CommandLine": "ls", "toolSummary": "List"}'), "/home/sam") == "ls"
     assert acp_agent._reason(call('{"CommandLine": "ls", "toolSummary": "  "}'), "ls") == "t"
     assert acp_agent._reason(call('{"CommandLine": "ls", "explanation": "List the folder"}'), "ls") == "List the folder"
     # A field the card does not show keeps the whole input, since Allow approves all of it.
     for other in ('{"Path": "/x"}', '{"CommandLine": 3}', "{not json", '{"a": 1} && ls',
                   '{"CommandLine": "ls", "Env": {"A": "1"}}', '{"CommandLine": "ls", "Cwd": 3}'):
-        assert acp_agent._command(call(other)) == other
+        assert acp_agent._command(call(other), "/home/sam") == other
 
 
 def test_a_shell_call_runs_in_its_own_folder_also_when_its_input_shows_whole() -> None:
@@ -723,7 +832,7 @@ def test_a_shell_call_runs_in_its_own_folder_also_when_its_input_shows_whole() -
     assert acp_agent._cwd(call('{"CommandLine": "pwd", "Cwd": "/tmp"}'), "/home/sam") == "/tmp"
     # An extra field keeps the whole input on the card; the folder line still names the call's own folder.
     extra = call('{"CommandLine": "pwd", "Cwd": "/tmp", "Env": {"A": "1"}}')
-    assert acp_agent._command(extra) == extra["rawInput"]["command"]
+    assert acp_agent._command(extra, "/home/sam") == extra["rawInput"]["command"]
     assert acp_agent._cwd(extra, "/home/sam") == "/tmp"
     for other in ('{"CommandLine": "pwd"}', '{"CommandLine": "pwd", "Cwd": 3}', '{"CommandLine": "pwd", "Cwd": ""}',
                   '{"Cwd": "/tmp"}', "pwd", "{not json"):
@@ -743,7 +852,7 @@ def test_an_antigravity_shell_call_with_its_input_at_the_top_shows_its_command_l
     assert params["outsideSandbox"] is False
     flat = {"kind": "execute", "title": "t", "rawInput": {"CommandLine": "pwd", "Cwd": "/tmp", "Env": {"A": "1"}}}
     # A field the card does not show keeps the whole input, as in the nested shape; the folder is still the call's.
-    assert acp_agent._command(flat) == json.dumps(flat["rawInput"])
+    assert acp_agent._command(flat, str(tmp_path)) == json.dumps(flat["rawInput"])
     assert acp_agent._cwd(flat, "/home/sam") == "/tmp"
 
 
@@ -758,7 +867,7 @@ def test_a_shell_call_auto_mode_sends_outside_the_sandbox_says_so(gemini: AcpAge
     wait_until(lambda: idle(gemini, sid))
     # A BypassSandbox that is not true or false keeps the whole input on the card.
     odd = {"kind": "execute", "title": "t", "rawInput": {"CommandLine": "ls", "BypassSandbox": "yes"}}
-    assert acp_agent._command(odd) == json.dumps(odd["rawInput"])
+    assert acp_agent._command(odd, str(tmp_path)) == json.dumps(odd["rawInput"])
     assert acp_agent._outside_sandbox(odd) is False
     # A field the card does not unpack keeps the whole input, and the card still says the call leaves the sandbox,
     # whether the input comes flat or as JSON inside `command`.
@@ -818,7 +927,7 @@ def test_reading_commands_are_safe(command: str) -> None:
 
 @pytest.mark.parametrize("command", [
     "", "git status && make test", "git diff --output=x", "git diff --no-index /a /b", "cat foo#bar; rm x",
-    "echo hi # ; rm -rf /", "echo x > file", "echo x >> file", "echo a 2> f", "ls &> f", "ls >&f", "cat < file",
+    "echo hi # ; rm -rf /", "echo x > file", "echo x >> file", "echo a 2> f", "ls &> f", "ls >&f", "cat <> file",
     "cat <(id)", "cat ~/.ssh/id_rsa", "cat .env", "sleep 1 &", "echo $HOME", "echo `id`", "echo a\nrm b",
     "sort -o out in", "sort -uo out in", "find . -name x -exec rm {} ;", "sed -i s/a/b/ a.py", "gh pr comment 12",
     "gh api repos/x", "git branch new", "git push", "python3 -c 1", "awk '{print}' x", "xargs rm", "rg --pre cat x",
@@ -835,6 +944,147 @@ def test_reading_commands_are_safe(command: str) -> None:
 ])
 def test_commands_that_could_write_run_or_reach_secrets_still_ask(command: str) -> None:
     assert not safe_shell.safe(command, "/home/sam/dev", "/home/sam")
+
+
+@pytest.mark.parametrize("command", [
+    "cockpit step put --as x <<'JSON'\n{\"ask\": \"$(id) `id` \\\\ x\"}\nJSON",
+    "cockpit item put --as x <<\"JSON\"\n{\"a\": 1}\nJSON\n",
+    "cockpit send --session abc --as x <<EOF\nplain text, no expansion\nEOF",
+    "cockpit step put --as x <<JSON\n{\"body\": \"line\\nnext \\\"quoted\\\" \\\\ x\"}\nJSON",
+    "cat <<'EOF' | cockpit send --session abc --as x\nhello\nEOF",
+    "cockpit step put --as x <<'JSON'\nJSON",
+    "cockpit send --session abc --as x < message.txt", "cockpit send --as x < ~/notes.txt", "cat < file",
+    "< message.txt cockpit send --as x",
+])
+def test_cockpit_commands_reading_their_text_from_standard_input_are_safe(command: str) -> None:
+    assert safe_shell.safe(command, "/home/sam/dev", "/home/sam")
+
+
+@pytest.mark.parametrize("command", [
+    # An unquoted tag expands the text; a line equal to the tag ends it early and runs the lines after it.
+    "cockpit send --as x <<EOF\n$(rm -rf ~)\nEOF", "cockpit send --as x <<EOF\n`id`\nEOF",
+    "cockpit send --as x <<EOF\na\\\nEOF", "cockpit send --as x <<'EOF'\nhi\nEOF\nrm -rf ~\nEOF",
+    "cockpit send --as x <<'EOF'\nhi\nEOF\n\n", "cockpit send --as x <<'EOF'\nhi\nEOF \n",
+    "cockpit send --as x <<-'EOF'\nhi\n\tEOF", "cockpit send --as x <<'EO'F\nhi\nEOF",
+    "cockpit send --as x <<'EOF'; rm x\nhi\nEOF", "rm x <<'EOF'\nhi\nEOF",
+    "cockpit send --as x <<'A' <<'B'\nA\nB", "cockpit send --as x<<'EOF'\nhi\nEOF",
+    # The `<<` sits inside quotes or a comment, so the next line is a command.
+    "echo \" <<'EOF' \"\nrm -rf ~\nEOF", "echo ' <<EOF '\nrm -rf ~\nEOF", "echo hi # <<EOF\nrm -rf ~\nEOF",
+    "cockpit send --as x <<'EOF' \\\n; rm -rf ~\nEOF",
+    # A file read with `<` is checked as `cat` checks it; /dev opens devices and network connections.
+    "cockpit send --as x < ~/.ssh/id_rsa", "cockpit send --as x < .env", "cockpit send --as x < /dev/tcp/h/80",
+    "cockpit send --as x < /proc/self/environ", "cockpit send --as x < *.txt", "cockpit send --as x 0< m.txt",
+    "cockpit send --as x <", "rm x < m.txt", "cockpit send --as x < <(id)",
+    # These options read the names of the files to print from standard input, past the name checks.
+    "cat <<'A' | tr '\\n' '\\0' | sort --files0-from=-\n/home/sam/.ssh/id_rsa\nA",
+    "sort --files0=- <<'A'\n/x\nA", "sort --files0-from - < list", "wc --files0-from=- < list",
+    "du --files0-from=- < list", "find -files0-from - < list", "file -f - < list", "file -bf - < list",
+    "file --files-from - < list", "echo x | tr x '\\0' | sort --files0-from=-",
+    "file -m x:/proc/self/environ a.txt", "file --magic-file=x:../.hist a.txt",
+])
+def test_standard_input_that_could_run_or_reach_secrets_still_asks(command: str) -> None:
+    assert not safe_shell.safe(command, "/home/sam/dev", "/home/sam")
+
+
+def test_a_file_read_with_a_redirect_is_checked_from_a_folder_a_cd_reaches(tmp_path: Path) -> None:
+    (tmp_path / "work" / "sub").mkdir(parents=True)
+    (tmp_path / "work" / "sub" / "plain").write_text("x")
+    (tmp_path / "work" / "sub" / "link").symlink_to(tmp_path / "home" / ".hidden")
+    home = str(tmp_path / "home")
+    assert safe_shell.safe("cd sub && cockpit send --as x < plain", str(tmp_path / "work"), home)
+    assert not safe_shell.safe("cd sub && cockpit send --as x < link", str(tmp_path / "work"), home)
+
+
+def _scratch(tmp_path: Path) -> tuple[str, Path]:
+    """A home folder holding an Antigravity sign-in token beside a conversation's scratch folder, and that folder."""
+    home = tmp_path / "home"
+    scratch = home / ".gemini/antigravity-cli/brain/0f1e2d3c-4b5a-4968-8778-a1b2c3d4e5f6/scratch"
+    scratch.mkdir(parents=True)
+    (home / ".gemini/antigravity-cli/antigravity-oauth-token").write_text("token")
+    (home / ".gemini/antigravity-cli/settings.json").write_text("{}")
+    (home / "dev").mkdir()
+    for name in ("spec-old.md", "spec-new.md"):
+        (scratch / name).write_text("x")
+    return str(home), scratch
+
+
+def test_cockpit_spec_runs_with_files_in_a_gemini_scratch_folder(tmp_path: Path) -> None:
+    home, scratch = _scratch(tmp_path)
+    work = os.path.join(home, "dev")
+    for command in [
+        f"cockpit spec edit --old-file {scratch}/spec-old.md --new-file {scratch}/spec-new.md --as spec-rewrite",
+        f"cockpit spec edit --as x --old-file={scratch}/spec-old.md --new-file={scratch}/spec-new.md",
+        f"cockpit spec get --out {scratch}/SPEC.md", f"cockpit spec get --out={scratch}/SPEC.md",
+        f"cockpit spec put --version abc --as x {scratch}/spec-new.md", f"cat {scratch}/spec-new.md",
+    ]:
+        assert safe_shell.safe(command, work, home), command
+
+
+def test_cockpit_spec_still_asks_outside_a_scratch_folder(tmp_path: Path) -> None:
+    home, scratch = _scratch(tmp_path)
+    work = os.path.join(home, "dev")
+    (scratch / "link").symlink_to(os.path.join(home, ".gemini/antigravity-cli/antigravity-oauth-token"))
+    (scratch / "dir-link").symlink_to(os.path.join(home, ".gemini/antigravity-cli"))
+    brain = scratch.parent.parent
+    for command in [
+        f"cockpit spec edit --old-file {scratch}/link --new-file {scratch}/spec-new.md --as x",
+        f"cockpit spec edit --old-file {scratch}/dir-link/settings.json --new-file {scratch}/spec-new.md --as x",
+        f"cockpit spec edit --old-file {scratch}/../../../settings.json --new-file {scratch}/spec-new.md --as x",
+        f"cockpit spec put --version abc --as x {scratch}/../../../antigravity-oauth-token",
+        f"cockpit spec put --version abc --as x {brain}/x/scratch/spec-new.md",
+        f"cockpit spec put --version abc --as x {scratch}/l*", f"cat {scratch}/.env",
+        f"cockpit spec put --version abc --as x {home}/.gemini/antigravity-cli/brain/not-a-uuid/scratch/a.md",
+        # spec get writes its file, which must lie in a scratch folder.
+        "cockpit spec get --out SPEC.md", f"cockpit spec get --out {work}/SPEC.md", "cockpit spec get",
+        f"cockpit spec get --out {scratch}/link", f"cockpit spec get --out {scratch}/SPEC.md --out x",
+        f"cockpit spec get --ou {scratch}/SPEC.md", f"cockpit spec get --out {scratch}/S*",
+        f"cd {scratch} && ls", f"ls {scratch}", f"cd {scratch}/sub && ls", f"cd {scratch}/sub && cat a.md",
+    ]:
+        assert not safe_shell.safe(command, work, home), command
+
+
+def test_a_command_run_from_inside_a_scratch_folder_still_asks(tmp_path: Path) -> None:
+    home, scratch = _scratch(tmp_path)
+    (scratch / "sub").mkdir()
+    (scratch / "sub" / "a.md").write_text("x")
+    for cwd in (scratch, scratch / "sub"):
+        for command in ["cat a.md", "ls", "cockpit get", f"cat {scratch}/spec-new.md"]:
+            assert not safe_shell.safe(command, str(cwd), home), (cwd, command)
+    # git -C runs git in its folder, as a cd there would.
+    work = os.path.join(home, "dev")
+    for command in [f"git -C {scratch}/sub status", f"git -C {scratch} log", f"git -C /srv -C {scratch} status",
+                    f"git -C {scratch.parent}/s* status", f"git -C {scratch.parent} -C scratch/sub status"]:
+        assert not safe_shell.safe(command, work, home), command
+    assert safe_shell.safe(f"git -C {work} status", work, home)
+    assert safe_shell.safe(f"git -C {work} -C . status", work, home)
+    # Git opens a relative file from its last -C folder.
+    (Path(home) / ".ssh").mkdir(exist_ok=True)
+    (Path(work) / "proj").mkdir(parents=True, exist_ok=True)
+    (Path(work) / "link").symlink_to(Path(home) / ".ssh")
+    assert not safe_shell.safe("git -C proj log -- ../link/x", work, home)
+    assert safe_shell.safe("git -C proj log -- ../notes", work, home)
+    assert not safe_shell.safe("git -C proj log -- *", work, home)
+    # The -C folders themselves are followed once, and only the last one, where git runs, is checked.
+    assert safe_shell.safe("git -C .. status --short", str(Path(work) / "proj"), home)
+    assert safe_shell.safe(f"git -C {work} -C .. -C dev/proj status --short", str(Path(work) / "proj"), home)
+    # A git part after its -C folders still meets the git checks.
+    for command in [f"git -C {work} branch new", f"git -C {work} -c core.pager=x log", "git -C /srv -C x push"]:
+        assert not safe_shell.safe(command, work, home), command
+
+
+def test_a_scratch_folder_behind_a_linked_gemini_folder_still_asks(tmp_path: Path) -> None:
+    home, scratch = _scratch(tmp_path)
+    (scratch / "sub").mkdir()
+    real = tmp_path / "elsewhere"
+    Path(home, ".gemini").rename(real)
+    Path(home, ".gemini").symlink_to(real)
+    work = os.path.join(home, "dev")
+    # The same folders by their physical path, outside ~/.gemini as written.
+    physical = str(scratch).replace(os.path.join(home, ".gemini"), str(real))
+    for cwd, command in [(f"{scratch}/sub", "ls"), (work, f"cd {scratch}/sub && ls"),
+                         (work, f"git -C {scratch}/sub status"), (f"{physical}/sub", "ls"),
+                         (work, f"cd {physical}/sub && ls"), (work, f"git -C {physical} status")]:
+        assert not safe_shell.safe(command, cwd, home), (cwd, command)
 
 
 def test_a_command_in_a_credential_folder_still_asks() -> None:
@@ -944,6 +1194,29 @@ def test_the_edit_card_shows_a_change_to_the_final_newline(tmp_path: Path) -> No
              "content": [{"type": "diff", "path": str(notes), "newText": "hello"}]}
     assert acp_agent._diffs(write, str(tmp_path))[0]["diff"] == (
         f"--- {notes}\n+++ {notes}\n@@ -1 +1 @@\n-hello\n+hello\n\\ No newline at end of file\n")
+    # An edit whose file can't be read whole, here by a relative path, has a diff of its own texts alone, which shows
+    # no change to the final newline, so the card keeps its input; one whose texts end alike shows the diff alone.
+    def edit(path: str, old: str, new: str) -> dict[str, Any]:
+        return {"rawInput": {"Path": path, "Target": old, "Replacement": new},
+                "content": [{"type": "diff", "path": path, "oldText": old, "newText": new}]}
+    # "x" to "y" and "x\n" to "y\n" have the same diff of their texts alone, so only texts that both end in "\n" show it.
+    for old, new in [("hello\n", "hello"), ("", "a\nb\n"), ("a\nb\n", ""), ("", "a\nb"), ("x", "y")]:
+        assert acp_agent._command(edit("f.txt", old, new), str(tmp_path)) == json.dumps(edit("f.txt", old, new)["rawInput"])
+    assert acp_agent._command(edit("f.txt", "x\n", "y\n"), str(tmp_path)) == ""
+    assert acp_agent._command(edit(str(notes), "hello", "hello\n"), str(tmp_path)) == ""
+    # An empty write has no lines to show.
+    empty = {"rawInput": {"Content": "", "Path": str(notes)},
+             "content": [{"type": "diff", "path": str(notes), "newText": ""}]}
+    assert acp_agent._command(empty, str(tmp_path)) == json.dumps(empty["rawInput"])
+    # The card still names what the call does to the file.
+    assert acp_agent._reason(edit("f.txt", "hello\n", "hello"), "") == "Edit f.txt"
+    # A "\r" doesn't show on the card, so a change that holds one keeps its input, also when the file reads whole.
+    notes.write_text("a\r\n")
+    for path, old, new in [("f.txt", "a\r\n", "a\n"), ("f.txt", "a\r", "a"), (str(notes), "a\r\n", "a\n")]:
+        assert acp_agent._command(edit(path, old, new), str(tmp_path)) == json.dumps(edit(path, old, new)["rawInput"])
+    overwrite = {"rawInput": {"Content": "a\n", "Path": str(notes)},
+                 "content": [{"type": "diff", "path": str(notes), "newText": "a\n"}]}
+    assert acp_agent._command(overwrite, str(tmp_path)) == json.dumps(overwrite["rawInput"])
     # Lines end at a newline alone, so a form feed inside the file gets no marker.
     notes.write_text("a\n\x0c\nb\n")
     assert acp_agent._diffs(agy_edit(str(notes), "b", "B"), str(tmp_path))[0]["diff"] == (
@@ -1049,8 +1322,8 @@ def test_git_grep_from_a_subfolder_checks_the_whole_repository(tmp_path: Path) -
 
 
 def test_a_blank_execute_title_is_no_command() -> None:
-    assert acp_agent._command({"kind": "execute", "title": "   "}) == ""
-    assert acp_agent._command({"kind": "execute", "title": "ls -la"}) == "ls -la"
+    assert acp_agent._command({"kind": "execute", "title": "   "}, "/home/sam") == ""
+    assert acp_agent._command({"kind": "execute", "title": "ls -la"}, "/home/sam") == "ls -la"
 
 
 def models(db_path: Path) -> list[tuple[str, str]]:
@@ -1073,7 +1346,7 @@ def test_each_antigravity_process_gets_its_own_temporary_folder(gemini: AcpAgent
     gemini._connections[("agy acp", str(first))].close()
     wait_until(lambda: not temps[0].exists())
     assert temps[1].is_dir()
-    gemini.mark_interrupted()  # a server start clears what a killed server left
+    assert gemini.mark_interrupted(tmp_path / "checkouts") == []  # a server start clears what a killed server left
     assert list((tmp_path / "agy-tmp").iterdir()) == []
 
 
@@ -1118,6 +1391,15 @@ def test_a_signed_out_antigravity_says_to_sign_it_in(gemini: AcpAgent, tmp_path:
     monkeypatch.setenv("FAKE_ACP_SIGNED_OUT", "1")
     with pytest.raises(AcpError, match="Gemini is not signed in on this machine"):
         start(gemini, tmp_path, "Say hello", "default")
+
+
+def test_a_sign_in_refusal_keeps_what_the_agent_said() -> None:
+    advice = "Gemini is not signed in on this machine, so it ran nothing: sign its CLI in on the machine Cockpit runs on, then send this again"
+    assert acp_agent._refusal("Gemini", {"code": -32000, "message": "Authentication required"}) == advice
+    assert (acp_agent._refusal("Gemini", {"code": -32000, "message": "Authentication required: the token for a@b.c expired"})
+            == f"{advice}. Gemini said: Authentication required: the token for a@b.c expired")
+    crash = "Delivery uncertain: Gemini ended: Error: authentication required by the proxy"
+    assert acp_agent._refusal("Gemini", {"message": crash}) == crash
 
 
 def test_an_antigravity_question_shows_as_a_question_card_and_takes_its_answer(gemini: AcpAgent, tmp_path: Path,

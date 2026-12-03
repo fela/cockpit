@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -153,6 +153,10 @@ def test_claude_changes_use_commands_without_copy_or_model_turn(world, agent):
             world.cache.sessions = [replace(current, pid=None, state="stopped", status="")]
         elif args[:3] == ["claude", "--bg", "--resume"]:
             assert args[3] == SESSION_A and len(args) == 5
+            # Claude asks before a /model that re-reads a cached conversation; Cockpit's hook answers for this one.
+            hooks = json.loads((account.folder / "settings.json").read_text()).get("hooks", {})
+            hook = {"type": "command", "command": f"cockpit allow-model-switch {SESSION_A} claude-sonnet-5-5", "timeout": 30}
+            assert hooks == ({"PreModelSwitch": [{"hooks": [hook]}]} if args[-1].startswith("/model ") else {})
             effort = current.effort
             if args[-1].startswith("/"):
                 save_default(account, args[-1])

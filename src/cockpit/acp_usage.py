@@ -1,4 +1,4 @@
-"""Gemini and Grok use per session, for the Usage page (SPEC SESSION-32).
+"""Gemini and Grok use per session, for the Usage page (SPEC SESSION-38).
 
 Neither agent writes session files Cockpit reads, as Claude Code and Codex do, so Cockpit counts their use from the
 answer to each prompt (acp_agent.py), which names the turn's tokens. Antigravity puts them in the answer's `usage`, as the

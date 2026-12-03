@@ -13,7 +13,7 @@
   /* Codex's use (SESSION-10), in the deployment teal deepened a little toward the text, apart from Claude's blue
      and the steps' accent. */
   --codex: color-mix(in oklab, var(--staging) 82%, var(--text));
-  /* Gemini's and Grok's use (SESSION-32), counted in tokens only, in a quiet grey apart from both. */
+  /* Gemini's and Grok's use (SESSION-38), counted in tokens only, in a quiet grey apart from both. */
   --agents: color-mix(in oklab, var(--text) 45%, var(--surface));
 }
 

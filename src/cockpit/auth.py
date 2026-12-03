@@ -16,6 +16,7 @@ import json
 import re
 import secrets
 import stat
+import tempfile
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -91,8 +92,13 @@ def read_or_create_secret(path: Path) -> str:
     """
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        path.touch(mode=0o600)
-        path.write_text(secrets.token_urlsafe(32) + "\n", encoding="utf-8")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}-", suffix=".key") as pending:
+            pending.write(secrets.token_urlsafe(32) + "\n")
+            pending.flush()
+            try:
+                path.hardlink_to(pending.name)
+            except FileExistsError:
+                pass  # Another start already published the shared secret.
     require_private_file(path)
     secret = path.read_text(encoding="utf-8").strip()
     if len(secret) < 32:
@@ -103,7 +109,7 @@ def read_or_create_secret(path: Path) -> str:
 def bearer_matches(header: str | None, token: str) -> bool:
     if header is None or not header.startswith("Bearer "):
         return False
-    return hmac.compare_digest(header.removeprefix("Bearer ").strip(), token)
+    return hmac.compare_digest(header.removeprefix("Bearer ").strip().encode(), token.encode())
 
 
 def _base64url(data: bytes) -> str:

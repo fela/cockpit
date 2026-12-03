@@ -240,14 +240,14 @@ def token_fingerprint(store: Store, provider: str, token: str, generation: str) 
     return fingerprint
 
 
-def assert_current(store: Store, provider: str, generation: str, fingerprint: str | None) -> None:
+def assert_current(store: Store, provider: str, generation: str, fingerprint: str | None, margin: float) -> None:
     if fingerprint is None:
         return
     row = store.provider(provider)
     if row["generation"] != generation or not row["grant"] or not shared(row):
         raise GatewayError("Connector authorization changed before execution")
     _, entry, current = source(provider, row["config"]["source"])
-    if current != fingerprint or entry["expiresAt"] / 1000 <= time.time():
+    if current != fingerprint or entry["expiresAt"] / 1000 <= time.time() + margin:
         raise GatewayError("Claude authorization changed or expired before execution; try again")
 
 

@@ -154,6 +154,8 @@ def seed_board(path: Path) -> None:
     """Invent Tasks work for the queue, Busy, Waiting, messages and finished-work views."""
     with db.connect(path) as conn:
         db.migrate(conn)
+        # The first-use team question would sit on top of every screenshot; team_ask.cjs clears this to show it.
+        briefing.put_team(conn, "")
         projects.put(conn, "agent:fixture", "tasks", "Tasks", None, False, None, Path("/"))
         for at, title in enumerate(("Review reminder settings", "Approve the CSV export", "Check list sharing",
                                     "Choose the weekly reminder", "Check completed task exports")):
@@ -301,6 +303,9 @@ def serve(work: Path) -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(("127.0.0.1", 0))
+    # Listening before cookie.json exists: a check that reads it connects at once, and waits in the queue until the
+    # app has started instead of being refused.
+    sock.listen(128)
     origin = f"http://127.0.0.1:{sock.getsockname()[1]}"
 
     settings = Settings(
@@ -329,13 +334,13 @@ def serve(work: Path) -> None:
         attach="claude attach {session}",
         exchange=lambda client, code, redirect, verifier: {},
         secrets_dir=work / "secrets",
+        secret_key=work / "secret-key",
         signins_dir=work / "signins",
         providers=providers,
     )
     working = replace(make_session(SESSION_B, pid=102, state="working", cwd=str(work)), name="instant test, working")
     if dialog is not None:
         working = replace(working, job_state="working", tempo="blocked", **dialog)
-    # The state leaves out a session's first prompt (`intent`), so a listed session has none.
     names = [field.name for field in dataclasses.fields(sessions.Session)]
     more = [sessions.Session(**{name: entry.get(name, "") for name in names}) for entry in listed]
     cache = FakeCache([replace(make_session(SESSION_A, pid=None, state="done"), name="instant test, finished"), working, *more])
@@ -352,7 +357,7 @@ def serve(work: Path) -> None:
     )
     sidechat.ask_copy = fake_copy
     snooze_words.read = fake_snooze_read
-    threading.Thread(target=spend.refresh_codex_forever, args=(codex_index,), daemon=True).start()
+    threading.Thread(target=spend.refresh_codex_forever, args=(codex_index, work / "codex-use.pickle"), daemon=True).start()
     app = SlowWrites(create_app(settings, deliverer, cache, spend_index, codex_index, build_parts(), read_view))
     cookie = auth.session_cookie_value(COOKIE_KEY, EMAIL, int(time.time()) + 86400)
     # Written whole and then renamed, so a test that polls for the file never reads it half written.
@@ -364,7 +369,7 @@ def serve(work: Path) -> None:
     }))
     (work / "cookie.json.part").replace(work / "cookie.json")
     server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
-    worker = spend_worker.start(spend_index)
+    worker = spend_worker.start(spend_index, work / "claude-use.pickle")
     try:
         server.run(sockets=[sock])
     finally:

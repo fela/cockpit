@@ -1,8 +1,8 @@
-// Images sent with any message (SPEC MSG-18). Puts its own item, whose step asks for the harness's working fake session,
+// Images and other files sent with any message (SPEC MSG-18). Puts its own item, whose step asks for the harness's working fake session,
 // into the user's queue, then checks, on the card of the item picked in the list at the left, at desktop width in the
 // light scheme (the queued step) and at phone width in the dark one (the step the first width's Send handed to the
 // session):
-// - the menu of the arrow beside Send shows Attach images;
+// - the menu of the arrow beside Send shows Attach files;
 // - two images picked through it wait above the box as thumbnails, and Remove takes one away;
 // - Send uploads the one left to the item and the message carries its id, so the session is told about it;
 // - the box is empty of images after Send;
@@ -10,8 +10,12 @@
 //   without a copy;
 // - on another item's last step, Task done + send carries a staged image with the last message, and the close's Undo
 //   in Finished this week puts it back;
+// - on a third item's step, a zip picked with an image waits above the box as a tile with its name and size beside the
+//   image's thumbnail; Send uploads it to the item as a file and the hand-off carries its id; Take back puts the tile
+//   back, and sending again carries the same file;
 // - no sideways scroll and no page errors.
-// Saves screenshots of the open menu and of the box with its images, per width, in the work dir.
+// Saves screenshots of the open menu and of the box with its images, per width, and of the box with the zip, in the
+// work dir.
 //
 // Starts serve_preview.py (this checkout's Cockpit on a synthetic database; README.md says what it needs) and drives a
 // headless Chromium. Prints one line per check and exits 1 when one failed.
@@ -101,7 +105,7 @@ async function main() {
       await row.locator(`textarea[data-key="${key}"]`).fill(words);
       await composer.locator("summary.send-more").click({ noWaitAfter: true });
       const attach = composer.locator("button.attach-way");
-      check(`${width}: Attach images shows in Send's menu`, await attach.isVisible() && (await attach.innerText()).includes("Attach images"),
+      check(`${width}: Attach files shows in Send's menu`, await attach.isVisible() && (await attach.innerText()).includes("Attach files"),
         `${await attach.count()} found`);
       // The menu opens above the box, so the shot takes the page around both.
       const menuShot = async () => {
@@ -206,6 +210,71 @@ async function main() {
       await back.first().waitFor();
       check("Undo of Task done puts the image back above the box", await back.count() === 1, `${await back.count()} thumbnails`);
       check("Task done: no page errors", errors.length === 0, errors.join("; "));
+      await context.close();
+    }
+
+    // A file of any kind: a zip waits as a tile beside an image's thumbnail and goes up as a file with the hand-off.
+    {
+      const zipKey = `note:attach-files-${Date.now()}`;
+      await call("PUT", "/api/items", AGENT, { key: zipKey, title: "Build logs", sessions: [SESSION_B] });
+      const { step: asked } = await call("POST", "/api/steps", AGENT,
+        { item_key: zipKey, need: "decide:data", ask: "Can you send the build logs?", score: 100, session_id: SESSION_B });
+      const context = await browser.newContext({ viewport: { width: 1280, height: 1000 } });
+      await context.setExtraHTTPHeaders({ cookie });
+      const page = await context.newPage();
+      page.setDefaultTimeout(90000);
+      const errors = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      await page.goto(`${info.origin}/`);
+      await page.locator("#sidebar li[data-item]").first().waitFor({ state: "attached" });
+      await page.evaluate((id) => showInSidebar(id), asked.item_id);
+      const row = page.locator(`#next .next-card[data-step="${asked.id}"]`).first();
+      await row.waitFor();
+      const key = `msg:step:${asked.id}`;
+      const composer = row.locator(".composer").first();
+      await row.locator(`textarea[data-key="${key}"]`).fill("Here is last night's data");
+      const zip = { name: "build-logs.zip", mimeType: "application/zip", buffer: Buffer.alloc(3 * 1024 * 1024, 7) };
+      await composer.locator('input[type="file"]').setInputFiles([zip, files[0]]);
+      const strip = page.locator(`[data-staged="${key}"]`).first();
+      await strip.locator(".thumb img").first().waitFor();
+      const chip = strip.locator(".file-chip");
+      check("a zip waits above the box as its name and size, beside the image", await chip.count() === 1
+        && (await chip.innerText()).replace(/\s+/g, " ").trim() === "build-logs.zip 3.0 MB" && await strip.locator(".thumb-open img").count() === 1,
+        JSON.stringify({ chips: await chip.count(), text: await chip.first().innerText().catch(() => ""), images: await strip.locator(".thumb-open img").count() }));
+      for (let tries = 0; ; tries += 1) {
+        try { await composer.screenshot({ path: path.join(work, "staged-file.png"), timeout: 5000 }); break; } catch (error) { if (tries >= 3) throw error; }
+      }
+      const desktop = page.viewportSize();
+      await page.setViewportSize({ width: 390, height: 844 });
+      for (let tries = 0; ; tries += 1) {
+        try { await composer.screenshot({ path: path.join(work, "staged-file-390.png"), timeout: 5000 }); break; } catch (error) { if (tries >= 3) throw error; }
+      }
+      await page.setViewportSize(desktop);
+      await strip.locator(".thumb-remove").nth(1).click();
+      check("Remove takes the image away and leaves the zip", await strip.locator(".thumb").count() === 1 && await chip.count() === 1,
+        `${await strip.locator(".thumb").count()} left`);
+      const handing = () => ({
+        request: page.waitForRequest((one) => one.method() === "POST" && /\/api\/steps\/\d+\/hand-off$/.test(one.url())),
+        response: page.waitForResponse((one) => one.request().method() === "POST" && /\/api\/steps\/\d+\/hand-off$/.test(one.url())),
+      });
+      const first = handing();
+      await composer.locator("button.send").first().click();
+      const body = JSON.parse((await first.request).postData());
+      const sent = await call("GET", `/api/messages/${(await (await first.response).json()).id}`, user);
+      check("Send uploads the zip as a file and the hand-off carries its id", body.images.length === 0 && body.files.length === 1
+        && JSON.stringify(sent.files) === JSON.stringify(body.files), JSON.stringify({ images: body.images, files: body.files, sent: sent.files }));
+      const taken = page.waitForResponse((one) => one.request().method() === "POST" && /\/api\/steps\/\d+\/return$/.test(one.url()));
+      await page.locator('#sidebar button[aria-label^="Take back your message"]').first().click();
+      await taken;
+      const back = page.locator(`[data-staged="${key}"] .file-chip`).first();
+      await back.waitFor();
+      check("Take back puts the zip back above the box", (await back.innerText()).includes("build-logs.zip"), await back.innerText());
+      const again = handing();
+      await page.locator(`.composer:has(textarea[data-key="${key}"]) button.send`).first().click();
+      const resent = JSON.parse((await again.request).postData());
+      check("sending again carries the same file, not a copy", (await again.response).ok() && JSON.stringify(resent.files) === JSON.stringify(body.files),
+        JSON.stringify({ first: body.files, again: resent.files }));
+      check("files: no page errors", errors.length === 0, errors.join("; "));
       await context.close();
     }
     console.error(`screenshots in ${work}`);

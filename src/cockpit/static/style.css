@@ -1002,9 +1002,6 @@ summary.button::-webkit-details-marker { display: none; }
 }
 .next-card > .step-context { margin-bottom: 14px; }
 /* The line on items an agent closed when their PR merged (CONTROL-15), above the step: quiet, on one line. */
-.merged-note { display: flex; align-items: center; gap: 6px; margin: 0 0 12px; color: var(--text-3); font-size: var(--fs-meta); white-space: nowrap; }
-.merged-note .icon { flex: none; color: var(--complete-text); }
-.merged-note span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 /* The item's short title heads the step, the ask under it the decision (SPEC SESSION-3). */
 .step-context .item-title { color: var(--text); font-weight: 650; }
@@ -2301,11 +2298,15 @@ details.menu:not([open]) > .menu-list { display: none; }
 .blocks-field { display: flex; align-items: center; gap: 8px; flex: 1 1 200px; max-width: 320px; color: var(--text-3); }
 .item-controls input { padding: 4px 8px; height: 30px; }
 .session-list { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; }
-/* An item's sessions in its open row (VIEW-3): one line each, its dot, name, marks, what it does now, Claude use and
-   age; a session after the first opens a composer to it under its line. */
+/* An item's sessions in its open row (VIEW-3): a line each with its dot, name, marks, Claude use and age, and under
+   the name what it does now or why it failed, wrapped; a session after the first opens a composer to it under its
+   lines. */
 .session-entry { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.session-entry .meta { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.session-entry .row-age { margin-left: auto; }
+.session-entry .session-ref { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-entry > :is(.side-spend, .row-age) { margin-left: auto; }
+.session-entry > .side-spend + .row-age { margin-left: 0; }
+/* 29 px: the bot (12 px, pulled 5 px in), the dot (6 px) and their two 8 px gaps, so the words start under the name. */
+.session-detail { margin: 0 0 2px; padding-left: 29px; overflow-wrap: anywhere; }
 .session-entry .session-ref[role="button"] { cursor: pointer; }
 .session-item .composer { margin: 8px 0 4px; }
 
@@ -3000,8 +3001,17 @@ html:has(#add-box:not([hidden])) { overflow: hidden; }
 .thumbs.small img { height: 48px; max-width: 120px; }
 .thumbs.large img { height: 96px; max-width: 240px; }
 .thumb.uploading img { opacity: .5; }
-/* Images waiting in a message box to go with its words (MSG-18), above the text. */
+/* Files waiting in a message box to go with its words (MSG-18), above the text: images as thumbnails, any other file as
+   a tile of the same height with its name over its size. */
 .composer-images { margin: 4px 0 8px; }
+.file-chip {
+  display: inline-grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 8px; align-content: center; align-items: center;
+  height: 48px; max-width: 240px; padding: 0 12px 0 10px; border-radius: var(--radius-sm);
+  background: var(--chip); box-shadow: var(--shadow-flat); color: var(--text); line-height: 18px;
+}
+.file-chip > .icon { grid-row: span 2; width: 16px; height: 16px; color: var(--text-2); }
+.file-chip-name { font-size: var(--fs-body); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.file-chip-size { font-size: var(--fs-meta); color: var(--text-3); }
 .composer-images[hidden] { display: none; }
 .thumb-remove {
   position: absolute; top: -6px; right: -6px; display: inline-flex; align-items: center; justify-content: center;

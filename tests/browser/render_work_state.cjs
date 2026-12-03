@@ -22,13 +22,13 @@ async function usageChecks() {
   let state = { now: new Date().toISOString(), usage: { accounts: [] }, permission_requests: [], page_comments: [], queue: [] };
   const calls = { usage: 0, render: 0 };
   const ui = { tick: 0, pending: new Map(), snoozing: new Map(), handing: new Map(), busy: new Set(),
-    renderedAt: Date.now(), error: "", catchUpFrom: null, openedHidden: new Set() };
+    renderedAt: Date.now(), drawnLastKnown: null, error: "", catchUpFrom: null, openedHidden: new Set(), restartHeld: new Map(), requestErrors: new Map() };
   const w = world({ ui, document: { hidden: false, querySelector: () => null }, window: { CockpitDraftSync: { take: () => false, changed: noop } },
     readState: async () => state, URLSearchParams, ADDS_WAIT_MS: 1000, ARRIVED_MS: 10000, RERENDER_MS: 60000,
     SAVED_PAGE_NOTE: "Showing the saved page; checking for updates",
     commentDeletions: new Map(), noticeCodexSignIns: noop,
     forgetSentMarks: noop, forgetListedMentions: noop, settleUploads: noop, noticeSideAnswers: noop, noticeSnoozeReads: noop,
-    renderStatus: noop, caughtUp: noop,
+    renderStatus: noop, caughtUp: noop, lastKnown: () => null,
     fill: () => calls.usage++, usagePill: noop,
     logError: (_label, error) => { throw error; }, Motion: { redraw: (work) => work() }, renderBanner: noop,
   });
@@ -102,13 +102,14 @@ function sidebarChecks() {
 function timerChecks() {
   let now = Date.parse("2026-11-11T00:00:00Z"), writes = 0, freshnessChecks = 0, idleChecks = 0, pulses = 0;
   function element(text, dataset) {
-    return { dataset, get textContent() { return text; }, set textContent(value) { writes++; text = value; } };
+    return { dataset, classList: { contains: () => false }, get textContent() { return text; }, set textContent(value) { writes++; text = value; } };
   }
   const timer = element("0:05", { timerSeconds: "5", timerStart: new Date(now).toISOString() });
   const total = element("0m", { totalSince: new Date(now).toISOString() });
   const age = element("just now", { ago: new Date(now - 30000).toISOString() });
+  const paused = { classList: { contains: (name) => name === "paused-time" } };
   const document = { hidden: false, body: { classList: { toggle: () => pulses++ } },
-    querySelectorAll: (selector) => ({ "[data-timer-start]": [timer], "[data-total-since]": [total], "[data-ago]": [age], "[data-expires]": [] })[selector],
+    querySelectorAll: (selector) => ({ ".paused-time,[data-timer-start],[data-total-since],[data-ago],[data-expires]": [paused, timer, total, age] })[selector],
     addEventListener: (_name, handler) => { document.visibility = handler; } };
   const w = world({ document, Date: class extends Date { static now() { return now; } },
     checkIdle: () => idleChecks++, showFresh: () => freshnessChecks++, ui: { seenBefore: null },

@@ -41,24 +41,32 @@ async function adapter(page) {
       state.permission_requests = [{ tool_input: "NEVER_SAVE_AUTH" }];
       state.queue.push({ signin: { code: "NEVER_SAVE_AUTH" }, permission: "NEVER_SAVE_AUTH", command: "NEVER_SAVE_AUTH" });
       state.timer = { id: "NEVER_SAVE_AUTH" };
-      await CockpitOffline.save("/api/state", state);
-      await CockpitOffline.save("/api/example/counter", { score: 0 });
-      await CockpitOffline.save("/api/permissions", { allow: ["NEVER_SAVE_AUTH"] });
-      await CockpitOffline.save("/api/example/secret/now", { token: "NEVER_SAVE_AUTH" });
+      await CockpitOffline.save("/api/state", state, Date.now());
+      await CockpitOffline.save("/api/example/counter", { score: 0 }, Date.now());
+      await CockpitOffline.save("/api/permissions", { allow: ["NEVER_SAVE_AUTH"] }, Date.now());
+      await CockpitOffline.save("/api/example/secret/now", { token: "NEVER_SAVE_AUTH" }, Date.now());
     });
     assert.equal(await page.evaluate(async () => JSON.stringify(await CockpitOffline.peek("/api/state")).includes("NEVER_SAVE_AUTH")), false);
     assert.equal(await page.evaluate(() => CockpitOffline.peek("/api/permissions")), null);
     assert.equal(await page.evaluate(() => CockpitOffline.peek("/api/example/secret/now")), null);
     // Remove the synthetic incomplete card before using the board snapshot on the next reload.
-    await page.evaluate(() => CockpitOffline.save("/api/state", ui.state));
+    await page.evaluate(() => CockpitOffline.save("/api/state", ui.state, Date.now()));
     await page.evaluate(async () => {
       await CockpitOffline.read("/api/example/counter", () => new Promise((resolve) => { window.releaseOldCounterRead = resolve; }));
       await CockpitOffline.readFresh("/api/example/counter", async () => ({ score: 4 }));
       window.releaseOldCounterRead({ score: 0 });
     });
     await page.waitForFunction(async () => (await CockpitOffline.peek("/api/example/counter")).data.score === 4);
+    // A tab saving a copy it read before another tab's newer save keeps the newer copy (UI-94).
+    const kept = await page.evaluate(async () => {
+      const now = Date.now();
+      await CockpitOffline.save("/api/example/counter", { score: 7 }, now);
+      await CockpitOffline.save("/api/example/counter", { score: 6 }, now - 1000);
+      return (await CockpitOffline.peek("/api/example/counter")).data.score;
+    });
+    assert.equal(kept, 7);
     await page.evaluate(async () => {
-      await CockpitOffline.save("/api/example/counter", { score: 0 });
+      await CockpitOffline.save("/api/example/counter", { score: 0 }, Date.now());
     });
     await context.setOffline(true);
     for (const path of ["/api/example/secret/now", "/api/example/log?limit=99"]) {

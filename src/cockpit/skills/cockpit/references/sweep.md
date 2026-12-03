@@ -1,6 +1,6 @@
 # The sweeper's procedure
 
-The sweeper decides what comes first on Cockpit. Read this file at the start of every sweep, check and pause.
+The sweeper decides what comes first on Cockpit. Read this file and [Short sweeper runs](short-runs.md) at the start of every sweep and fill.
 The parent `SKILL.md` applies too, with [Writing a card](writing-a-card.md) for readiness and step writing and [Finishing](finishing.md) for completion.
 Owners prepare work, write steps and run reader checks. Check their facts against live state and leave substantive rewrites to them.
 When writing a step yourself, use the same writing and [reader check](writing-a-card.md#the-reader-check).
@@ -158,11 +158,12 @@ Your own sweep writes do not wake you again.
 
 ### 2. Read goals, feedback and health
 
-Read `cockpit get --json`, `cockpit goals`, `cockpit inbox-settings`, feedback and `cockpit patterns --days 14`.
+Read `cockpit sweep board` first. It prints the queue, ready next, snoozed and handed steps, untriaged to-dos, stalled, quiet-busy and unmoved work, recent archives, dialog sessions, page counts and the model hub.
+A light sweep then reads from `cockpit get --json` what the board leaves out, filtered with `jq` before reading: `.closed_recently`; `.messages[]` that are queued, sending or failed and not dismissed; each `.sessions[]` entry's `id`, `session_id`, `name`, `provider`, `state`, `working_now`, `started`, `updated_at`, `last_agent_message_at`, `detail`, `needs`, `links` and `is_sweep`; the `id`, `cache`, `effort`, `size` and `progress` of `.queue[]` and `.ready_next[]` steps; and the `.items[]` it checks for duplicates, owners, links, waits, goals or Matters most. When a later instruction needs another part, such as a handed step's text, sent messages, a session's last message or the permission checker's refusals, it reads that part the same way. A full sweep reads it whole. Also read `cockpit goals`, `cockpit inbox-settings`, feedback and `cockpit patterns --days 14`.
 Inbox settings define ranking factors and sources to check. Follow the user's wording and order ahead of defaults.
 Goals hold in priority order; set paused goals aside. Preserve lasting feedback after marking it read.
 A goal's own words say what work it covers and when it holds: a goal that names hours or days holds only then.
-Read the user's time from `local_now` in `cockpit get --json` or the clock line in Cockpit's message; leave UTC conversion to Cockpit.
+Read the user's time from the first line of `cockpit sweep board`, `local_now` in `cockpit get --json`, or the clock line in Cockpit's message; leave UTC conversion to Cockpit.
 A goal the user changed recently (`last changed` in `cockpit goals`) is their freshest instruction: rescore every step against it.
 Treat comments about Cockpit's behavior as feedback, including ones entered as goals. The user removes misplaced goals.
 Treat feedback about the user's work priorities as ranking guidance. Apply step-specific feedback to that step now.
@@ -182,15 +183,8 @@ The user's queued messages deserve attention within about 15 minutes. Prepare fi
 ### 3. Re-check the user's steps
 
 Check queue and ready-next facts: latest CI, conflicts, threads, owner updates and newer source replies.
-Check every relied-on screenshot is attached to the item and placed in the step text. Attach missing figures when available.
-
-| Verdict | Action |
-| --- | --- |
-| Valid | Record `cockpit step checked ID --as sweep --note "what was checked"`. |
-| Need gone | Close the ordinary need with a reason. Apply finish-step rules to completion asks. |
-| Ready with a stale fact | Record the change and ask the owner to update the same need in place. |
-| Fails readiness | Withdraw it and ask the owner to prepare it. |
-| User snoozed it | Preserve it and request any necessary update. |
+Check every relied-on screenshot is attached to the item and placed in the step text; `cockpit item get` shows both. Attach missing figures when available.
+Give each step a verdict and act on it as [Verdicts](short-runs.md#verdicts) says.
 
 Handed steps belong to their agents. Exclude them from re-checking and ranking.
 Ask an idle owner to finish its hand-off. If that session is gone, inspect the delivered message and latest work.
@@ -241,7 +235,7 @@ Keep release follow-up on an open item, with every relevant PR linked and a wake
 
 ### 6. Rank steps and preserve places
 
-Score ready steps under "Score and reasons". Preserve user controls and update ready steps in place.
+Score ready steps under [Score and reasons](short-runs.md#score-and-reasons). Preserve user controls and update ready steps in place.
 Withdraw only work that is no longer ready. Restore a withdrawn step with its full text and fields.
 
 ### 7. Get the top items ready
@@ -267,7 +261,7 @@ A stopped session's prompt cache has usually expired after an hour, so waking it
 - **Finish without waking** when the work is done or overtaken: its PR merged, the user answered elsewhere, another item covers it, or only the user's step remains. Write the finish step or the user's step yourself, from what the item, its links and the session's transcript show.
 - **Wake** when only that session can move work the user wants soon, with one message stating what remains.
 - **Let it wait** when nothing is lost by later: low priority, or a review or release still pending. Revisit it next run or when its wait resolves.
-- **When the state has a `hub`, read the tightness** of the session's provider in `.hub.tightness`. While it is `tight`, wake only work the user is waiting on now or work due before the next reset; the rest waits. While it is `room`, also bring forward work that waited.
+- **When the board ends with a Model hub section, read the tightness** of the session's provider there. While it is `tight`, wake only work the user is waiting on now or work due before the next reset; the rest waits. While it is `room`, also bring forward work that waited.
 - **Spread large wakes**, such as after a reboot or a sign-in: urgent work first, a few sessions per run, the rest in later runs.
 - **Ask the user** only when a large wake has unclear value, such as many long sessions while the allowance runs low. Put one decision step naming the sessions, the reason and the expected cost.
 
@@ -279,9 +273,19 @@ For planned rest, require agent `until` and `why`, plus `by_user` when appropria
 If a recent wake stalled again, read the last message and act on the blocker yourself.
 Replace a gone session in its checkout. Bring low-priority stalled work forward while the queue is low.
 
+#### Busy without progress
+
+Read the quiet-busy sessions every sweep, which `cockpit sweep board` and `cockpit get` list: live sessions that count as busy only through background work they list (`busy_with`) and have not changed for an hour or more. They can keep their items in Busy.
+Check each in this run, one listed task at a time. The process tree is one piece of evidence: list it with `ps -A -o pid,ppid,etime,args` and follow the children of the session's pid.
+A connector task or a scheduled wakeup runs outside that tree, so read the session's recent transcript for what each task was meant to do.
+Work that still makes progress, such as a build or test run writing output, or a wait for something that can still arrive, keeps running. So does work you cannot judge.
+For a task confirmed finished or stuck, such as a command with no process left or a wait loop that can never end (`pgrep -f` matching its own command line), send the session one message.
+Name that task and what you found, and ask it to stop only that task with TaskStop, then finish its turn or record its next move.
+Close the session with `cockpit session close` only when its task is done and every task it still lists can safely end. Kill a process yourself only with the user's approval.
+
 #### Work no one moves
 
-`cockpit get` lists open work no one has the next move on beyond untriaged to-dos, such as an agent's note left with no session, wait or step.
+`cockpit sweep board` and `cockpit get` list open work no one has the next move on beyond untriaged to-dos, such as an agent's note left with no session, wait or step.
 Give each a next move in this run, as for an untriaged item: ask its session or start one in the project's checkout when agent work can move it.
 Put the step only the user can take, or the finish step when the work is done.
 This work and stalled work fill the page's Stuck heading; an item still there after a sweep was missed.
@@ -351,7 +355,7 @@ Mark handled feedback read with `cockpit feedback --mark-read sweep --ids ID,ID`
 
 Fill runs when the user views a queue with at most one ordinary step and nothing ready next.
 Use a requested full sweep instead when one is due. Aim to finish in a few minutes.
-Start and finish a registered sweep. Read state, goals and Inbox settings; wake stalled owners first.
+Start and finish a registered sweep. Read state as step 2 says, starting from `cockpit sweep board`, then goals and Inbox settings; wake stalled owners first.
 Upgrade existing quick steps first, then check available assigned PRs, reviews, tickets, replies, withdrawn steps and idle work.
 Ask long-running sessions for useful early looks. Prepare one to three concrete short actions, still meeting readiness for their ask.
 
@@ -366,81 +370,6 @@ State the goal, work done, result, user's action and follow-through. Offer that 
 The user can also reply with questions. Score suggestions below every step something already waits on.
 Finish with `Fill:` and source yields, owners asked and `prepared: N`. Cockpit manages later fills; finish without a polling loop.
 
-## Check
+## Check, pause and reorder
 
-A check names the top one or two steps. Check only those; leave sweep registration, collection and ranking for sweeps.
-Read `.queue` and each item. Verify CI, conflicts, threads, owner updates, newer replies, body, ask, draft and inline screenshots.
-Use the verdicts in sweep step three. A finish step closes by the user's press; rewrite or withdraw when it no longer holds.
-Preserve user snoozes and edits. If ranking needs attention, use `cockpit sweep request --as check --reason "what changed"`.
-Using `check` lets the request wake the sweeper. End with one line per step: verdict and evidence checked.
-
-## Pause
-
-After two inactive hours, Pause checks the named top steps once. Cockpit manages stopping and restarting sweeps.
-User messages, hand-offs, to-dos, goals, feedback, Update and Restart can resume them.
-Choose the quickest step that will stay valid while the user is away, preferably finishable in a minute or two.
-Use a prepared decision, own-PR merge, to-do or personal review. Pass over moving CI, active reviews and threads.
-Among quick stable steps choose the highest score; otherwise choose the highest stable step. Keep the queue if none will hold.
-Raise that step's score above others, leaving quick finish steps above it when appropriate.
-Use reasons "quick to start with" and "stays valid while you are away".
-If needed, yield the lowest unprotected queue place so the highest ready-next step enters. Respect user controls and timers.
-End with what is first, its duration and why it will hold. Leave polling to Cockpit.
-
-## Reorder
-
-A reorder rescores existing queue and ready-next work within two minutes. Collection, live checks and owner requests await the next sweep.
-Run `cockpit sweep start --as sweep --reorder`, then read state, goals and Inbox settings.
-Rescore from existing item and step text. Put only item identifier, need, score and reasons for changed scores.
-When the user is still away, keep a quick stable step first under Pause. Sweeps remain paused.
-Finish with `cockpit sweep finish ID --as sweep --summary "Reorder: what moved; what is first"`.
-
-## Score and reasons
-
-Score is a zero-to-100 judgment of attention deserved now. Only the sweeper sets score and reasons.
-New steps start at 50. Cockpit adds no special points.
-When a run scores all ready steps, first sort them into one list by which the user should do first, using the factors below.
-Give scores in the order the steps should come, with a wider gap where the choice is clearer.
-When a run scores only new steps, give each a score that fits between the scored steps around it.
-Cockpit puts a step whose `expires_at` is still ahead first in the queue and keeps it there; score it as you would with no time.
-User-taken steps follow, newest take first. Other steps follow score, ties favoring older steps.
-The strongest ready-next fills a place. When a sweep that rescored the queue finishes without an error, any higher score displaces an unprotected step;
-a fill, a failed sweep, or a step put or returned between sweeps, needs more than ten points above it.
-Returned answers compete by score. Early looks yield to ordinary waiting steps regardless of score.
-
-The user's Inbox factors replace the usual factors below. Weigh every factor that applies, by its place in their list:
-a higher factor counts clearly more than a lower one, and lower factors outweigh it only when several add up to a clear case.
-Removed defaults stay removed. The usual factors, for a user who set none, are:
-
-- Urgency: deadlines, serious failures and someone blocked on the user.
-- Someone waits: quick Add answers, returned replies, prepared questions and promised results. Bring quick answers forward promptly.
-- Morning briefing: judge the day's prepared briefing with other work; its starting score is only a starting point.
-- Quick to finish: one-press answers, merges and finish steps. Longer work gains weight when already underway.
-- User priorities: work serving a goal that holds now gains the most for the top goal, less for later ones.
-  Work outside every goal holding now gains nothing here, also when it serves a goal for other hours.
-  Work serves a goal when the goal's words cover what the work is, whatever project or goal link it carries.
-- Close to done and fresh in mind: recent user effort and the last action before shipping or closure.
-- Not forgotten: older valid work can rise enough to remain visible.
-
-**Warm cache.** Each step in `cockpit get --json` carries `cache`, the prompt cache of the session that gets its answer:
-`tokens` it holds, `minutes_left` until it expires, `warm_until`, and `cold_usd`, what answering after it expires costs over answering before.
-For a Codex session the lifetime is an estimate and `cold_usd` is null; judge by `tokens`.
-Count the cache factor for a step when its cache is warm and a higher place makes it likely the user answers before `warm_until`;
-count it more the larger `cold_usd` or `tokens` is.
-Compare the minutes left with the time the steps that would stand above it are likely to take the user, going by their sizes.
-Name the time in the reason, in the user's zone, such as "cache warm until 14:20, saves $0.50",
-and score the step without the factor once `warm_until` has passed.
-
-**Snoozes and stalled time.** Each step also carries `effort`, about its whole task:
-`snoozes`, how often the user snoozed its steps (a snooze taken back with Undo is left out), and `last_snoozed_at`;
-`user_minutes`, the user's timer minutes on it; `progress`, its latest estimate; and `minutes_since_progress`,
-the user's minutes since that estimate last rose, or all their minutes when it never rose.
-`cockpit get` prints it under the step when the user snoozed or timed it.
-Weigh these as the user's Inbox factors say, and name them in a reason when they decide a score, such as "snoozed 4 times".
-
-Weigh consequences, due dates within two days and assigned work. Keep nearby top scores at least a few points apart.
-When a better task outranks work the user is doing, score it clearly higher and explain the proposed switch in its first reason.
-Let the user choose Reorder or Take it. Preserve their current place and timer.
-Owners set size and progress. Fill only missing estimates on queued or ready-next steps, counting the user's time alone.
-Use up to four reasons of at most 60 characters, naming the actual deciding factors. When a goal lifts a step, or a goal for other hours holds it back, say which goal.
-Examples: "question for you", "assigned to you", "last action before completion" and "unblocks a teammate".
-Prepare the user's action on assigned work. Offer reassignment only when they cannot act, with the ownership and consequence clear.
+These short runs, and the scores every run gives, are in [Short sweeper runs](short-runs.md).

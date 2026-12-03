@@ -63,6 +63,8 @@ def serve(work: Path) -> None:
     (work / "spec-template").mkdir()
     make_spec_template(work / "spec-template")
     fixture = world.__wrapped__(work, migrated_db.__wrapped__(TempFolders(work)), work / "spec-template", app_parts)
+    # The first-use team question would sit on top of every screenshot, as in serve_slow.py.
+    fixture.client.put("/api/team", json={"team": ""}, headers=fixture.user()).raise_for_status()
     for at, title in enumerate(("Alpha list reminders", "Beta CSV export", "Gamma list sharing")):
         key = f"note:keyboard-{at}"
         # Alpha's summary holds a to-do's second ask, which the switcher finds on the item and its session.

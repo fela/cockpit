@@ -135,6 +135,26 @@ def test_a_message_resumes_a_removed_session_with_its_options(world: World, tmp_
     assert cwd == tmp_path
 
 
+def test_removal_records_read_across_the_release_that_dropped_intent(world: World, tmp_path: Path) -> None:
+    """Session lost its `intent` field: a record the release before wrote still lists, and a new record still
+    carries an empty one, so that release reads it after a rollback."""
+    session = _finished(world, tmp_path)
+    old = sessions.fields(session) | {"intent": "Review PR 10 and merge it", "session_id": SESSION_B}
+    conn = db.connect(world.db_path)
+    try:
+        with db.transaction(conn):
+            removals.ask(conn, session, FLAGS, None)
+            conn.execute(
+                "INSERT INTO session_removals (session_id, session, flags, worktree, asked_at) VALUES (?, ?, ?, NULL, ?)",
+                (SESSION_B, json.dumps(old), json.dumps(FLAGS), db.now_iso()),
+            )
+    finally:
+        conn.close()
+    assert {record.session_id for record in removals.listed(world.db_path)} == {SESSION_A, SESSION_B}
+    written = next(json.loads(row["session"]) for row in _rows(world) if row["session_id"] == SESSION_A)
+    assert written["intent"] == ""
+
+
 def test_a_removal_whose_answer_was_lost_still_lists(world: World, tmp_path: Path) -> None:
     session = _finished(world, tmp_path)
     conn = db.connect(world.db_path)
@@ -146,6 +166,21 @@ def test_a_removal_whose_answer_was_lost_still_lists(world: World, tmp_path: Pat
     [record] = removals.listed(world.db_path)
     assert record.session_id == SESSION_A and record.removed_at
     assert sessions.with_removed([], [record], {}) == [record]
+
+
+def test_a_removal_record_leaves_out_the_commands(world: World, tmp_path: Path) -> None:
+    # The release before `Session.commands` reads the record with Session(**record), which a `commands` key breaks.
+    command = {"command": "bash serve.sh", "started_at": "2026-12-01T00:00:00Z"}
+    session = replace(_finished(world, tmp_path), commands=[command])
+    conn = db.connect(world.db_path)
+    try:
+        with db.transaction(conn):
+            removals.ask(conn, session, FLAGS, None)
+    finally:
+        conn.close()
+    [row] = _rows(world)
+    assert "commands" not in json.loads(row["session"])
+    assert "commands" not in sessions.as_dict(session)
 
 
 def test_the_removal_record_wins_over_an_older_copy_on_another_account_and_follows_a_move(

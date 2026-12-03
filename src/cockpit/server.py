@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import signal
 import sys
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import FrameType
@@ -48,6 +50,7 @@ from cockpit import (
     resets,
     resources,
     schedules,
+    secret_files,
     server_logs,
     sessions,
     sidechat,
@@ -65,23 +68,35 @@ from cockpit.config import user_name
 
 log = logging.getLogger(__name__)
 
-BACKUP_INTERVAL_SECONDS = 24 * 60 * 60
+BACKUP_CHECK_SECONDS = 60 * 60
 ACTIVITY_FOLD_SECONDS = 60 * 60
 REQUEST_LIMIT = 128
+# After the wait for deliveries (delivery.DRAIN_SECONDS), how long uvicorn waits for requests still open before it
+# cuts them off, such as one whose delivery started late in that wait. Both fit in systemd's 90 s stop timeout.
+STOP_GRACE_SECONDS = 5
 
 
 def backup_once() -> None:
-    today = datetime.now(UTC).strftime("%Y-%m-%d")
-    conn = db.connect(config.DB_PATH)
-    try:
-        db.backup(conn, config.BACKUP_DIR / f"cockpit-{today}.db")
-    finally:
-        conn.close()
-    cutoff = (datetime.now(UTC) - timedelta(days=config.BACKUP_KEEP_DAYS)).strftime("%Y-%m-%d")
+    """Copy the database once per day; a restart on a day that has its copy leaves it, as each copy rewrites it all."""
+    now = datetime.now(UTC)
+    today = now.strftime("%Y-%m-%d")
+    target = config.BACKUP_DIR / f"cockpit-{today}.db"
+    if not target.exists():
+        # A copy cut off by a restart stays under its .part name, so it never passes for the day's copy.
+        for leftover in config.BACKUP_DIR.glob("cockpit-*.db.part*"):
+            leftover.unlink()
+        part = target.with_name(target.name + ".part")
+        conn = db.connect(config.DB_PATH)
+        try:
+            db.backup(conn, part)
+        finally:
+            conn.close()
+        part.rename(target)
+        log.info("backed up the database for %s", today)
+    oldest_kept = (now - timedelta(days=config.BACKUP_KEEP_DAYS - 1)).strftime("%Y-%m-%d")
     for path in config.BACKUP_DIR.glob("cockpit-*.db"):
-        if path.stem.removeprefix("cockpit-") < cutoff:
+        if path.stem.removeprefix("cockpit-") < oldest_kept:
             path.unlink()
-    log.info("backed up the database for %s", today)
 
 
 def backup_forever() -> None:
@@ -90,7 +105,7 @@ def backup_forever() -> None:
             backup_once()
         except Exception:
             log.exception("database backup failed")
-        time.sleep(BACKUP_INTERVAL_SECONDS)
+        time.sleep(BACKUP_CHECK_SECONDS)
 
 
 def fold_activity_forever() -> None:
@@ -127,14 +142,35 @@ def flush_requests_forever(recorder: request_stats.Recorder) -> None:
 
 class StopNoting(uvicorn.Server):
     """Uvicorn's server, noting on the app and the log capture when a stop began: a page error from the time it stops
-    is the restart's."""
+    is the restart's. It also sets `stopping`, which ends the background polls that start deliveries: a sleeping poll
+    wakes and ends, a round under way finishes, and the stop waits for both before it waits for the deliveries
+    (`drain`, delivery.Deliverer.drain). The server answers requests all through that wait, so the page meets no
+    502s from the proxy, and stops taking them only once it ends (SPEC MSG-5)."""
 
-    def __init__(self, config: uvicorn.Config, app: FastAPI, capture: server_logs.Capture) -> None:
+    def __init__(
+        self, config: uvicorn.Config, app: FastAPI, capture: server_logs.Capture, stopping: threading.Event,
+        drain: Callable[[], None],
+    ) -> None:
         super().__init__(config)
         self.app = app
         self.capture = capture
+        self.stopping = stopping
+        self.drain = drain
+
+    async def main_loop(self) -> None:
+        await super().main_loop()
+        # A second Ctrl-C (force_exit) stops without the wait.
+        waiting = asyncio.ensure_future(asyncio.to_thread(self.drain))
+        counter = 0
+        while not waiting.done() and not self.force_exit:
+            await asyncio.wait({waiting}, timeout=0.1)
+            counter += 1
+            await self.on_tick(counter)  # keeps the Date header current
+        if waiting.done() and waiting.exception() is not None:
+            log.error("waiting for the deliveries under way failed; stopping without it", exc_info=waiting.exception())
 
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        self.stopping.set()
         if self.app.state.stopping_at is None:
             self.app.state.stopping_at = datetime.now(UTC)
             self.capture.stopping_at = self.app.state.stopping_at
@@ -213,7 +249,10 @@ def cut_short(what: str, exc: Exception) -> bool:
 
 
 def wake_sweeper_forever(
-    deliverer: delivery.Deliverer, session_cache: sessions.SessionCache, spend_index: spend.SpendIndex
+    deliverer: delivery.Deliverer,
+    session_cache: sessions.SessionCache,
+    spend_index: spend.SpendIndex,
+    stopping: threading.Event,
 ) -> None:
     """Every poll: close held permission withdrawals; ask for the morning briefing, and the weekly digest when it
     is on, when due (briefing.py); put each session's question to
@@ -228,9 +267,10 @@ def wake_sweeper_forever(
     else wake the sweeper if it is due, else have it check the top of the queue if that is due.
 
     Writes fill the queue themselves; the poll covers startup and a ready-next
-    step whose snooze ended while a place was free. The first poll runs at startup.
+    step whose snooze ended while a place was free. The first poll runs at startup. Polls end once Cockpit
+    begins to stop (`stopping`).
     """
-    while True:
+    while not stopping.is_set():
         try:
             finish_withdrawals()
         except Exception:
@@ -300,6 +340,12 @@ def wake_sweeper_forever(
                     if not cut_short("asking sessions to try calls again that auto mode's checker gave no verdict on", exc):
                         log.exception("asking sessions to try calls again that auto mode's checker gave no verdict on failed")
                 sidechat.expire(conn, datetime.now(UTC))
+                # Reads only the database, so a failed listing holds no wait's end line back.
+                try:
+                    deliverer.end_settled_waits(conn)
+                except Exception as exc:
+                    if not cut_short("ending the wait log of messages that left the queue", exc):
+                        log.exception("ending the wait log of messages that left the queue failed")
                 if not failed:
                     to_send += delivery.waiting_due(conn, listed, datetime.now(UTC))
                     to_send += deliverer.places_due(conn)
@@ -333,36 +379,42 @@ def wake_sweeper_forever(
 
                 exists = sweeper.resumable(conn, found, spend_index.latest_model)
 
+                message_id = None
                 # On its own: a failed lookup here must not keep the messages queued above from going out.
-                try:
-                    # Keep the install's background availability read fresh between launches, also with no page open.
-                    sweeper.provider(conn, datetime.now(UTC))
-                    message_id = sweeper.pause_once(conn, config.setup().checkouts, exists)
-                    purpose = f"a last check before sweeps stop while {user_name()} is away"
-                    if message_id is None and swept is not None and sweeper.paused(conn) is None:
-                        try:
-                            message_id = sweeper.launch(
-                                conn, "cockpit", logins.sweep_text(swept), config.setup().checkouts, exists, "sweep", []
-                            )["id"]
-                            purpose = f"a full sweep once the {swept.session.account} account was signed in again"
-                        except store.Conflict:
-                            message_id = None  # a sweep is under way; the next poll tries again
-                    if message_id is None:
-                        message_id = sweeper.reorder_once(conn, config.setup().checkouts, exists)
-                        purpose = f"rescoring {user_name()}'s queue"
-                    if message_id is None:
-                        message_id = sweeper.wake_once(conn, config.setup().checkouts, exists)
-                        purpose = "waking the sweeper"
-                    if message_id is None:
-                        message_id = sweeper.check_once(conn, config.setup().checkouts, exists)
-                        purpose = "checking the top of the queue"
-                    if message_id is None:
-                        message_id = sweeper.fill_once(conn, config.setup().checkouts, exists)
-                        purpose = f"a quick sweep for work while {user_name()}'s queue is about to run dry"
-                except Exception as exc:
-                    if not cut_short("starting a sweep", exc):
-                        log.exception("starting a sweep failed")
-                    message_id = None
+                # A sweep started once Cockpit began to stop would be cut off and failed at the next start; the
+                # first poll after the restart starts it instead.
+                if not stopping.is_set():
+                    try:
+                        # Keep the install's background availability read fresh between launches, also with no page
+                        # open.
+                        sweeper.provider(conn, datetime.now(UTC))
+                        message_id = sweeper.pause_once(conn, config.setup().checkouts, exists)
+                        purpose = f"a last check before sweeps stop while {user_name()} is away"
+                        if message_id is None and swept is not None and sweeper.paused(conn) is None:
+                            try:
+                                message_id = sweeper.launch(
+                                    conn, "cockpit", logins.sweep_text(swept), config.setup().checkouts, exists,
+                                    "sweep", [],
+                                )["id"]
+                                purpose = f"a full sweep once the {swept.session.account} account was signed in again"
+                            except store.Conflict:
+                                message_id = None  # a sweep is under way; the next poll tries again
+                        if message_id is None:
+                            message_id = sweeper.reorder_once(conn, config.setup().checkouts, exists)
+                            purpose = f"rescoring {user_name()}'s queue"
+                        if message_id is None:
+                            message_id = sweeper.wake_once(conn, config.setup().checkouts, exists)
+                            purpose = "waking the sweeper"
+                        if message_id is None:
+                            message_id = sweeper.check_once(conn, config.setup().checkouts, exists)
+                            purpose = "checking the top of the queue"
+                        if message_id is None:
+                            message_id = sweeper.fill_once(conn, config.setup().checkouts, exists)
+                            purpose = f"a quick sweep for work while {user_name()}'s queue is about to run dry"
+                    except Exception as exc:
+                        if not cut_short("starting a sweep", exc):
+                            log.exception("starting a sweep failed")
+                        message_id = None
             finally:
                 conn.close()
                 # Also when a later part of the poll failed: each list's messages are committed as due, and
@@ -387,7 +439,7 @@ def wake_sweeper_forever(
         except Exception as exc:
             if not cut_short("waking the sweeper", exc):
                 log.exception("waking the sweeper failed")
-        time.sleep(sweeper.WAKE_POLL_SECONDS)
+        stopping.wait(sweeper.WAKE_POLL_SECONDS)
 
 
 def signed_in() -> list[tuple[config.Account, str]]:
@@ -495,22 +547,11 @@ def check_codex_forever(index: codex.CodexIndex, command: str) -> None:
 
 
 def check_pulls_forever() -> None:
-    """Ask GitHub who opened each open item's PR (SPEC VIEW-5) and the state of each PR the open items link to
-    (SPEC NEXT-66), at startup and every github.CHECK_SECONDS."""
-    failed: dict[str, datetime] = {}
+    """Ask GitHub the state of each PR the open items link to (SPEC NEXT-66), at startup and every
+    github.CHECK_SECONDS."""
     failed_states: dict[str, datetime] = {}
     state_backoff = github.StateBackoff()
     while True:
-        try:
-            conn = db.connect(config.DB_PATH)
-            try:
-                recorded = github.check_once(conn, github.ask_github, failed, datetime.now(UTC))
-            finally:
-                conn.close()
-            if recorded:
-                log.info("recorded who opened %s", ", ".join(recorded))
-        except Exception:
-            log.exception("asking GitHub who opened the open items' PRs failed")
         try:
             conn = db.connect(config.DB_PATH)
             try:
@@ -526,9 +567,10 @@ def check_pulls_forever() -> None:
         time.sleep(github.CHECK_SECONDS)
 
 
-def check_schedules_forever(deliverer: delivery.Deliverer) -> None:
-    """Every schedules.CHECK_SECONDS, start the scheduled prompts whose time came (SPEC BG-14)."""
-    while True:
+def check_schedules_forever(deliverer: delivery.Deliverer, stopping: threading.Event) -> None:
+    """Every schedules.CHECK_SECONDS until Cockpit begins to stop, start the scheduled prompts whose time came
+    (SPEC BG-14)."""
+    while not stopping.is_set():
         sent: list[int] = []
         try:
             conn = db.connect(config.DB_PATH)
@@ -545,12 +587,13 @@ def check_schedules_forever(deliverer: delivery.Deliverer) -> None:
                 deliverer.start(f"send-{message_id}", deliverer.send, message_id)
             except Exception:
                 log.exception("starting the delivery of message %s failed", message_id)
-        time.sleep(schedules.CHECK_SECONDS)
+        stopping.wait(schedules.CHECK_SECONDS)
 
 
-def check_wakes_forever(deliverer: delivery.Deliverer) -> None:
-    """Every wakes.CHECK_SECONDS, wake the items whose waits came: their time, or their check (SPEC STATE-8)."""
-    while True:
+def check_wakes_forever(deliverer: delivery.Deliverer, stopping: threading.Event) -> None:
+    """Every wakes.CHECK_SECONDS until Cockpit begins to stop, wake the items whose waits came: their time, or their
+    check (SPEC STATE-8)."""
+    while not stopping.is_set():
         sent: list[int] = []
         try:
             conn = db.connect(config.DB_PATH)
@@ -567,7 +610,7 @@ def check_wakes_forever(deliverer: delivery.Deliverer) -> None:
                 deliverer.start(f"send-{message_id}", deliverer.send, message_id)
             except Exception:
                 log.exception("starting the delivery of message %s failed", message_id)
-        time.sleep(wakes.CHECK_SECONDS)
+        stopping.wait(wakes.CHECK_SECONDS)
 
 
 def explain_forever(session_cache: codex_agent.ProviderSessions) -> None:
@@ -642,8 +685,8 @@ def check_tools_forever() -> None:
         try:
             now = datetime.now(UTC)
             problems = updates.behind(
-                updates.run_npm, updates.fetch_text, updates.CLAUDE_BIN, updates.CLAUDE_SETTINGS,
-                updates.PACKAGE_JSON, now, config.setup().providers,
+                updates.run_command, updates.fetch_text, updates.CLAUDE_BIN, updates.CLAUDE_SETTINGS,
+                config.setup().codex_command, now, config.setup().providers,
             )
             conn = db.connect(config.DB_PATH)
             try:
@@ -729,6 +772,8 @@ def main() -> None:
     # Before anything starts a process, so every session and run it starts belongs to this instance (SPEC SCOPE-7).
     os.environ.update(config.instance_environment())
     config.private_data_dirs()
+    # Secrets an earlier Cockpit, or a hand, stored as plain files (SPEC MSG-15).
+    secret_files.encrypt_plain(config.SECRETS_DIR, config.SECRET_KEY_PATH)
     settings = Settings(
         db_path=config.DB_PATH,
         token=auth.read_or_create_secret(config.TOKEN_PATH),
@@ -753,6 +798,7 @@ def main() -> None:
         attach=setup.attach,
         exchange=auth.exchange_code,
         secrets_dir=config.SECRETS_DIR,
+        secret_key=config.SECRET_KEY_PATH,
         signins_dir=config.SIGNINS_DIR,
         auth_mode=setup.auth_mode,
         local_login_token=auth.read_or_create_secret(config.LOCAL_LOGIN_PATH) if setup.auth_mode == "local" else "",
@@ -791,23 +837,34 @@ def main() -> None:
     view_pool = views.Pool(config.SETUP_PATH, parts.PACKAGE, sessions.PROJECTS_DIR)
     app = create_app(settings, deliverer, session_cache, spend_index, codex_index, parts.installed(), view_pool.read)
     for each in acp.values():
-        each.mark_interrupted()
-    usage_worker = spend_worker.start(spend_index)
+        for message_id in each.mark_interrupted(setup.checkouts):
+            log.warning("a restart cut off a %s turn; continuing it with message %s", each.label, message_id)
+            deliverer.start(f"send-{message_id}", deliverer.send, message_id)
+    usage_worker = spend_worker.start(spend_index, config.DATA_DIR / "claude-use.pickle")
     end_interrupted_runs(deliverer)
+    stopping = threading.Event()
     threading.Thread(target=backup_forever, name="backup", daemon=True).start()
     threading.Thread(target=fold_activity_forever, name="activity-fold", daemon=True).start()
-    threading.Thread(
-        target=wake_sweeper_forever, args=(deliverer, session_cache, spend_index), name="sweeper-wake", daemon=True
-    ).start()
-    threading.Thread(target=check_pulls_forever, name="pull-authors", daemon=True).start()
-    threading.Thread(target=check_wakes_forever, args=(deliverer,), name="wakes", daemon=True).start()
-    threading.Thread(target=check_schedules_forever, args=(deliverer,), name="schedules", daemon=True).start()
+    app.state.polls = [
+        threading.Thread(
+            target=wake_sweeper_forever, args=(deliverer, session_cache, spend_index, stopping), name="sweeper-wake",
+            daemon=True,
+        ),
+        threading.Thread(target=check_wakes_forever, args=(deliverer, stopping), name="wakes", daemon=True),
+        threading.Thread(target=check_schedules_forever, args=(deliverer, stopping), name="schedules", daemon=True),
+    ]
+    for poll in app.state.polls:
+        poll.start()
+    threading.Thread(target=check_pulls_forever, name="pull-states", daemon=True).start()
     if "claude" in setup.providers:
         threading.Thread(target=explain_forever, args=(session_cache,), name="explain-calls", daemon=True).start()
         threading.Thread(target=read_turns_forever, name="item-turns", daemon=True).start()
         threading.Thread(target=history_forever, args=(session_cache,), name="item-history", daemon=True).start()
         threading.Thread(target=resets.refresh_forever, args=(signed_in,), name="banked-resets", daemon=True).start()
-    threading.Thread(target=spend.refresh_codex_forever, args=(codex_index,), name="codex-spend", daemon=True).start()
+    threading.Thread(
+        target=spend.refresh_codex_forever, args=(codex_index, config.DATA_DIR / "codex-use.pickle"), name="codex-spend",
+        daemon=True,
+    ).start()
     threading.Thread(target=check_codex_forever, args=(codex_index, setup.codex_command), name="codex-accounts", daemon=True).start()
     threading.Thread(target=check_tools_forever, name="tool-versions", daemon=True).start()
     threading.Thread(
@@ -823,17 +880,19 @@ def main() -> None:
         app, host=config.LISTEN_HOST, port=setup.port, proxy_headers=False, log_level="info",
         # Sync dependencies open their connections before handlers get a worker thread. Bound the requests too,
         # so a burst gets retryable 503s while the server stays below its 1024-descriptor service limit.
-        limit_concurrency=REQUEST_LIMIT,
+        limit_concurrency=REQUEST_LIMIT, timeout_graceful_shutdown=STOP_GRACE_SECONDS,
     )
     # Building the Config sets up uvicorn's loggers and drops their handlers, so their capture goes on after it.
     # Uvicorn's loggers keep their lines from the root logger, so "uvicorn" needs its own.
     logging.getLogger("uvicorn").addHandler(capture)
 
     def finish() -> None:
-        """Writes the last minute's request counts and the log lines still queued."""
+        """Writes the last minute's request counts, the state builds of the unfinished hour and the log lines still
+        queued."""
         usage_worker.stop()
         view_pool.stop()
         flush_requests(app.state.requests)
+        app.state.state_builds.flush()
         capture_writer.stop()
 
     def finish_on_signal(signum: int, _frame: object) -> None:
@@ -845,7 +904,13 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, finish_on_signal)
     signal.signal(signal.SIGINT, finish_on_signal)
-    server = StopNoting(server_config, app, capture_db)
+
+    def drain() -> None:
+        cut = deliverer.drain(app.state.polls, delivery.DRAIN_SECONDS)
+        if cut:
+            log.error("%d delivery(ies) still ran after %d s; the restart cuts them off", cut, delivery.DRAIN_SECONDS)
+
+    server = StopNoting(server_config, app, capture_db, stopping, drain)
     server.run()
     finish()
     if not server.started:

@@ -247,7 +247,7 @@ def test_the_top_two_steps_are_checked_while_user_looks_and_their_last_check_is_
     world.client.get("/api/state")
     message = check(world, lambda session_id: False)
     assert message is not None and message["author"] == "cockpit"
-    assert "Read /srv/cockpit-test/skills/skills/cockpit/SKILL.md and /srv/cockpit-test/skills/skills/cockpit/references/sweep.md, since they change between sweeps" in message["text"]
+    assert "Read /srv/cockpit-test/skills/skills/cockpit/SKILL.md and /srv/cockpit-test/skills/skills/cockpit/references/short-runs.md, since they change between sweeps" in message["text"]
     assert f'- step {steps[0]["id"]} (place 1): "Step 0", on Fix the thing' in message["text"]
     assert f'- step {steps[1]["id"]} (place 2)' in message["text"] and "Step 2" not in message["text"]
     world.deliverer.send(message["id"])
@@ -735,7 +735,7 @@ def test_sweeps_stop_after_a_last_check_while_user_is_away_and_start_again_when_
     message = pause(world, lambda session_id: False)
     assert message is not None and message["author"] == "cockpit"
     assert message["text"].startswith("Cockpit pause: Sam has done nothing on Cockpit since")
-    assert 'references/sweep.md with a file tool and follow the section "Pause"' in message["text"]
+    assert 'references/short-runs.md with a file tool and follow the section "Pause"' in message["text"]
     assert "make the first place hold a quick step, one Sam finishes in a minute or two" in message["text"]
     assert f'- step {steps[0]["id"]} (place 1): "Step 0", on Fix the thing' in message["text"]
     assert f'- step {steps[1]["id"]} (place 2)' in message["text"] and "Step 2" not in message["text"]
@@ -878,6 +878,7 @@ def test_a_restart_starts_with_a_reorder_and_the_wake_up_follows_with_what_chang
     message = reorder(world)
     assert message is not None
     assert message["text"].startswith("Cockpit reorder: sweeps restarted because Sam pressed Restart on the page.")
+    assert "references/short-runs.md" in message["text"]
     assert 'section "Reorder"' in message["text"] and "--reorder" in message["text"] and "still away" not in message["text"]
     assert reorder(world) is None  # one at a time
 

@@ -103,6 +103,17 @@ def test_sessions_of_both_folders_are_listed_each_with_its_account(
     assert ["-u", "CLAUDE_CONFIG_DIR"] == commands[0][commands[0].index("env") + 1:][:2]
 
 
+def test_listing_an_account_whose_folder_is_missing_fails_without_starting_claude(
+    claude_accounts: tuple[Account, Account], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, work = claude_accounts
+    commands = fake_agents(monkeypatch, {})
+    with pytest.raises(FileNotFoundError, match="work account's folder"):
+        sessions.list_account(work, [])
+    assert commands == []
+    assert not work.folder.exists()
+
+
 @pytest.mark.parametrize("platform", ["darwin", "linux"])
 def test_accounts_without_credentials_files_can_use_the_macos_keychain(claude_accounts, monkeypatch, platform):
     personal, work = claude_accounts
@@ -143,6 +154,18 @@ def test_without_a_signed_in_work_folder_cockpit_runs_on_personal_alone(
     assert [session.account for session in sessions.list_sessions((personal, work), {}, warnings)[0]] == ["personal"]
     assert len(warnings) == 1 and "has no sign-in" in warnings[0]
 
+
+
+def test_a_work_folder_without_a_sign_in_warns_nothing_while_sessions_run_through_an_api_server(
+    claude_accounts: tuple[Account, Account], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    personal, work = claude_accounts
+    work.folder.mkdir(parents=True)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(accounts, "sign_ins_unused", lambda: True)
+    warnings: list[str] = []
+    assert accounts.in_use((personal, work), warnings) == [personal]
+    assert warnings == []
 
 def test_an_account_signed_out_since_the_last_listing_lists_no_sessions(
     claude_accounts: tuple[Account, Account], monkeypatch: pytest.MonkeyPatch
