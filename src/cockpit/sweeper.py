@@ -132,6 +132,7 @@ QUIET_KINDS = (
     "grok.auto_allowed",
     "item.image_added",
     "item.image_removed",
+    "item.cover_set",
     "item.page_added",
     "item.page_updated",
     "item.page_removed",
@@ -770,7 +771,7 @@ def pause_text(conn: sqlite3.Connection, steps: list[dict[str, Any]], away_since
         (
             f"Cockpit pause: {user_name()} has done nothing on Cockpit since {away_since:%H:%M} UTC, so after this"
             f" message Cockpit sends no wake-ups or checks until {user_name()} writes there again or restarts sweeps."
-            f" Read {config.cockpit_skill_folder()}/SKILL.md and {config.cockpit_skill_folder()}/references/sweep.md with a file"
+            f" Read {config.cockpit_skill_folder()}/SKILL.md and {config.cockpit_skill_folder()}/references/short-runs.md with a file"
             ' tool and follow the section "Pause": check these steps at'
             f" the top of {user_name()}'s queue, and make the first place hold a quick step, one {user_name()}"
             f" finishes in a minute or two, that will still be right when {user_name()} comes back: starting with a"
@@ -831,7 +832,7 @@ def reorder_text(why: str, away: bool, now: datetime) -> str:
     name = user_name()
     still_away = f" {name} is still away, so sweeps stay stopped after it." if away else ""
     return (
-        f"Cockpit reorder: {why}.{still_away} Read {config.cockpit_skill_folder()}/references/sweep.md with a file tool,"
+        f"Cockpit reorder: {why}.{still_away} Read {config.cockpit_skill_folder()}/references/short-runs.md with a file tool,"
         f' since it changes between sweeps, and follow the section "Reorder": a short sweep that rescores {name}\'s queue'
         f" and ready next so the order is right now, and does nothing else. It starts with"
         f" `cockpit sweep start --as sweep --reorder`, and its finish summary starts with 'Reorder:'. {user_clock(now)}"
@@ -969,7 +970,7 @@ def check_text(conn: sqlite3.Connection, steps: list[dict[str, Any]], why: str) 
     lines = [
         (
             f"Cockpit check: {why}. Read {config.cockpit_skill_folder()}/SKILL.md and"
-            f" {config.cockpit_skill_folder()}/references/sweep.md, since they change between sweeps,"
+            f" {config.cockpit_skill_folder()}/references/short-runs.md, since they change between sweeps,"
             f" and check whether these steps at the top of {user_name()}'s queue are still valid (section"
             ' "Check"). Check only these; no sweep.'
         ),

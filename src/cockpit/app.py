@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import sqlite3
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -57,6 +58,7 @@ from cockpit import (
     activity,
     auth,
     briefing,
+    build_times,
     checker,
     codex,
     codex_login,
@@ -74,8 +76,10 @@ from cockpit import (
     gemini_usage,
     handovers,
     history,
+    hub,
     inbox_settings,
     logins,
+    loop_watch,
     machine,
     model_capacity,
     page_errors,
@@ -98,6 +102,7 @@ from cockpit import (
     stages,
     state_sync,
     store,
+    sweep_lists,
     sweeper,
     timesheet,
     top_cards,
@@ -244,11 +249,11 @@ FIGURE_SIZE_SCRIPT = (
 
 # Added to a figure's page: a link opens in a new tab, as a link in a step does. In a frame a plain link would load
 # its address inside the frame, which most sites refuse, and the page would be gone from the step or the Pages
-# view. A link within the page (`#below`) still moves within it, without a history entry, so the browser's Back
-# closes a page open over Cockpit (SPEC NEXT-47) in one press. A `#` link that names no spot on the page, such as a
-# screen's address in a page that draws its screens from `#/runs`, or a bare `#` or `#top` Home link, changes the
-# page's address in place, again with no history entry: the page's own `hashchange` handler draws that screen, and
-# the browser scrolls to the top for `#` and `#top`. A download still downloads, and a page's own
+# view. A `#` link (`#below`, a screen's address such as `#/runs` in a page that draws its screens from the address
+# after `#`, a bare `#` or `#top` Home link) changes the page's address in place when it differs, with no history
+# entry, so the browser's Back closes a page open over Cockpit (SPEC NEXT-47) in one press and the page's own
+# `hashchange` handler draws that screen, also when the page has an element of that id. It then moves to the spot the
+# link names, or to the top for `#` and `#top`. A download still downloads, and a page's own
 # script that handles a click first keeps it. A link in an SVG chart (`href` or `xlink:href`) opens too.
 FIGURE_LINK_SCRIPT = (
     "<script>addEventListener('click', (event) => { const link = event.target.closest && event.target.closest('a[*|href]'); "
@@ -257,7 +262,8 @@ FIGURE_LINK_SCRIPT = (
     "if (/^\\s*javascript:/i.test(href)) return; "
     "if (href.startsWith('#')) { event.preventDefault(); let id = href.slice(1); try { id = decodeURIComponent(id); } catch {} "
     "const target = id && (document.getElementById(id) || document.getElementsByName(id)[0]); "
-    "if (target) target.scrollIntoView(); else location.replace(href); return; } "
+    "if (href !== (location.hash || '#')) location.replace(href); "
+    "if (target) target.scrollIntoView(); else if (!id || id.toLowerCase() === 'top') scrollTo(0, 0); return; } "
     "link.setAttribute('target', '_blank'); link.setAttribute('rel', 'noopener'); });</script>"
 )
 
@@ -327,8 +333,10 @@ class Settings:
     # The command the page's terminal link runs to attach to a session, with {session} for its id.
     attach: str
     exchange: Exchange
-    # Where the secrets the user hands sessions go, a file each (secret_files.py, SPEC MSG-15).
+    # Where the secrets the user hands sessions go, a file each, and the key they are encrypted with
+    # (secret_files.py, SPEC MSG-15).
     secrets_dir: Path
+    secret_key: Path
     # The connector sign-ins waiting for the address the user pastes, a file each (connector_signin.py).
     signins_dir: Path
     auth_mode: str = "google"
@@ -348,6 +356,7 @@ Line = Annotated[str, StringConstraints(max_length=300)]
 OptionName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.-]{0,63}$")]
 # Ids of images on the message's task, sent with the words (store.attach_message_images checks them).
 MessageImages = Annotated[list[int], Field(max_length=store.ITEM_IMAGES_MAX)]
+MessageFiles = Annotated[list[int], Field(max_length=store.MESSAGE_FILES_MAX)]
 
 
 class Body(BaseModel):
@@ -468,6 +477,8 @@ class ItemFields(Body):
     recurring: bool | None = None
     # Only the user pins an item (SPEC CONTROL-13); an agent's put with it is refused.
     pinned: bool | None = None
+    # Only the user hides or shows the item's picture (SPEC NEXT-68); an agent's put with it is refused.
+    cover_hidden: bool | None = None
 
     _times = field_validator("pinged_at", "touched_at")(_past_time)
 
@@ -595,6 +606,8 @@ class SnoozeWords(Body):
 class StepActionBody(Body):
     nullable = frozenset({"until", "session_id"})
 
+    item_id: int | None = None  # reopen: the task that owned the step when the user closed it
+    undo_unconfirmed: Annotated[list[int], Field(max_length=store.CLOSES_MAX)] | None = None  # reopen: batch failures
     until: str | None = None  # snooze: required; null wakes the step
     direction: Literal["up", "down"] | None = None  # move: required
     note: Line | None = None  # done or dismiss: why, shown with the step in Finished this week (SPEC VIEW-4, VIEW-20)
@@ -642,8 +655,9 @@ class HandOff(Body):
     nullable = frozenset({"session_id", "new_cwd", "provider", "model", "effort", "account", "speed"})
 
     text: Text
-    # Images on the step's item that go with the words (SPEC MSG-18).
+    # Images and files on the step's item that go with the words (SPEC MSG-18).
     images: MessageImages = []
+    files: MessageFiles = []
     # Both left out: the step's own session.
     session_id: SessionId | None = None
     new_cwd: str | None = None
@@ -695,8 +709,9 @@ class ItemFinish(Body):
     answer: str | None
     # What the user typed in the step's reply box before Task done, sent as their last message; empty for none.
     note: Text
-    # Images on the item that go with the last message (SPEC MSG-18).
+    # Images and files on the item that go with the last message (SPEC MSG-18).
     images: MessageImages = []
+    files: MessageFiles = []
     # Why the user closed the item; empty for complete.
     reason: Annotated[str, StringConstraints(max_length=500)]
     # The step's session as the user's page showed it; null when it showed none.
@@ -914,9 +929,11 @@ class ItemAdd(Body):
 
 
 class ItemAddMore(Body):
-    # More of the user's words for a to-do they added (SPEC CONTROL-18), and the images they put on it with them.
+    # More of the user's words for a to-do they added (SPEC CONTROL-18), and the images and files they put on it
+    # with them. A page queues its sends while offline, so one queued before files came sends none.
     text: Text
     images: MessageImages
+    files: MessageFiles = []
 
 
 class PermissionRule(Body):
@@ -990,8 +1007,9 @@ class Target(Body):
 class MessageIn(Body):
     text: Text
     target: Target
-    # Images the user put on the message's task to go with the words (SPEC MSG-18); agents send none.
+    # Images and files the user put on the message's task to go with the words (SPEC MSG-18); agents send none.
     images: MessageImages = []
+    files: MessageFiles = []
     # An agent's own session, when it sends from one (SPEC MSG-12): the receiver is told how to reply to it.
     from_session: SessionId | None = None
 
@@ -1278,6 +1296,13 @@ class DraftChange(Body):
                 raise ValueError("send the draft as JSON text, or empty for an emptied box") from error
         return value
 
+    @model_validator(mode="after")
+    def _step_words(self) -> DraftChange:
+        # Ranking reads a step's reply box as words (store._with_draft).
+        if self.value and drafts.STEP_KEY.fullmatch(self.key) and not isinstance(json.loads(self.value), str):
+            raise ValueError("a step's reply box holds JSON text of a string")
+        return self
+
 
 RequestId = Annotated[str, StringConstraints(min_length=1, max_length=drafts.REQUEST_CHARS)]
 
@@ -1352,6 +1377,10 @@ def _validation_detail(exc: RequestValidationError) -> str:
     parts = []
     for error in exc.errors():
         where = ".".join(str(part) for part in error["loc"] if part != "body")
+        if error["type"] == "extra_forbidden" and where == "agent_summary":
+            # Agents read agent_summary in the state and send it back; Cockpit fills it from their summary.
+            parts.append("agent_summary: Cockpit sets this field; send summary instead")
+            continue
         parts.append(f"{where}: {error['msg']}" if where else error["msg"])
     return "; ".join(parts)
 
@@ -1400,6 +1429,25 @@ class ActivityClaim(Body):
 class ActivityCategory(Body):
     name: Annotated[str, StringConstraints(min_length=1, max_length=253)]
     category: Literal["work", "neutral", "distraction"]
+
+
+async def _file_body(request: Request) -> AsyncGenerator[Path]:
+    """The body of a file upload, streamed to a private file in the app's files folder; read only after the guard
+    has checked the caller. The route moves it to its own folder there. Reading stops one chunk past the limit,
+    which store refuses."""
+    files_dir = request.app.state.files_dir
+    files_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    handle, name = tempfile.mkstemp(dir=files_dir, prefix=".upload-")
+    upload = Path(name)
+    try:
+        with os.fdopen(handle, "wb") as out:
+            async for chunk in request.stream():
+                out.write(chunk)
+                if out.tell() > store.FILE_MAX_BYTES:
+                    break
+        yield upload
+    finally:
+        upload.unlink(missing_ok=True)
 
 
 async def _image_body(request: Request) -> bytes:
@@ -1464,6 +1512,7 @@ def create_app(
     setup = db.connect(settings.db_path)
     try:
         db.migrate(setup)
+        schedules.fill_zones(setup, config.setup().timezone)
         interrupted = delivery.mark_interrupted(setup)
         if interrupted:
             log.error("%d message(s) were left mid-delivery by a restart and are now marked failed", interrupted)
@@ -1479,22 +1528,31 @@ def create_app(
     connectors = ConnectorGateway(gateway_store.Store(settings.db_path.parent / "connectors"))
 
     @contextlib.asynccontextmanager
-    async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
-        async with connectors.manager.run():
-            yield
-        # Stopping, such as for a deploy's restart: the deliveries under way finish first (SPEC MSG-5). Here, since
-        # uvicorn raises the stop signal again once it has stopped, so nothing after `uvicorn.run` runs.
-        cut = await asyncio.to_thread(deliverer.drain, delivery.DRAIN_SECONDS)
-        if cut:
-            log.error("%d delivery(ies) still ran after %d s; the restart cuts them off", cut, delivery.DRAIN_SECONDS)
+    async def lifespan(started: FastAPI) -> AsyncGenerator[None]:
+        # When the last connection closes, SQLite copies the write-ahead log into the database, waits for the disk and
+        # deletes the log, locking out every other connection meanwhile, which slows writes on a large database. The
+        # warning log's connection stays open only from the first warning.
+        kept_open = db.connect(settings.db_path)
+        try:
+            watcher = asyncio.create_task(loop_watch.watch(5.0))
+            try:
+                async with connectors.manager.run():
+                    yield
+            finally:
+                watcher.cancel()
+        finally:
+            kept_open.close()
 
     app = FastAPI(title="Cockpit", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.db_path = settings.db_path
+    app.state.files_dir = settings.db_path.parent / "files"
     app.state.connector_gateway = connectors
     app.state.requests = request_stats.Recorder()
     # When this process started, and began to stop (server.StopNoting), so a page error from the restart is told apart.
     app.state.started_at = datetime.now(UTC)
     app.state.stopping_at = None
+    # The background polls that start deliveries (server.main), which a stop waits for before the deliveries.
+    app.state.polls = []
     key = settings.cookie_key
     # The page compares this with the version it loaded with and offers Reload when they differ.
     version = build_version(PACKAGE_DIR)
@@ -1576,7 +1634,7 @@ def create_app(
                 return _error(403, "connector gateway accepts direct loopback tunnel requests only")
             if len(request.headers.getlist("authorization")) != 1:
                 return _error(401, "a connector client token is required")
-            client = connectors.store.authenticate(request.headers.get("authorization"))
+            client = await asyncio.to_thread(connectors.store.authenticate, request.headers.get("authorization"))
             if client is None:
                 return _error(401, "a connector client token is required")
             request.state.gateway_client = client
@@ -1950,6 +2008,7 @@ def create_app(
                    *(provider for provider in settings.providers if provider != settings.default_provider)),
         deliver=lambda message_id: deliverer.start(f"send-{message_id}", deliverer.send, message_id),
     )
+    hub.clear_availability_reader(settings.db_path)
     built: list[Part] = [factory(context) for factory in parts]
     for part in built:
         unknown = sorted(set(part.page_tags) - set(PART_PAGES))
@@ -2014,7 +2073,7 @@ def create_app(
     @app.get("/spec")
     @app.get("/skills")
     @app.get("/skills/{name}")
-    @app.get("/skills/{name}/references/{file}")
+    @app.get("/skills/{name}/references/{file:path}")
     @app.get("/writing")
     def spec_page(request: Request) -> HTMLResponse:
         return scoped_page(request, framed_page("spec.html"))
@@ -2219,6 +2278,8 @@ def create_app(
         threading.Thread(target=run, name="page-read", daemon=True).start()
         return future
 
+    state_builds = app.state.state_builds = build_times.Hourly()
+
     @app.get("/api/state")
     def state(request: Request, conn: Conn) -> Response:
         began = previous = time.perf_counter()
@@ -2406,6 +2467,11 @@ def create_app(
             if taken:
                 raise ValueError(f"a part's state fields are already in the state: {', '.join(taken)}")
             result |= fields
+        if request.state.me != "user":
+            # Command lines can hold a private argument or a credential, and an agent's read lands in its transcript;
+            # only the user's page shows them, in Waiting's hover.
+            for item in result["items"]:
+                item["command"] = ""
         since = request.headers.get("x-cockpit-since")
         checkpoint("parts")
         if since or request.headers.get("x-cockpit-sync") == "1":
@@ -2414,8 +2480,9 @@ def create_app(
             response = JSONResponse(result)
         checkpoint("encode")
         elapsed = round((time.perf_counter() - began) * 1000)
-        if elapsed >= 500:
+        if elapsed >= build_times.SLOW_MS:
             log.warning("slow state build: %s ms; phases %s", elapsed, timings)
+        state_builds.add(elapsed, timings)
         return response
 
     @app.get("/api/items")
@@ -2432,7 +2499,7 @@ def create_app(
         fields = body.model_dump(exclude_unset=True)
         store.check_agent_title(fields, request.state.actor)
         store.check_agent_waiting(fields, request.state.actor)
-        stored = conn.execute("SELECT id, key, title, compared_on FROM items WHERE key = ?", (fields["key"],)).fetchone()
+        stored = conn.execute("SELECT id, key, title, compared_on, merged_into FROM items WHERE key = ?", (fields["key"],)).fetchone()
         # A run's item lets its session close it without a finish step (SPEC CONTROL-33), so only the scheduler
         # makes one; an item made here under a run's future key would become that run's.
         if stored is None and fields["key"].startswith(store.SCHEDULE_RUN_KEY):
@@ -2452,7 +2519,7 @@ def create_app(
         fields = body.model_dump(exclude_unset=True)
         store.check_agent_title(fields, request.state.actor)
         store.check_agent_waiting(fields, request.state.actor)
-        stored = conn.execute("SELECT id, key, title, compared_on FROM items WHERE id = ?", (item_id,)).fetchone()
+        stored = conn.execute("SELECT id, key, title, compared_on, merged_into FROM items WHERE id = ?", (item_id,)).fetchone()
         store.refuse_long_stored_title(stored, fields, request.state.actor)
         return store.patch_item(conn, item_id, fields, request.state.actor)
 
@@ -2481,7 +2548,7 @@ def create_app(
     @app.post("/api/items/{item_id}/add-more", dependencies=[Depends(user_only)])
     def add_more(item_id: int, body: ItemAddMore, background: BackgroundTasks, conn: Conn) -> dict[str, Any]:
         try:
-            added = store.add_more(conn, item_id, body.text, body.images, settings.checkouts_dir)
+            added = store.add_more(conn, item_id, body.text, body.images, body.files, settings.checkouts_dir)
         except store.Conflict:
             first = conn.execute(
                 "SELECT new_cwd FROM messages WHERE item_id = ? AND author = 'user' AND new_cwd IS NOT NULL"
@@ -2489,7 +2556,7 @@ def create_app(
             if first is None:
                 raise
             deliverer.wait_for_start(first[0])
-            added = store.add_more(conn, item_id, body.text, body.images, settings.checkouts_dir)
+            added = store.add_more(conn, item_id, body.text, body.images, body.files, settings.checkouts_dir)
         message = added["message"]
         if message is not None and not message.get("joined"):
             background.add_task(deliverer.send, message["id"])
@@ -2503,6 +2570,15 @@ def create_app(
     ) -> dict[str, Any]:
         return store.add_item_image(
             conn, item_id, request.headers.get("content-type", ""), content, request.state.actor
+        )
+
+    # A file of any kind for a message (SPEC MSG-18); its name is the file's name on the user's machine.
+    @app.post("/api/items/{item_id}/files")
+    def add_item_file(
+        item_id: int, name: str, request: Request, upload: Annotated[Path, Depends(_file_body)], conn: Conn
+    ) -> dict[str, Any]:
+        return store.add_item_file(
+            conn, item_id, name, request.headers.get("content-type", ""), upload, upload.parent, request.state.actor
         )
 
     @app.get("/item-images/{image_id}")
@@ -2519,6 +2595,11 @@ def create_app(
     @app.delete("/api/item-images/{image_id}")
     def remove_item_image(image_id: int, request: Request, conn: Conn) -> dict[str, Any]:
         return store.remove_item_image(conn, image_id, request.state.actor)
+
+    # The image becomes its item's picture, across the top of the item's cards (SPEC NEXT-68).
+    @app.post("/api/item-images/{image_id}/cover")
+    def set_item_cover(image_id: int, request: Request, conn: Conn) -> dict[str, Any]:
+        return store.set_item_cover(conn, image_id, request.state.actor)
 
     # A session sees that a page is public, never its link, so a session can't pass the link on. The token leaves only
     # inside the link, for the user, who asks for it with `link`.
@@ -2782,7 +2863,7 @@ def create_app(
         # One transaction, so a hand-off cannot land between the check and the put.
         with db.transaction(conn):
             actor = request.state.actor
-            stored = conn.execute("SELECT id, key, title, compared_on FROM items WHERE id = ?", (fields["item_id"],)).fetchone()
+            stored = conn.execute("SELECT id, key, title, compared_on, merged_into FROM items WHERE id = ?", (fields["item_id"],)).fetchone()
             store.refuse_long_stored_title(stored, {}, actor)
             store.refuse_answer_elsewhere(conn, fields, actor)
             store.refuse_second_card(conn, fields, actor)
@@ -2804,7 +2885,9 @@ def create_app(
         sweeper.resume(conn, "handed off a step")
         target = {"session_id": body.session_id, "new_cwd": body.new_cwd, "provider": body.provider,
                   "model": body.model, "effort": body.effort, "account": body.account, "speed": body.speed}
-        return store.hand_off_step(conn, step_id, body.text, target, body.images, settings.checkouts_dir)
+        return store.hand_off_step(
+            conn, step_id, body.text, target, body.images, body.files, settings.checkouts_dir
+        )
 
     # A secret for the step's session (SPEC MSG-15): its value goes to a file of its own, and the step goes to the
     # session with a message that says only where the file is. It goes at once: Take back could not unwrite the file.
@@ -2815,8 +2898,9 @@ def create_app(
                   "model": body.model, "effort": body.effort, "account": body.account, "speed": body.speed}
         # The value is written before the hand-off and takes the secret's name inside its transaction: a write that
         # fails leaves no message, and a hand-off or commit that fails leaves the secret of that name as it was.
-        with secret_files.staged(settings.secrets_dir, body.name, body.value) as secret, db.transaction(conn):
-            message = store.hand_off(conn, step_id, "user", secret_files.message(body.name, secret.path, body.text),
+        with (secret_files.staged(settings.secrets_dir, settings.secret_key, body.name, body.value) as secret,
+              db.transaction(conn)):
+            message = store.hand_off(conn, step_id, "user", secret_files.message(body.name, body.text),
                                      target, settings.checkouts_dir, "hand_off")
             store.reopen_for_message(conn, message["item_id"])
             secret.publish()
@@ -2964,7 +3048,7 @@ def create_app(
                     with db.transaction(conn):
                         finishing = store.finish_step_for(conn, item_id, whys[item_id], step["prepared_by"])
                         seen = store.target_session(conn, item_id, finishing)
-                        finish(conn, item_id, finishing, "complete", None, "", [], whys[item_id], seen, background)
+                        finish(conn, item_id, finishing, "complete", None, "", [], [], whys[item_id], seen, background)
                 except (store.Conflict, store.Invalid, store.NotFound) as error:
                     refused.append({"item_id": item_id, "error": str(error)})
                 else:
@@ -2973,7 +3057,7 @@ def create_app(
                 # The own task's finish closes the step and tells its session (`finish_text`), and its reopen is
                 # the Undo; each listed task's session heard of its own close.
                 seen = store.target_session(conn, step["item_id"], step_id)
-                finish(conn, step["item_id"], step_id, "complete", None, "", [], "", seen, background)
+                finish(conn, step["item_id"], step_id, "complete", None, "", [], [], "", seen, background)
                 finished.append(step["item_id"])
                 step = store.get_step(conn, step_id)
             elif finished:
@@ -2993,19 +3077,38 @@ def create_app(
     @app.post("/api/steps/{step_id}/{action}")
     def act_on_step(
         step_id: int, action: str, body: StepActionBody, request: Request, background: BackgroundTasks, conn: Conn
-    ) -> dict[str, Any]:
+    ) -> Any:
         fields = body.model_dump(exclude_unset=True)
         seen = fields.pop("session_id", None)
         fields.pop("words", None)
+        fields.pop("undo_unconfirmed", None)
+        if body.undo_unconfirmed is not None and (action != "reopen" or request.state.actor != "user" or body.item_id is None):
+            raise store.Invalid("undo_unconfirmed goes only with the user's batch Undo, with the step's item_id")
         if body.words is not None and (action != "snooze" or body.until is None or request.state.actor != "user"):
             raise store.Invalid("words come only with the user's snooze to a stand-in time")
         user_done = action == "done" and request.state.actor == "user"
         session_id = None
         # One transaction: Done resolves the step's session, refuses when it is no longer the one the page showed,
-        # and closes the step, so a put that moves the step to another session goes before or after all three.
+        # and closes the step. Undo reopens the step in the same transaction that updates its notices.
         with db.transaction(conn):
+            current = store.get_step(conn, step_id) if user_done or action == "reopen" else None
+            if body.undo_unconfirmed is not None:
+                assert current is not None
+                listed = current["closes"]
+                if not listed or not set(body.undo_unconfirmed) <= {entry["item_id"] for entry in listed}:
+                    raise store.Invalid("batch Undo can report only tasks on the step's list")
+                if current["status"] == "done" and current["item_id"] != body.item_id:
+                    # The task holding the list merged after the close, and the page has reopened the listed
+                    # tasks: the card stays closed on its new task, and the list's session hears that.
+                    undone = store.undo_closed_tasks(
+                        conn, step_id, current["closed_at"], body.undo_unconfirmed, current["item_id"],
+                        settings.checkouts_dir,
+                    )
+                    if undone is not None:
+                        background.add_task(deliverer.send, undone["id"])
+                    return _error(409, f"step {step_id} moved from item {body.item_id} to item {current['item_id']}")
             if user_done:
-                current = store.get_step(conn, step_id)
+                assert current is not None
                 session_id = store.target_session(conn, current["item_id"], step_id)
                 if "session_id" in body.model_fields_set and not store.is_read(current):
                     store.check_seen_target(step_id, session_id, seen)
@@ -3015,19 +3118,41 @@ def create_app(
                     snooze_by_words(conn, f"step:{step_id}", body.words, step["snoozed_until"], background)
                 else:
                     store.forget_snooze_read(conn, f"step:{step_id}", datetime.now(UTC))
+            if action == "reopen":
+                assert current is not None
+                message = store.cancel_archive(conn, step_id, settings.checkouts_dir)
+                if message is not None:
+                    background.add_task(deliverer.send, message["id"])
+                if current["status"] == "done" and current["closes"]:
+                    undone = store.undo_closed_tasks(
+                        conn, step_id, current["closed_at"], body.undo_unconfirmed, None, settings.checkouts_dir,
+                    )
+                    if undone is not None:
+                        background.add_task(deliverer.send, undone["id"])
         # Done on a result to read (need `read:…`, VIEW-16) closes only that step: the item's work goes on.
         if user_done and not store.is_read(step):
             step["session_end"] = archive_after_done(conn, step, session_id, background)
-        if action == "reopen":
-            message = store.cancel_archive(conn, step_id, settings.checkouts_dir)
-            if message is not None:
-                background.add_task(deliverer.send, message["id"])
-            if step["closes"] and request.state.actor == "user":
-                with db.transaction(conn):
-                    undone = store.undo_closed_tasks(conn, step_id, settings.checkouts_dir)
-                if undone is not None:
-                    background.add_task(deliverer.send, undone["id"])
         return step
+
+    # Task done and Archive take a running Claude session from the last Claude listing: a fresh lookup lists every
+    # account, which can be slow. They need only its name and whether its process runs. A
+    # session the listing shows stopped may have been resumed since, outside Cockpit too, and Archive closes a
+    # stopped one without its closing message, so the fresh lookup answers for it, as it does when the session is
+    # missing, an account's listing failed, or its listed process has ended. Moves and closes invalidate the listing.
+    claude_cache = session_cache.claude if isinstance(session_cache, ProviderSessions) else session_cache
+
+    def finishing_session(session_id: str) -> Session | None:
+        if claude_cache is None:
+            return deliverer.lookup(session_id)
+        listing = claude_cache.snapshot(wait=False)
+        session = next((each for each in listing.sessions if each.session_id == session_id), None)
+        if session is None or session.pid is None or listing.failed:
+            return deliverer.lookup(session_id)
+        try:
+            os.kill(session.pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return deliverer.lookup(session_id)
+        return session
 
     # The user's Archive (SPEC SESSION-4). While the step's session, the one its card names, has other open
     # steps, it closes only the step. On its last open step it also archives the session: Cockpit tells it
@@ -3036,7 +3161,7 @@ def create_app(
     def archive_after_done(
         conn: sqlite3.Connection, step: dict[str, Any], session_id: str | None, background: BackgroundTasks
     ) -> dict[str, Any] | None:
-        session = deliverer.lookup(session_id) if session_id else None
+        session = finishing_session(session_id) if session_id else None
         if (session is None or session.name in store.SWEEP_SESSION_NAMES
                 or installed_parts.is_standing(session.session_id)):
             return None
@@ -3059,17 +3184,18 @@ def create_app(
     # user's message and waits for Take back like a hand-off; the page releases it. Undo is the reopen route.
     def finish(
         conn: sqlite3.Connection, item_id: int, step_id: int, how: str, answer: str | None, note: str,
-        images: list[int], reason: str, seen_session: str | None, background: BackgroundTasks,
+        images: list[int], files: list[int], reason: str, seen_session: str | None, background: BackgroundTasks,
     ) -> dict[str, Any]:
         session_id = store.target_session(conn, item_id, step_id)
         store.check_seen_target(step_id, session_id, seen_session)
-        session = deliverer.lookup(session_id) if session_id else None
+        session = finishing_session(session_id) if session_id else None
         if session is not None and (
             session.name in store.SWEEP_SESSION_NAMES or installed_parts.is_standing(session.session_id)
         ):
             session = None
         finished = store.finish_item(
-            conn, item_id, step_id, how, answer, note, images, reason, seen_session, session, settings.checkouts_dir,
+            conn, item_id, step_id, how, answer, note, images, files, reason, seen_session, session,
+            settings.checkouts_dir,
         )
         if finished["send"] is not None:
             background.add_task(deliverer.send, finished["send"]["id"])
@@ -3080,8 +3206,8 @@ def create_app(
     def finish_item(item_id: int, body: ItemFinish, background: BackgroundTasks, conn: Conn) -> dict[str, Any]:
         sweeper.resume(conn, "completed an item" if body.how == "complete" else "closed an item")
         return finish(
-            conn, item_id, body.step_id, body.how, body.answer, body.note, body.images, body.reason, body.session_id,
-            background,
+            conn, item_id, body.step_id, body.how, body.answer, body.note, body.images, body.files, body.reason,
+            body.session_id, background,
         )
 
     # Reopen on a finished task (SPEC CONTROL-34), with "reopen" in the setup's features: back to Busy as a message
@@ -3258,9 +3384,15 @@ def create_app(
         if body.from_session is not None and request.state.me == "user":
             raise store.Invalid("from_session is for an agent's message; the user's messages come from the page")
         # An agent types the session id, and a mistyped one would only fail on delivery, as a failed message on the
-        # user's page (SPEC MSG-5). The page offers only sessions that exist.
+        # user's page (SPEC MSG-5). The page offers only sessions that exist. The kept Claude listing answers for a
+        # session it shows, without waiting for the Codex worker; `has_session` checks a Codex thread in the database
+        # and waits for a fresh listing of every Claude account only for an id neither knows.
         session_id = body.target.session_id
-        if request.state.me != "user" and session_id is not None and not deliverer.has_session(session_id):
+        if (
+            request.state.me != "user" and session_id is not None
+            and (claude_cache is None or all(each.session_id != session_id for each in claude_cache.get()))
+            and not deliverer.has_session(session_id)
+        ):
             alike = sorted({each.session_id for each in session_cache.get() if each.session_id[:8] == session_id[:8]})
             hint = f"; did you mean {' or '.join(alike)}?" if alike else "."
             raise store.Invalid(
@@ -3273,6 +3405,7 @@ def create_app(
             if body.from_session is not None:
                 message = store.mark_sender(conn, message["id"], body.from_session)
             message = store.attach_message_images(conn, message, body.images)
+            message = store.attach_message_files(conn, message, body.files)
             if request.state.me == "user" and message["item_id"] is not None:
                 store.reopen_for_message(conn, message["item_id"])
         background.add_task(deliverer.send, message["id"])
@@ -3737,6 +3870,50 @@ def create_app(
     def sweep_start(body: SweepStart, request: Request, conn: Conn) -> dict[str, Any]:
         return store.start_sweep(conn, request.state.actor, body.reorder)
 
+    @app.get("/api/sweeps/board")
+    def sweep_board(conn: Conn) -> dict[str, Any]:
+        now = datetime.now(UTC)
+        listing = session_cache.snapshot(wait=False)
+        dialogs = store.open_dialogs(listing.sessions)
+        warnings = listing.warnings + schedules.warnings(conn)
+        pending = page_read(settings.db_path, "agent", listing.sessions, warnings, settings.checkouts_dir, set())
+        requests = blocked_lists(conn, now, dialogs)["permission_requests"]
+        board = store.sweep_board(conn, now)
+        page = pending.result().state
+        shown = set(dialog_waiters(
+            conn, now, dialogs, [session["session_id"] for session in page["waiting_sessions"]], requests,
+        ))
+        page = page | {
+            "waiting_sessions": [session for session in page["waiting_sessions"] if session["session_id"] in shown],
+        }
+        hub = next((fields["hub"] for fields in (part.state(now, False) for part in built) if "hub" in fields), None)
+        # The CLI picks the lists again from the board's part at the board's clock, with the board's own snoozes, so
+        # it prints every row the server sent.
+        return board | sweep_lists.board_part(page | {"snoozed": board["snoozed"]}, now) | {
+            "now": now.isoformat(),
+            # The usage the sweep weighs wakes and new sessions by (sweep procedure), without the accounts' names.
+            # Before the hub's first read lists the accounts they are None, and so is the tightness until it is
+            # worked out. A failed read keeps the last read's accounts, with its error and when that read was.
+            "hub": None if hub is None else {
+                "error": hub["error"], "read_at": hub["read_at"],
+                "tightness": hub["tightness"],
+                "accounts": None if hub["accounts"] is None else [
+                    {
+                        "provider": account["provider"], "state": account["state"],
+                        "week": None if account["week"] is None else {
+                            key: account["week"][key] for key in ("pace", "used", "elapsed", "resets_at")
+                        },
+                    }
+                    for account in hub["accounts"]
+                ],
+            },
+            "warnings": warnings + board["warnings"],
+            "permission_requests": [
+                {key: request[key] for key in ("id", "session_id", "kind", "count", "summary", "proposed_sentence")}
+                for request in requests
+            ],
+        }
+
     @app.post("/api/sweeps/finish")
     def sweep_finish(body: SweepFinish, request: Request, conn: Conn) -> dict[str, Any]:
         return store.finish_sweep(conn, body.sweep_id, body.summary, body.error, request.state.actor)
@@ -3808,7 +3985,7 @@ def create_app(
         return spec.edit_all(doc, body.version, body.text, request.state.actor)
 
     # The user's skills (SPEC SKILLS-1) live in the configured skills repository and branch: each its SKILL.md and
-    # the Markdown files in its references/ folder.
+    # the Markdown files in its references/ folder and the folders below it.
     @app.get("/api/skills")
     def get_skills(conn: Conn) -> dict[str, Any]:
         # A comment on a reference ("skill:cockpit/references/sweep.md:...") counts toward its skill.
@@ -3852,16 +4029,16 @@ def create_app(
         doc = skill_doc(name, "SKILL.md")
         return spec.edit_all(doc, body.version, body.text, "user")
 
-    @app.get("/api/skills/{name}/references/{file}")
+    @app.get("/api/skills/{name}/references/{file:path}")
     def get_skill_reference(name: str, file: str, conn: Conn) -> dict[str, Any]:
         return skill_view(skill_doc(name, f"references/{file}"), name, conn)
 
-    @app.post("/api/skills/{name}/references/{file}/part", dependencies=[Depends(user_only)])
+    @app.post("/api/skills/{name}/references/{file:path}/part", dependencies=[Depends(user_only)])
     def edit_skill_reference_part(name: str, file: str, body: SpecPart) -> dict[str, Any]:
         doc = skill_doc(name, f"references/{file}")
         return spec.edit_part(doc, body.old, body.new, "user", datetime.now(UTC))
 
-    @app.put("/api/skills/{name}/references/{file}", dependencies=[Depends(user_only)])
+    @app.put("/api/skills/{name}/references/{file:path}", dependencies=[Depends(user_only)])
     def edit_skill_reference(name: str, file: str, body: SpecWhole) -> dict[str, Any]:
         doc = skill_doc(name, f"references/{file}")
         return spec.edit_all(doc, body.version, body.text, "user")

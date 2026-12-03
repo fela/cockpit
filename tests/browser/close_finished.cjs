@@ -168,6 +168,36 @@ async function main() {
       await page.screenshot({ path: path.join(work, "close-list-390.png") });
     }
 
+    // A task can become unavailable between the close and its Undo. Reopen the card with only that task unconfirmed.
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    card = await open(listing);
+    await card.locator(".close-list-row").filter({ hasText: titles.c }).locator("input[type=checkbox]").uncheck();
+    await card.locator(".close-list-go").click({ timeout: 20000 });
+    stages = await settle("done");
+    check("both tasks close before the partial Undo", stages.every((stage) => stage === "done"), JSON.stringify(stages));
+    await page.route(`**/api/items/${ids.a}/reopen`, (route) => route.fulfill({
+      status: 409, json: { detail: `item ${ids.a} was merged into item ${ids.c}` },
+    }));
+    const reopenCard = page.waitForRequest((request) => request.url().endsWith(`/api/steps/${listing.id}/reopen`));
+    await undo.click();
+    const report = (await reopenCard).postDataJSON();
+    check("partial Undo reports only the refused task", JSON.stringify(report.undo_unconfirmed) === JSON.stringify([ids.a]),
+      JSON.stringify(report));
+    // The merged task stays closed whatever the user does, so its notice offers no Try again.
+    const failNotice = page.locator("#toast.fail");
+    check("the merge refusal shows a notice", await failNotice.waitFor().then(() => true, () => false), "no notice");
+    check("the merge refusal offers no Try again", (await failNotice.locator(".toast-action").count()) === 0,
+      await failNotice.innerHTML());
+    await page.screenshot({ path: path.join(work, "undo-merged-1440.png") });
+    await page.setViewportSize({ width: 390, height: 900 });
+    await sleep(300);
+    await page.screenshot({ path: path.join(work, "undo-merged-390.png") });
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await page.unroute(`**/api/items/${ids.a}/reopen`);
+    await call("POST", `/api/items/${ids.a}/reopen`, user);
+    stages = await settle("building");
+    check("retrying the refused task restores both", stages.every((stage) => stage === "building"), JSON.stringify(stages));
+
     // A finish step with a list: its one close key, the list's, also completes its own task (CONTROL-23).
     await page.setViewportSize({ width: 1440, height: 1000 });
     ids.f = (await call("PUT", "/api/items", agent, { key: keys.f, title: titles.f, stage: "building", sessions: [SESSION] })).id;

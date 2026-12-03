@@ -26,6 +26,8 @@ answer still adds its rule (SPEC PERM-9).
 
 from __future__ import annotations
 
+import fnmatch
+import functools
 import json
 import logging
 import os
@@ -58,6 +60,32 @@ SENTENCE_MAX = 500
 # Rules that let a shell run any command at all. Auto mode drops them anyway; in the
 # other modes they would turn every check off.
 ANY_COMMAND = frozenset({"Bash", "Bash(*)", "Bash(:*)", "Bash(* *)"})
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# How broad a tool rule may be. A tool that runs commands or writes files needs a pattern. A file tool's path must name
+# something: some part between slashes, trimmed, is more than wildcards, ".", ".." or a leading "~". Any other tool's
+# pattern may not be empty or begin with a wildcard (leading spaces, ":", "/" and "~" don't count). A command's first
+# word must be literal in a wildcard rule. For command wrappers check the command they run. For shells and
+# interpreters require a literal argument naming the script or action; for eval require an exact rule.
+# A WebFetch wildcard needs two plain labels.
+# So Bash(./*), Bash(bash:*), Bash(python3 *), Bash(python3 -u *), Bash(env python3 *), Edit(../**), Grep(./**), Read(~) and
+# WebFetch(domain:*) allow too much; Bash(git status:*), Bash(python3 scripts/x.py *), Bash(python3 -c "print(1)"),
+# Edit(./src/**), Read(**/*.md) and WebFetch(domain:*.example.com) are fine.
+NEEDS_PATTERN = frozenset({"Bash", "PowerShell", "Edit", "Write", "MultiEdit", "NotebookEdit"})
+PATH_RULE_TOOLS = frozenset({"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Glob", "Grep"})
+COMMAND_TOOLS = frozenset({"Bash", "PowerShell"})
+RUNS_NEXT = frozenset({"env", "sudo", "xargs", "exec", "nice", "timeout", "nohup", "stdbuf", "time", "command"})
+INTERPRETS_CODE = frozenset({"bash", "sh", "zsh", "dash", "fish", "pwsh", "node", "bun", "deno", "perl", "ruby"})
+PYTHON_COMMAND = re.compile(r"python(?:[0-9]+(?:\.[0-9]+)*)?")
+TIMEOUT_DURATION = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)[smhd]?")
+COMMAND_WORD = re.compile(r"""(?:[-\w./+~@%]|'[-\w./+~@%]*'|"[-\w./+~@%]*"|\\[-\w./+~@%])+""", re.ASCII)
+WORD_QUOTES = re.compile(r"""['"\\]""")
+# JavaScript's white space, so this check agrees with the same check written in JavaScript.
+JS_SPACE = "\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+JS_TRIM = re.compile(rf"\A[{JS_SPACE}]+|[{JS_SPACE}]+\Z")
+BROAD_START = re.compile(rf"[{JS_SPACE}:/~]*(\*|\Z)")
+WORD_BREAK = re.compile(rf"[{JS_SPACE}:]+")
+TOO_BROAD = ("that rule allows too much: give the tool a pattern that starts with what it allows, such as"
+             " Bash(git status:*) or Edit(~/project/**)")
 
 # Held while the file is written; reentrant because rule changes call the file writers.
 _write_lock = threading.RLock()
@@ -117,16 +145,72 @@ def check_rule(list_name: ListName, rule: str) -> str:
     """The rule as it is stored, or Invalid with what is wrong."""
     rule = rule.strip()
     if list_name == "allow":
+        if "\ufeff" in rule:
+            raise store.Invalid("a tool rule holds no byte-order mark")
         if len(rule) > RULE_MAX or not RULE.fullmatch(rule):
             raise store.Invalid("a rule is a tool name with an optional pattern, such as Bash(gh pr view *) or WebFetch(domain:github.com)")
+        if CONTROL.search(rule):
+            raise store.Invalid("a rule holds no control characters")
         if rule in ANY_COMMAND:
             raise store.Invalid(f"{rule} allows any command; name the command, such as Bash(npm test *)")
+        if too_broad(rule):
+            raise store.Invalid(TOO_BROAD)
         return rule
     if "\n" in rule or not SENTENCE_MIN <= len(rule) <= SENTENCE_MAX:
         raise store.Invalid(f"an auto-mode sentence is one line of {SENTENCE_MIN} to {SENTENCE_MAX} characters")
+    if CONTROL.search(rule):
+        raise store.Invalid("an auto-mode sentence holds no control characters")
     if rule == DEFAULTS:
         raise store.Invalid("$defaults is not a sentence")
     return rule
+
+
+def _literal_command_word(word: str) -> str:
+    if not COMMAND_WORD.fullmatch(word):
+        return ""
+    word = WORD_QUOTES.sub("", word)
+    return "" if word.startswith("-") else word
+
+
+def _command_rule_too_broad(pattern: str) -> bool:
+    if not re.search(r"[*?]", pattern):
+        return False
+    words = iter(WORD_BREAK.split(JS_TRIM.sub("", pattern)))
+    name = _literal_command_word(next(words, "")).rsplit("/", 1)[-1]
+    while name in RUNS_NEXT:
+        if name == "timeout" and not TIMEOUT_DURATION.fullmatch(next(words, "")):
+            return True
+        name = _literal_command_word(next(words, "")).rsplit("/", 1)[-1]
+    if not name or name == "eval":
+        return True
+    is_python = PYTHON_COMMAND.fullmatch(name) is not None
+    if not (is_python or name in INTERPRETS_CODE):
+        return False
+    script = next(words, "")
+    if is_python:
+        while script == "-u":
+            script = next(words, "")
+    return not _literal_command_word(script)
+
+
+def too_broad(rule: str) -> bool:
+    """Whether a tool rule allows more than it names (see NEEDS_PATTERN above)."""
+    tool, parenthesis, pattern = rule.partition("(")
+    if not parenthesis:
+        return tool in NEEDS_PATTERN
+    pattern = pattern.removesuffix(")")
+    if tool in PATH_RULE_TOOLS:
+        parts = [JS_TRIM.sub("", part) for part in pattern.split("/")]
+        return all(re.fullmatch(r"\.{0,2}|[*?]+", part) or (i == 0 and part == "~") for i, part in enumerate(parts))
+    if BROAD_START.match(pattern):
+        return True
+    if tool in COMMAND_TOOLS:
+        return _command_rule_too_broad(pattern)
+    if tool == "WebFetch" and pattern.startswith("domain:"):
+        domain = JS_TRIM.sub("", pattern.removeprefix("domain:"))
+        plain = [label for label in domain.split(".") if label and not re.search(r"[*?]", label)]
+        return re.search(r"[*?]", domain) is not None and len(plain) < 2
+    return False
 
 
 def add(path: Path, list_name: ListName, rule: str) -> tuple[str, bool]:
@@ -413,7 +497,7 @@ SECRET_PLACES = (
     *SECRET_NAMES,
     *(str(path.relative_to(config.HOME)) for path in (
         config.TOKEN_PATH, config.LOCAL_LOGIN_PATH, config.COOKIE_KEY_PATH, config.GOOGLE_CLIENT_PATH, config.SECRETS_DIR,
-        config.SIGNINS_DIR,
+        config.SECRET_KEY_PATH, config.SIGNINS_DIR,
         *(home / "auth.json" for home in config.CODEX_HOMES),
     )),
     *(f"{account.folder.name}/.credentials.json" for account in config.ACCOUNTS),
@@ -423,6 +507,7 @@ SECRET_PLACES = (
 INSTANCE_SECRETS = (
     ".config/cockpit*/token", ".config/cockpit*/local-login-token", ".config/cockpit*/cookie-key",
     ".config/cockpit*/google-oauth-client.json", ".config/cockpit*/secrets", ".config/cockpit*/signins",
+    ".local/share/cockpit*/secret-key",
     ".claude*/.credentials.json", ".codex*/auth.json",
 )
 # Auto mode judges a call with the session's earlier calls: a block in the hour before can explain a stopped read.
@@ -509,7 +594,16 @@ def _path_rules(tool: str, path: Path | None, directory: Path, home: Path) -> li
     directory = Path(_expanded(str(directory), home))
     folder = _rule_path(directory, home).rstrip("/")
     rules = [{"rule": f"{tool}({_rule_path(path, home)})", "covers": "only this file"}] if path is not None else []
-    return [*rules, {"rule": f"{tool}({folder}/**)", "covers": f"every file under {folder}"}]
+    rules = [*rules, {"rule": f"{tool}({folder}/**)", "covers": f"every file under {folder}"}]
+    return [rule for rule in rules if _addable(rule["rule"])]
+
+
+def _addable(rule: str) -> bool:
+    try:
+        check_rule("allow", rule)
+    except store.Invalid:
+        return False
+    return True
 
 
 def _raw_commands(command: str) -> list[str]:
@@ -611,7 +705,7 @@ def suggest_rules(tool_name: str, tool_input: dict[str, Any], cwd: str, home: Pa
         commands = _simple_commands(str(tool_input.get("command", ""))) or []
         main = next((command for command in commands if not _reads(command[1])), commands[0] if commands else None)
         rules = _command_rules(*main) if main is not None else []
-        rules = [rule for rule in rules if len(rule["rule"]) <= RULE_MAX and rule["rule"] not in ANY_COMMAND]
+        rules = [rule for rule in rules if _addable(rule["rule"])]
         # A call that reaches for a credential gets only its exact command: a wildcard would let every other read of
         # that secret run unasked.
         if credentials:
@@ -620,7 +714,8 @@ def suggest_rules(tool_name: str, tool_input: dict[str, Any], cwd: str, home: Pa
         return {"rules": rules, "others": others}
     if tool_name == "WebFetch":
         host = urlsplit(str(tool_input.get("url", ""))).hostname
-        return {"rules": [{"rule": f"WebFetch(domain:{host})", "covers": f"every page on {host}"}] if host and not credentials else [], "others": []}
+        rule = f"WebFetch(domain:{host})"
+        return {"rules": [{"rule": rule, "covers": f"every page on {host}"}] if host and not credentials and _addable(rule) else [], "others": []}
     if tool_name in DIRECTORY_TOOLS:
         rules = [] if credentials else _path_rules("Read", None, Path(str(tool_input.get("path") or cwd)), home)
         return {"rules": rules, "others": []}
@@ -631,7 +726,7 @@ def suggest_rules(tool_name: str, tool_input: dict[str, Any], cwd: str, home: Pa
         if credentials:
             rules = [rule for rule in rules[:1] if not any(mark in rule["rule"] for mark in "*?[")]
         return {"rules": rules, "others": []}
-    return {"rules": [] if credentials else [{"rule": tool_name, "covers": "every call of this tool"}], "others": []}
+    return {"rules": [] if credentials or not _addable(tool_name) else [{"rule": tool_name, "covers": "every call of this tool"}], "others": []}
 
 
 def call_description(tool_input: dict[str, Any]) -> str | None:
@@ -855,6 +950,21 @@ def credentials_in(tool_input: dict[str, Any], home: Path) -> list[str]:
     """What the call reaches for that holds a secret (SPEC PERM-13), as the card names it: the credential files
     and folders under home (SECRET_PLACES), credential filenames anywhere (SECRET_NAMES), and commands with
     secret-output modes; secret variables name the source when no file does."""
+    places = "|".join(re.escape(place) for place in secret_places(home))
+    return list(_kept_credentials_in(json.dumps(tool_input), home, places))
+
+
+@functools.lru_cache(maxsize=256)
+def _kept_credentials_in(tool_input: str, home: Path, places: str) -> tuple[str, ...]:
+    """_credentials_in of a call given as JSON, kept: each page refresh checks every open card's call several times, and
+    the answer reads no files, so it changes only with the call (fields in order, as they set the order of the
+    names), home or the credential places."""
+    return tuple(_credentials_in(json.loads(tool_input), home, places))
+
+
+def _credentials_in(tool_input: dict[str, Any], home: Path, places: str) -> list[str]:
+    """credentials_in, with the credential places already found (as a regex alternation): the scripts inside a
+    command are checked with the same places, so one card reads the folders under home once per check."""
     command = str(tool_input.get("command", "")).partition("<<")[0]
     # A command's directory locates its arguments; a file search can use the directory itself as its target.
     text = json.dumps({key: value for key, value in tool_input.items() if key != "cwd" or not command}, ensure_ascii=False)
@@ -870,7 +980,6 @@ def credentials_in(tool_input: dict[str, Any], home: Path) -> list[str]:
         if folder.is_absolute() and not any(mark in path for mark in "$*?[] \t\n") and not path.startswith("-"):
             text += " " + json.dumps(os.path.normpath(folder / path))
     homes = "|".join(re.escape(prefix) for prefix in ("~", "$HOME", "${HOME}", str(home)))
-    places = "|".join(re.escape(place) for place in secret_places(home))
     found = [f"~/{match[1]}" for match in re.finditer(rf"(?:{homes})/((?:{places})(?:/[\w.@-]+)*)(?![\w.@-])", text)]
     if not found:
         names = "|".join(re.escape(name) for name in SECRET_NAMES)
@@ -900,7 +1009,7 @@ def credentials_in(tool_input: dict[str, Any], home: Path) -> list[str]:
             if program in SHELLS:
                 for index, word in enumerate(words[1:], 1):
                     if re.fullmatch(r"-[a-z]*c[a-z]*", word) and index + 1 < len(words):
-                        found.extend(credentials_in({"command": words[index + 1], "cwd": str(folder)}, home))
+                        found.extend(_credentials_in({"command": words[index + 1], "cwd": str(folder)}, home, places))
                         break
                 continue
             lowered = {word.lower() for word in words}
@@ -927,11 +1036,11 @@ def credentials_in(tool_input: dict[str, Any], home: Path) -> list[str]:
         for script in _substitutions(raw):
             inspected.add(script)
             for folder in folders:
-                found.extend(credentials_in({"command": script, "cwd": str(folder)}, home))
+                found.extend(_credentials_in({"command": script, "cwd": str(folder)}, home, places))
     # Unquoted separators inside a substitution can span several raw commands.
     for script in _substitutions(command):
         if script not in inspected:
-            found.extend(credentials_in({"command": script}, home))
+            found.extend(_credentials_in({"command": script}, home, places))
     return list(dict.fromkeys(found))
 
 
@@ -960,7 +1069,12 @@ def connector_work(tool_name: str) -> str | None:
 def suggest_sentences(tool_name: str, tool_input: dict[str, Any], cwd: str, home: Path) -> list[str]:
     """Auto-mode sentences for the call (SPEC PERM-4), each kind of work's sentences in turn; the page starts the box
     with the first."""
-    return list(dict.fromkeys(sentence for kind in work_kinds(tool_name, tool_input, cwd, home) for sentence in kind))
+    return kinds_sentences(work_kinds(tool_name, tool_input, cwd, home))
+
+
+def kinds_sentences(kinds: list[list[str]]) -> list[str]:
+    """The sentences of work_kinds' kinds, each once, in order."""
+    return list(dict.fromkeys(sentence for kind in kinds for sentence in kind))
 
 
 def work_kinds(tool_name: str, tool_input: dict[str, Any], cwd: str, home: Path) -> list[list[str]]:
@@ -1551,8 +1665,38 @@ def _script_words(head: str) -> str:
 
 
 def secret_places(home: Path) -> tuple[str, ...]:
-    """SECRET_PLACES, and every other credential place of an instance found under home (INSTANCE_SECRETS)."""
-    found = {str(path.relative_to(home)) for pattern in INSTANCE_SECRETS for path in home.glob(pattern)}
+    """SECRET_PLACES, and every other credential place of an instance found under home (INSTANCE_SECRETS). Each
+    folder is listed once per call, where a Path.glob per pattern lists home nine times and ~/.config six times: every
+    permission card on the page checks the credential places several times."""
+    listings: dict[str, list[os.DirEntry[str]]] = {}
+
+    def entries(folder: str) -> list[os.DirEntry[str]]:
+        if folder not in listings:
+            # As Path.glob does, a folder that is missing or cannot be listed holds no matches.
+            try:
+                with os.scandir(os.path.join(home, folder)) as listing:
+                    listings[folder] = list(listing)
+            except OSError:
+                listings[folder] = []
+        return listings[folder]
+
+    def is_folder(entry: os.DirEntry[str]) -> bool:
+        # As Path.glob does, an entry whose type cannot be read is not a folder.
+        try:
+            return entry.is_dir()
+        except OSError:
+            return False
+
+    found: set[str] = set()
+    for pattern in INSTANCE_SECRETS:
+        *folders, name = pattern.split("/")
+        matched = [""]
+        for part in folders:
+            matched = [
+                os.path.join(base, entry.name) for base in matched for entry in entries(base)
+                if fnmatch.fnmatchcase(entry.name, part) and is_folder(entry)
+            ]
+        found.update(os.path.join(base, entry.name) for base in matched for entry in entries(base) if fnmatch.fnmatchcase(entry.name, name))
     return (*SECRET_PLACES, *sorted(found - set(SECRET_PLACES)))
 
 
@@ -2031,7 +2175,7 @@ def shown(conn: sqlite3.Connection, request: dict[str, Any], home: Path, auto_al
     proposed = None if sensitive else request["proposed_sentence"]
     first = [proposed] if proposed is not None else []
     kinds = work_kinds(tool_name, tool_input, cwd, home)
-    suggested = suggest_sentences(tool_name, tool_input, cwd, home)
+    suggested = kinds_sentences(kinds)
     # No sentence on a call's other work allows the credentials it reaches for (SPEC PERM-13).
     action = None if sensitive else action_sentence(request, credentials, auto_allowed)
     if action is not None:

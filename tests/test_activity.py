@@ -255,7 +255,7 @@ def test_an_uninstalled_mac_stops_its_key(world: World, anonymous) -> None:
 
 
 def test_a_code_stops_after_fifteen_minutes() -> None:
-    conn = sqlite3.connect(":memory:")
+    conn = sqlite3.connect(":memory:", isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     code = activity.new_code(conn, NOW)
@@ -264,6 +264,16 @@ def test_a_code_stops_after_fifteen_minutes() -> None:
     assert activity.claim(conn, code, NOW) is None
     code = activity.new_code(conn, NOW)
     assert activity.claim(conn, code, NOW + activity.CODE_LASTS) is not None
+
+
+def test_a_new_code_waits_for_the_disk_so_the_code_it_replaced_stays_dead() -> None:
+    conn = sqlite3.connect(":memory:", isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    activity.new_code(conn, NOW)
+    assert statements.index("PRAGMA synchronous = FULL") < statements.index("COMMIT")
 
 
 def test_the_mac_sends_with_its_own_key_and_no_origin(world: World, anonymous) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -376,6 +377,20 @@ def test_an_unchanged_transcript_is_not_read_again(transcripts: Path, monkeypatc
     assert len(reads) == 2
 
 
+def test_a_poll_with_no_error_stop_reads_no_session_usage(world: World, transcripts: Path, monkeypatch) -> None:
+    """A working session's transcript changes between polls, so its usage would be decoded again on every poll."""
+    transcript(transcripts, SESSION_A, ok(NOW - timedelta(minutes=2)))
+    transcript(transcripts, SESSION_B, ok(NOW - timedelta(minutes=1)))
+    world.cache.sessions = [
+        make_session(SESSION_A, pid=101, state="working", account="work"),
+        make_session(SESSION_B, pid=102, state="blocked", account="work"),
+    ]
+    asked = []
+    monkeypatch.setattr(error_stops, "transcript_usage", lambda session_id: asked.append(session_id))
+    assert sync(world, NOW) == []
+    assert asked == []
+
+
 def test_a_transcript_that_could_not_be_read_is_read_again(transcripts: Path, monkeypatch) -> None:
     transcript(transcripts, SESSION_A, api_error(NOW))
     read_tail = sessions._read_tail
@@ -383,3 +398,62 @@ def test_a_transcript_that_could_not_be_read_is_read_again(transcripts: Path, mo
     assert sessions.error_stop(SESSION_A) is None
     monkeypatch.setattr(sessions, "_read_tail", read_tail)
     assert sessions.error_stop(SESSION_A) is not None
+
+
+@pytest.mark.parametrize("failure_point", ["message", "recovery_record", "commit", "database_busy"])
+def test_one_queue_failure_keeps_other_recovery_ids_and_retries_later(world: World, transcripts: Path, monkeypatch, caplog, failure_point) -> None:
+    stopped = NOW - timedelta(hours=2)
+    world.cache.sessions = [make_session(sid, pid=None, state="stopped", account="work")
+                            for sid in (SESSION_A, SESSION_B, SESSION_C)]
+    for sid in (SESSION_A, SESSION_B, SESSION_C):
+        transcript(transcripts, sid, api_error(stopped))
+    create = store.create_message
+
+    def fail_second(conn, actor, text, target, checkouts):
+        message = create(conn, actor, text, target, checkouts)
+        if target["session_id"] != SESSION_B:
+            return message
+        if failure_point == "commit":
+            conn.execute("INSERT INTO child_of_recovery VALUES (-1)")
+        elif failure_point == "database_busy":
+            raise sqlite3.OperationalError("database is locked")
+        else:
+            raise RuntimeError("synthetic candidate failure after message insert")
+        return message
+
+    if failure_point == "commit":
+        conn = db.connect(world.db_path)
+        try:
+            conn.execute("CREATE TABLE child_of_recovery (id INTEGER REFERENCES error_stops(id) DEFERRABLE INITIALLY DEFERRED)")
+        finally:
+            conn.close()
+    if failure_point != "recovery_record":
+        monkeypatch.setattr(store, "create_message", fail_second)
+    else:
+        conn = db.connect(world.db_path)
+        try:
+            conn.execute(f"CREATE TRIGGER synthetic_failure BEFORE INSERT ON error_stops WHEN NEW.session_id = '{SESSION_B}' BEGIN SELECT RAISE(ABORT, 'synthetic candidate failure'); END")
+        finally:
+            conn.close()
+    ids = sync(world, NOW)
+    expected = {SESSION_A} if failure_point == "database_busy" else {SESSION_A, SESSION_C}
+    assert len(ids) == len(expected)
+    assert {row["session_id"] for row in query(world, "SELECT session_id FROM messages")} == expected
+    assert {row["message_id"] for row in query(world, "SELECT message_id FROM error_stops")} == set(ids)
+    error = {
+        "database_busy": "busy database", "commit": "FOREIGN KEY constraint failed",
+        "message": "synthetic candidate failure", "recovery_record": "synthetic candidate failure",
+    }
+    assert error[failure_point] in caplog.text
+    monkeypatch.setattr(store, "create_message", create)
+    if failure_point == "recovery_record":
+        conn = db.connect(world.db_path)
+        try:
+            conn.execute("DROP TRIGGER synthetic_failure")
+        finally:
+            conn.close()
+    retried = sync(world, NOW + timedelta(seconds=1))
+    remaining = {SESSION_A, SESSION_B, SESSION_C} - expected
+    assert len(retried) == len(remaining)
+    assert {query(world, "SELECT session_id FROM messages WHERE id = ?", mid)[0]["session_id"]
+            for mid in retried} == remaining

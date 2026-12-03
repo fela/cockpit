@@ -203,7 +203,7 @@ async function main() {
     // Cockpit away for good, with the page visible and online: after about 30 s of tries it shows and is
     // logged once, as Caddy's 502 or as no connection.
     for (const [name, away, words] of [
-      ["answers 502", (route) => route.fulfill({ status: 502, body: "" }), /^Cockpit answered 502$/],
+      ["answers 502", (route) => route.fulfill({ status: 502, body: "" }), /^Cockpit may be restarting$/],
       ["refuses the connection", (route) => route.abort("connectionrefused"),
         /^Failed to fetch: no connection to Cockpit in \d+ s of tries$/]]) {
       reports = [];

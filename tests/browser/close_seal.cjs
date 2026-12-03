@@ -77,8 +77,10 @@ async function main() {
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(`${info.origin}/`);
     await page.locator(`#next [data-step="${steps.answer}"]`).first().waitFor();
-    // The GPU closes join the pick once their shaders compile; without WebGL2 the other seven play.
+    // Every close plays Snap once its shaders compile; without WebGL2 the card fades.
     await page.waitForFunction(() => window.GpuCloses.ready(), null, { timeout: 30000 }).catch(() => {});
+    const gl = await page.evaluate(() => ({ webgl2: !!document.createElement("canvas").getContext("webgl2"), ready: window.GpuCloses.ready() }));
+    check("Snap's shaders compile where the browser has WebGL2", !gl.webgl2 || gl.ready, JSON.stringify(gl));
     await page.evaluate(() => {
       const probe = document.createElement("span");
       probe.id = "plum-probe";
@@ -147,8 +149,8 @@ async function main() {
       await sleep(120);
       const seen = await page.evaluate(() => window.__close);
       check(`${name}: a ring leaves the key`, seen.ring, JSON.stringify(seen));
-      const kinds = ["tear", "stamp", "slingshot", "confetti", "coin", "portal", "burn", "ignite", "snap", "vortex", "blast"];
-      check(`${name}: one close animation plays`, seen.names.length === 1 && kinds.includes(seen.names[0]), JSON.stringify(seen));
+      const want = await page.evaluate(() => window.GpuCloses.ready() ? "snap" : "fade");
+      check(`${name}: ${want} plays`, seen.names.length === 1 && seen.names[0] === want, JSON.stringify(seen));
       check(`${name}: no checkmark`, !seen.seal, JSON.stringify(seen));
       check(`${name}: its pieces are gone within three seconds`,
         await page.waitForFunction(() => !document.querySelector("body > [data-close]"), null, { timeout: 3000 }).then(() => true, () => false));
@@ -186,19 +188,20 @@ async function main() {
 
     // An item with no step: its card, picked in the list, has its own Close key.
     const itemCard = async (id) => {
-      await page.locator(`#sidebar li.side-item[data-item="${id}"]`).waitFor({ state: "attached" });
+      await page.waitForFunction((item) => ui.state.items.some((one) => one.id === item), id, { timeout: 5000 });
       await page.evaluate((item) => selectItem(item), id);
       const key = page.locator(`#next .item-card[data-item="${id}"] button.close-item`).first();
       await key.waitFor();
       return key;
     };
-    // Whether the list shows the item outside Finished this week.
-    const outsideDone = (id) => [...document.querySelectorAll(`#sidebar li.side-item[data-item="${id}"]`)].some((el) => !el.closest(".sidebar-group.done"));
+    // Whether the list holds the item outside Finished this week, as a drawn row or among a folded group's undrawn rows.
+    const outsideDone = (id) => [...document.querySelectorAll(`#sidebar li.side-item[data-item="${id}"]`)].some((el) => !el.closest(".sidebar-group.done"))
+      || Boolean(foldedListOf(id)?.closest(".sidebar-group:not(.done)"));
     const rowKey = await itemCard(row.id);
     await shoot(rowKey, "key-row.png");
     // The closed item moves to Finished this week (VIEW-20), so its row leaves the open groups.
-    await close("Close on an item's card", rowKey, { check: (id) => ![...document.querySelectorAll(`#sidebar li.side-item[data-item="${id}"]`)]
-      .some((el) => !el.closest(".sidebar-group.done")), arg: row.id });
+    await close("Close on an item's card", rowKey, { check: (id) => !([...document.querySelectorAll(`#sidebar li.side-item[data-item="${id}"]`)]
+      .some((el) => !el.closest(".sidebar-group.done")) || foldedListOf(id)?.closest(".sidebar-group:not(.done)")), arg: row.id });
     await headingUndo.click();
     closes -= 1;
     const back = await page.waitForFunction(outsideDone, row.id, { timeout: 4000 }).then(() => true, () => false);

@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from cockpit import db, handovers, limits, projects, rank, store
-from cockpit.sessions import ErrorStop, Session, error_stop, transcript_usage
+from cockpit.sessions import ErrorStop, Session, Usage, error_stop, transcript_usage
 
 log = logging.getLogger(__name__)
 
@@ -68,18 +68,25 @@ def sync(conn: sqlite3.Connection, sessions: list[Session], now: datetime, check
     for found in waiting(conn, sessions, now):
         stopped = _iso(found.stop.at)
         text = RESEND.format(at=found.stop.at.astimezone(now.tzinfo), error=_short(found.stop.text), why=found.why)
-        with db.transaction(conn):
-            # Judged again in the message's transaction: someone's message since takes its place.
-            if not _unanswered(conn, found.session.session_id, found.stop.at):
-                continue
-            message_id = store.create_message(conn, ACTOR, text, {"session_id": found.session.session_id}, checkouts_dir)["id"]
-            conn.execute(
-                "INSERT INTO error_stops (session_id, name, account, model, stopped_at, kind, error, message_id)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (found.session.session_id, found.session.name, found.session.account,
-                 transcript_usage(found.session.session_id).model, stopped, found.stop.kind, found.stop.text,
-                 message_id),
-            )
+        try:
+            with db.transaction(conn):
+                # Judged again in the message's transaction: someone's message since takes its place.
+                if not _unanswered(conn, found.session.session_id, found.stop.at):
+                    continue
+                message_id = store.create_message(conn, ACTOR, text, {"session_id": found.session.session_id}, checkouts_dir)["id"]
+                conn.execute(
+                    "INSERT INTO error_stops (session_id, name, account, model, stopped_at, kind, error, message_id)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (found.session.session_id, found.session.name, found.session.account,
+                     transcript_usage(found.session.session_id).model, stopped, found.stop.kind, found.stop.text,
+                     message_id),
+                )
+        except Exception as exc:
+            if db.locked(exc):
+                log.warning("queuing API-error recovery stopped on a busy database; the next poll will try again")
+                break
+            log.exception("queuing API-error recovery for session %s failed", found.session.session_id)
+            continue
         message_ids.append(message_id)
         log.info("session %s stopped on an API error at %s (%s); %s; queued message %s",
                  found.session.session_id, stopped, _short(found.stop.text), found.why, message_id)
@@ -91,8 +98,10 @@ def waiting(conn: sqlite3.Connection, sessions: list[Session], now: datetime) ->
     why its cause looks gone; one whose cause may persist is left out. A working or archived session, one an agent
     closed, a session whose last message's outcome is not known yet, and a stop that already had its message or
     follows a failed one, are left alone. Another session's answer counts only after it last moved account."""
-    usages = {session.session_id: transcript_usage(session.session_id) for session in sessions}
-    moved = {session.session_id: limits.moved_at(conn, session.session_id) for session in sessions}
+    # Every session's usage, read once a stop needs it: a working session's transcript changes between polls, so
+    # reading them all on every poll would decode each working session's tail again even when no stop needs it.
+    usages: dict[str, Usage] | None = None
+    moved: dict[str, datetime | None] = {}
     found = []
     for session in sessions:
         if session.state == "working" or session.working_now or handovers.held(conn, session.session_id):
@@ -108,6 +117,9 @@ def waiting(conn: sqlite3.Connection, sessions: list[Session], now: datetime) ->
             continue
         if not _unanswered(conn, session.session_id, stop.at):
             continue
+        if usages is None:
+            usages = {each.session_id: transcript_usage(each.session_id) for each in sessions}
+            moved = {each.session_id: limits.moved_at(conn, each.session_id) for each in sessions}
         model = usages[session.session_id].model
         through = [
             answer[0] for other in sessions if other.session_id != session.session_id

@@ -54,6 +54,16 @@ def test_expired_cooldown_yields_to_saved_availability(monkeypatch):
     assert model_capacity.for_session(observed, config.MAIN_MODEL, "claude", capacities, NOW)["state"] == "available"
 
 
+def test_a_session_stop_keeps_the_later_reported_reset():
+    model = "claude-fable-5-2"
+    saved = model_capacity.account([reading(100, 24)], NOW)
+    for reset in (None, NOW + timedelta(minutes=2), NOW + timedelta(hours=48)):
+        stop = sessions.LimitStop(cooldown_stops=0, at=NOW.isoformat(), resets=reset)
+        observed = sessions.Usage(stop=stop, model=model, answer=None, effort="")
+        found = model_capacity.for_session(observed, model, "claude", {model: saved}, NOW)
+        assert found["resets_at"] == max(reset or NOW, NOW + timedelta(hours=24)).isoformat()
+
+
 def test_newer_confirmed_availability_supersedes_old_explicit_reset_stop(monkeypatch):
     stop = sessions.LimitStop(cooldown_stops=0, at=(NOW - timedelta(minutes=5)).isoformat(),
                               resets=NOW + timedelta(days=3))

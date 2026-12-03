@@ -35,8 +35,15 @@
 #cockpit-command-results .command-session.under { margin-left: 18px; }
 .command-label > .chip.cockpit { padding: 0 1px; box-shadow: none; background: none; }
 .command-label > .chip.cockpit > .chip-words { display: none; }
+/* A fixed place or action takes a second line for what it holds, and ends with the clicks that do the same. */
+.command-text { min-width: 0; display: flex; flex-direction: column; }
+.command-description { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); font-size: 12px; }
+#cockpit-command-results .command-place { min-height: 44px; }
 /* The kind gives way first on a narrow screen, so the title stays readable; the option's label holds both. */
-.command-kind { flex: 0 4 auto; min-width: 2em; overflow: hidden; text-overflow: ellipsis; color: var(--text-3); font-size: 11px; white-space: nowrap; }
+.command-end { flex: 0 4 auto; min-width: 2em; display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+.command-place .command-end { flex-shrink: 0; }
+.command-kind { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-3); font-size: 11px; white-space: nowrap; }
+.command-click { color: var(--text-3); font-size: 11px; white-space: nowrap; }
 .command-keys { display: flex; gap: 4px; flex-shrink: 0; }
 .command-dialog kbd, .command-trigger kbd, .go-hint kbd { font-family: var(--mono, monospace); font-size: 11px; line-height: 1.6; padding: 1px 5px; border: 1px solid var(--line); border-radius: 4px; color: var(--text-2); white-space: nowrap; }
 .command-footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--line); color: var(--text-2); font-size: 11px; }
@@ -58,6 +65,10 @@
   .command-trigger kbd { display: none; }
   .command-dialog { margin-top: 24px; max-height: 88vh; }
   .command-instructions { display: none; }
+  /* The clicks go under what the place holds, in line with the title; a phone has no keys to show. */
+  #cockpit-command-results .command-place { flex-wrap: wrap; row-gap: 2px; padding-block: 6px; }
+  .command-place .command-end { flex: 1 0 100%; justify-content: flex-start; padding-left: 26px; }
+  .command-place .command-keys { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { .keyboard-current { scroll-behavior: auto; } }
 /* Include closed (VIEW-21), beside the words: the menu then also lists closed work, and the page's filter too. */

@@ -764,6 +764,10 @@ def test_a_message_asks_when_it_ends_in_a_question_or_says_what_input_it_needs()
     assert not questions.asks_in("Done.\n\n```\nContinue?\n```\n\n- the fix\n- the test")
     assert questions.asks_in("Should I run this?\n\n```bash\ngit push origin main\n```\n\n- Yes, push it\n- No, leave it local")
     assert not questions.asks_in("")
+    # A quoted code example supports the question before it, as a plain code block does.
+    assert questions.asks_in("Should I use this?\n\n> ```\n> x = 1\n> ```\n")
+    assert questions.asks_in("Should I use this?\n\n>\n> ```\n> x = 1\n> ```\n")
+    assert not questions.asks_in("Done.\n\n> ```\n> Continue?\n> ```\n")
 
 
 def test_user_s_reply_closes_the_question_once_the_session_moves_on(world: World) -> None:
@@ -1000,3 +1004,32 @@ def test_a_question_puts_no_step_when_the_session_s_own_item_is_closed_too(world
     sync(world)
     assert state(world)["queue"] == []
     assert steps(world) == []
+
+
+@pytest.mark.parametrize("example", [
+    "- Its displayed text is:\n  ```\n  Continue?\n  ```",
+    "- Its example is:\n\n      Continue?",
+    "- Its fields are:\n\n  | Question |\n  | --- |\n  | Continue? |",
+    "```\nNeeds input: example only\n```",
+    "    Needs input: example only",
+])
+def test_supporting_examples_are_not_questions_even_inside_lists(example: str) -> None:
+    assert not questions.asks_in("Implemented the dialog.\n\n" + example)
+    assert questions.asks_in("Should the dialog use this text?\n\n" + example)
+    assert questions.asks_in("- Shall I use this?\n\n" + example)
+
+
+@pytest.mark.parametrize("text", [
+    "    Continue?",
+    "- Example:\n  ```\n  Needs input: example only\n  ```",
+    "Status | Details\n--- | ---\nNeeds input: demo | No action",
+])
+def test_supporting_blocks_alone_and_nested_input_labels_ask_nothing(text: str) -> None:
+    assert not questions.asks_in(text)
+
+
+def test_lines_count_as_markdown_counts_them() -> None:
+    # Python's `splitlines` also breaks at U+2028, which would shift each line against Markdown's line numbers.
+    assert questions.asks_in("One\u2028two\u2028three\nNeeds input: pick A or B\n\n```\ncode\n```")
+    assert not questions.asks_in("One\u2028two\u2028three\n```\nNeeds input: example only\n```\n\nDone.")
+    assert questions.asks_in("Here is the plan.\n\nContinue?\u2028\n\n```\ncode\n```")

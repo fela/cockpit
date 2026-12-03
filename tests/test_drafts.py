@@ -198,3 +198,12 @@ def test_a_value_that_is_not_json_text_is_refused(world: World) -> None:
                                      headers=world.user())
         assert response.status_code == 400, value
     assert state_drafts(world) == {"at": 0, "entries": {}}
+
+
+def test_a_warnings_message_box_keeps_its_draft_however_long_the_warning(world: World) -> None:
+    key = "drafts/msg:warning:warning:" + "w" * 1992
+    assert put(world, (key, '"about this warning"', 0))["taken"] == [key]
+    response = world.client.post("/api/drafts", json={"id": "a", "follows": [],
+                                                      "changes": [{"key": key + "w", "value": '"a"', "base": 0}]},
+                                 headers=world.user())
+    assert response.status_code == 400

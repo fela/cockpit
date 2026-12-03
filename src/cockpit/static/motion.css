@@ -140,8 +140,8 @@
 }
 
 /* Finishing a task (CONTROL-15). Completing has its own colour, a plum that no lamp uses, on the
-   last step's Done key, on Task done in its panel, on a closing answer and in the completion: a ring draws itself round a check over
-   the card and bursts, sparks fly and the card lifts away. app.js moves copies, so the page redraws underneath at once.
+   last step's Done key, on Task done in its panel, on a closing answer and in the completion: light floods the key, a ring and
+   sparks leave it, and the card blows away as dust. app.js moves copies, so the page redraws underneath at once.
    The dark page takes a light mauve with petrol letters, like its apricot keys, so the filled keys there read as one set (UI-29).
    --complete-drain is the Undo's countdown fill and --complete-flash the done heading's first frame; the dark page mixes
    less of its light mauve into both, so the plum words on them keep 4.5:1. */
@@ -173,7 +173,7 @@
 /* After a close or a Send on Next up, the page starts a shade darker under the leaving card's animation
    and lightens into place as the next step comes in; motion.js's dimNext adds this shade and fades it out. It
    covers the whole window, the header, the phone bar and the margins beside the column included, and
-   lets every click through. The toast with its Undo (30) and the leaving card's copies (.close-fx and .tear-piece at
+   lets every click through. The toast with its Undo (30) and the leaving card's copy (.close-fx, at
    39) stay over it. */
 :root { --arrive-dim: oklch(0.25 0.01 65 / .16); }
 @media (prefers-color-scheme: dark) {
@@ -231,39 +231,11 @@
 .close-box .composer-foot { justify-content: flex-end; gap: 6px; }
 
 /* The completion. */
-/* The close (CONTROL-17): one of seven animations, each built from copies of the card and a few small
-   pieces in boxes fixed over the page (.close-fx). The torn card's pieces are each a copy clipped to its shape, in a box
-   the size of that shape, with a torn edge a shade off the card. */
+/* The close (CONTROL-17): a copy of the card in a box fixed over the page (.close-fx), which the GPU canvas
+   (.close-gpu) turns to dust, or which fades. */
 .close-fx { position: fixed; z-index: 39; margin: 0; pointer-events: none; will-change: transform, opacity; }
 .close-gpu { will-change: auto; }
-.close-copy { position: absolute; left: 0; top: 0; margin: 0; box-sizing: border-box; }
-.tear-piece { position: fixed; z-index: 39; margin: 0; pointer-events: none; will-change: transform, opacity; }
-.tear-shard { contain: strict; }
-.tear-edge {
-  position: absolute; left: 0; top: 0; overflow: visible;
-  fill: none; stroke: color-mix(in oklab, var(--surface-pop) 65%, var(--text-3)); stroke-width: 2.5; stroke-linejoin: round; stroke-linecap: round;
-}
-.close-stamp {
-  position: absolute; padding: 6px 18px 4px; border: 4px double var(--complete); border-radius: 10px;
-  color: var(--complete); font: 800 44px/1 var(--sans); letter-spacing: .12em; text-transform: uppercase; white-space: nowrap;
-  background: color-mix(in oklab, var(--surface) 30%, transparent);
-  -webkit-mask: var(--close-grunge) 0 0 / 160px 160px; mask: var(--close-grunge) 0 0 / 160px 160px;
-}
-.close-ring { position: absolute; opacity: 0; width: 60px; height: 60px; border-radius: 50%; border: 3px solid var(--complete); box-sizing: border-box; }
-.close-streak { border-radius: 2px; background: linear-gradient(90deg, transparent, var(--complete)); }
-.close-confetti { inset: 0; width: 100vw; height: 100vh; will-change: auto; }
-.close-coin {
-  display: grid; place-items: center; border-radius: 50%; color: white; font: 700 13px/1 var(--sans);
-  background: radial-gradient(circle at 35% 30%, oklch(0.78 0.12 318), var(--complete) 55%, var(--complete-edge));
-  box-shadow: inset 0 0 0 2px oklch(1 0 0 / .35), 0 2px 6px oklch(0.3 0.1 318 / .35);
-}
-/* Clipped, not a scroll box, so the card's sticky keys stay where they are in each slice. */
-.close-slice { overflow: clip; contain: strict; }
-.close-portal {
-  border-radius: 50%;
-  background: radial-gradient(closest-side, oklch(0.2 0.08 318), var(--complete) 70%, transparent);
-  box-shadow: 0 0 18px 4px color-mix(in oklab, var(--complete) 55%, transparent);
-}
+.close-copy { position: absolute; left: 0; top: 0; box-sizing: border-box; }
 /* The key as it is pressed: light floods it from the middle, and a ring leaves it. */
 .pressing { position: relative; overflow: hidden; will-change: transform; }
 .press-flood {

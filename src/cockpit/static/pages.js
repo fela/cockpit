@@ -1193,6 +1193,7 @@ if (held) {
     held = false;
     const later = window.cockpitHold || [];
     window.cockpitHold = null;
+    document.dispatchEvent(new CustomEvent("cockpit:shown", { detail: [document] }));
     for (const run of later) run();
     readState();
     refresh();

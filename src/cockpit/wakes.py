@@ -64,20 +64,33 @@ def reacher(
     ask: Callable[[str], stages.Merge | None], ask_holds: Callable[[str, str, str], bool]
 ) -> Callable[[str], str | None]:
     """`reached` for `holds`, asking GitHub about each pull request and branch once a pass."""
-    answers: dict[str, str | None] = {}
-    held: dict[tuple[str, str, str], bool] = {}
+    answers: dict[str, str | None | stages.GitHubError] = {}
+    held: dict[tuple[str, str, str], bool | stages.GitHubError] = {}
 
     def holds_once(repo: str, branch: str, commit: str) -> bool:
-        if (repo, branch, commit) not in held:
-            held[(repo, branch, commit)] = ask_holds(repo, branch, commit)
-        return held[(repo, branch, commit)]
+        key = (repo, branch, commit)
+        if key not in held:
+            try:
+                held[key] = ask_holds(repo, branch, commit)
+            except stages.GitHubError as error:
+                held[key] = error
+        answer = held[key]
+        if isinstance(answer, stages.GitHubError):
+            raise answer
+        return answer
 
     def reached(ref: str) -> str | None:
         if ref not in answers:
-            merge = ask(ref)
-            stage = None if merge is None else stages.reached(ref.split("#")[0], merge, holds_once)
-            answers[ref] = None if stage is None else stage.stage
-        return answers[ref]
+            try:
+                merge = ask(ref)
+                stage = None if merge is None else stages.reached(ref.split("#")[0], merge, holds_once)
+                answers[ref] = None if stage is None else stage.stage
+            except stages.GitHubError as error:
+                answers[ref] = error
+        answer = answers[ref]
+        if isinstance(answer, stages.GitHubError):
+            raise answer
+        return answer
 
     return reached
 

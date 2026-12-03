@@ -1,10 +1,17 @@
 from __future__ import annotations
 
 import signal
+import socket
+import threading
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+import httpx
 import uvicorn
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from cockpit import cli, page_errors, server_logs
@@ -139,9 +146,48 @@ def test_a_restart_explains_a_page_meeting_cockpit_away_within_the_window() -> N
 def test_a_stop_signal_notes_when_cockpit_began_to_stop(world: World) -> None:
     app = world.client.app
     capture = server_logs.Capture(world.db_path, "2026-11-12T00:00:00Z")
-    server = cockpit_server.StopNoting(uvicorn.Config(app), app, capture)
+    stopping = threading.Event()
+    server = cockpit_server.StopNoting(uvicorn.Config(app), app, capture, stopping, lambda: None)
     server.handle_exit(signal.SIGTERM, None)
     first = app.state.stopping_at
-    assert first is not None and server.should_exit and capture.stopping_at == first
+    assert first is not None and server.should_exit and capture.stopping_at == first and stopping.is_set()
     server.handle_exit(signal.SIGTERM, None)
     assert app.state.stopping_at == first
+
+
+def test_cockpit_answers_requests_while_it_waits_for_deliveries_to_stop(tmp_path: Path) -> None:
+    app = FastAPI()
+    app.state.stopping_at = None
+    app.get("/ping")(lambda: {"ok": True})
+    waiting, finish = threading.Event(), threading.Event()
+
+    def drain() -> None:
+        waiting.set()
+        assert finish.wait(10)
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    capture = server_logs.Capture(tmp_path / "logs.db", "2026-11-12T00:00:00Z")
+    server = cockpit_server.StopNoting(uvicorn.Config(app, port=port, log_level="warning"), app, capture,
+                                       threading.Event(), drain)
+    running = threading.Thread(target=server.run)
+    running.start()
+    try:
+        assert wait_for(lambda: server.started)
+        server.handle_exit(signal.SIGTERM, None)
+        assert waiting.wait(10)
+        assert httpx.get(f"http://127.0.0.1:{port}/ping").json() == {"ok": True}
+    finally:
+        finish.set()
+        running.join(10)
+    assert not running.is_alive()
+
+
+def wait_for(check: Callable[[], bool]) -> bool:
+    deadline = time.monotonic() + 10
+    while not check():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.02)
+    return True

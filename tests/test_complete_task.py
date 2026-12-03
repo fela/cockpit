@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import os
+from dataclasses import replace
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
+from cockpit import app as app_module
 from cockpit import db, delivery, store
 from tests.conftest import ORIGIN, SESSION_A, SESSION_B, World
 from tests.test_api import run_sql
-from tests.test_delivery import add_gif, live, message, stops_and_resumes
+from tests.test_delivery import add_gif, add_zip, live, message, stops_and_resumes
 from tests.test_session_archive import _archives, _due, _turn_over
 
 LOOK_AGAIN = "2026-02-05T00:00:00Z"
@@ -256,6 +260,21 @@ def test_task_done_carries_the_reply_boxs_images_with_its_last_message(world: Wo
     assert (sent["text"], sent["images"], sent["completes"]) == ("Like this one", [image], 1)
 
 
+def test_task_done_carries_the_reply_boxs_files_with_its_last_message(world: World, monkeypatch) -> None:
+    stops_and_resumes(world, live("done", "idle"), monkeypatch)
+    item_id = _item(world)
+    step = _step(world, "complete", [])
+    data = add_zip(world, item_id, "build-logs.zip")
+    body = {"step_id": step["id"], "how": "complete", "answer": None, "reason": "", "session_id": SESSION_A}
+    post = lambda **fields: world.client.post(f"/api/items/{item_id}/finish", json=body | fields, headers=world.user())
+    alone = post(note="", files=[data["id"]])
+    assert alone.status_code == 400 and "files go with a last message" in alone.text, alone.text
+    finished = post(note="Here is the data", files=[data["id"]])
+    assert finished.status_code == 200, finished.text
+    sent = message(world, finished.json()["message"]["id"])
+    assert (sent["text"], sent["files"], sent["completes"]) == ("Here is the data", [data["id"]], 1)
+
+
 def test_a_later_message_keeps_the_last_message_of_task_done(world: World, monkeypatch) -> None:
     stops_and_resumes(world, live("done", "idle"), monkeypatch)
     item_id = _item(world)
@@ -320,17 +339,51 @@ def test_a_finish_reaches_only_the_session_the_page_showed(world: World) -> None
 def test_a_finish_is_refused_when_the_step_goes_elsewhere_while_it_is_handled(world: World, monkeypatch) -> None:
     item_id = _item(world)
     step = _step(world, "reply", [CLOSING])
-    lookup = world.deliverer.lookup
+    snapshot = world.cache.snapshot
 
     # The step moves to session B after the route read its session, before the finish writes.
-    def lookup_then_move(session_id: str):
+    def snapshot_then_move(wait: bool):
         run_sql(world, "UPDATE steps SET session_id = ? WHERE id = ?", (SESSION_B, step["id"]))
-        return lookup(session_id)
+        return snapshot(wait)
 
-    monkeypatch.setattr(world.deliverer, "lookup", lookup_then_move)
+    monkeypatch.setattr(world.cache, "snapshot", snapshot_then_move)
     refused = _finish(world, item_id, step["id"], "complete", CLOSING["text"], "")
     assert refused.status_code == 409 and "another session" in refused.text
     assert _step_state(world, step["id"])["status"] == "open"
+
+
+@pytest.mark.parametrize(
+    ("case", "looks_up"),
+    [("running", False), ("stopped", True), ("a listing failed", True), ("process ended", True)],
+)
+def test_task_done_takes_the_session_from_the_last_listing_unless_it_may_be_wrong(
+    world: World, monkeypatch, case: str, looks_up: bool
+) -> None:
+    session = replace(live("done", "idle"), pid=None if case == "stopped" else os.getpid())
+    world.cache.sessions = [session]
+    looked_up: list[str] = []
+    lookup = world.deliverer.lookup
+    monkeypatch.setattr(world.deliverer, "lookup", lambda session_id: looked_up.append(session_id) or lookup(session_id))
+    # Only the route's own lookups count: delivery looks the session up again when it sends.
+    monkeypatch.setattr(world.deliverer, "send", lambda message_id: None)
+    if case == "a listing failed":
+        listing = world.cache.snapshot(False)
+        monkeypatch.setattr(world.cache, "snapshot", lambda wait: replace(listing, failed=frozenset({"work"})))
+    if case == "process ended":
+        def ended(pid: int, signal: int) -> None:
+            raise ProcessLookupError(pid)
+
+        monkeypatch.setattr(app_module.os, "kill", ended)
+    item_id = _item(world)
+    step = _step(world, "complete", [])
+    finished = _finish(world, item_id, step["id"], "complete", None, "")
+    assert finished.status_code == 200, finished.text
+    assert looked_up == ([SESSION_A] if looks_up else [])
+    if case == "running":
+        # A running session is told it is archived; one listed stopped is archived without a wake (SPEC SESSION-28).
+        assert "Cockpit stops and archives this session" in finished.json()["send"]["text"]
+    if case == "stopped":
+        assert finished.json()["send"] is None
 
 
 def agent_cannot_finish(world: World, item_id: int, step_id: int) -> bool:

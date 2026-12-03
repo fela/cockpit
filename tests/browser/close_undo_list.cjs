@@ -1,13 +1,13 @@
 // A close's Undo sits in Finished this week. On a synthetic database, on the page with the list at its left, at
 // 1440 px:
 // - with Finished this week folded, Task done shows no notice at the foot; the group's count pulses once and rolls up
-//   by one, Slingshot and Coin aim at it, and the heading lights up with a plum Undo, which reopens the task and its
+//   by one, the close's mark is that count, and the heading lights up with a plum Undo, which reopens the task and its
 //   step and leaves the group folded;
-// - with the group open, the heading shows no Undo; the task's row is the Undo, plum and named for the task, and it
-//   reopens the task and its step;
+// - with the group open, the heading shows no Undo; the task's row leads the group and is the Undo, plum and named
+//   for the task, and it reopens the task and its step;
 // - after Task done with a reply typed, the last message waits while the Undo is on offer; after the Undo time the
 //   heading is plain, the last message goes to the session once, at least 7 s after the press, and the task stays
-//   as a plain row;
+//   as a plain row at the group's head;
 // - no page errors.
 // Saves screenshots of the row and the heading, light and dark, and of the page, in the work folder.
 //
@@ -103,6 +103,9 @@ async function main() {
       await done.click();
     };
     const setOpen = (open) => doneGroup.evaluate((el, want) => { el.open = want; }, open);
+    // Finished this week lists the newest end first (sidebar.js), so a task just closed leads it.
+    const doneOrder = () => doneGroup.evaluate((el) => [...el.querySelectorAll(":scope > ul > li")]
+      .map((li) => `${li.dataset.item}${li.classList.contains("held-close") ? " (held)" : ""}`));
 
     // 1. Task done with Finished this week folded: no notice at the foot; the heading lights up with an Undo.
     await setOpen(false);
@@ -134,7 +137,7 @@ async function main() {
       const count = document.querySelector("#sidebar .sidebar-group.done > summary .group-count").getBoundingClientRect();
       return { x: mark.x, y: mark.y, el: mark.el && mark.el.className, count: { left: count.left, right: count.right, top: count.top, bottom: count.bottom } };
     });
-    check("Slingshot and Coin aim at Finished this week's count",
+    check("the close's mark is Finished this week's count",
       aim.x >= aim.count.left && aim.x <= aim.count.right && aim.y >= aim.count.top && aim.y <= aim.count.bottom, JSON.stringify(aim));
     check("Finished this week's heading lights up", await heading.evaluate((el) => el.classList.contains("holding")), await heading.getAttribute("class"));
     check("its Undo is plum", (await headingUndo.locator(".icon").evaluate((el) => getComputedStyle(el).color)) === await plum(),
@@ -153,6 +156,8 @@ async function main() {
     await press();
     const row = doneGroup.locator(`li.held-close[data-item="${itemId}"] > button.undo-close`);
     await row.waitFor();
+    const heldOrder = await doneOrder();
+    check("the Undo row leads Finished this week", heldOrder[0] === `${itemId} (held)`, heldOrder.join(", "));
     check("the open group's heading shows no Undo", !(await headingUndo.isVisible().catch(() => false)), "visible");
     // A redraw can replace the row just as it shows, and the replaced row has no style; read the row that stays.
     const want = await plum();
@@ -236,6 +241,8 @@ async function main() {
     const normal = doneGroup.locator(`li[data-item="${itemId}"]`);
     await normal.waitFor();
     check("the task stays in Finished this week as a plain row", !(await normal.evaluate((el) => el.classList.contains("held-close"))), await normal.getAttribute("class"));
+    const plainOrder = await doneOrder();
+    check("its plain row still leads Finished this week", plainOrder[0] === String(itemId), plainOrder.join(", "));
     check("no page errors", errors.length === 0, errors.join(" | "));
     console.error(`  screenshots in ${work}`);
     await context.close();

@@ -247,6 +247,47 @@ def test_a_compaction_clears_the_cache_until_the_next_call(tmp_path: Path) -> No
     assert (index.caches()[SESSION]["tokens"], index.caches()[SESSION]["warm_until"]) == (20_000, "2026-01-12T11:30:00Z")
 
 
+def test_page_polls_read_the_caches_the_latest_refresh_worked_out(tmp_path: Path) -> None:
+    rollout(tmp_path, SESSION, [meta(3, "exec"), called(at(3), 85_000, 85_000)])
+    index = indexed(tmp_path)
+    first = index.caches()
+    assert index.caches() is first
+    rollout(tmp_path, SESSION, [called(at(2), 100_000, 15_000)])
+    assert index.caches() is first
+    index.refresh(NOW)
+    assert index.caches()[SESSION]["tokens"] == 15_000
+
+
+def test_a_failed_cache_build_leaves_no_stale_table_for_the_page(tmp_path: Path) -> None:
+    first, second = tmp_path / "codex", tmp_path / "codex-2"
+    rollout(first, SESSION, [meta(3, "exec"), called(at(3), 85_000, 85_000)])
+    index = indexed(first, second)
+    assert index.caches()[SESSION]["tokens"] == 85_000
+    # The same session on the other account, its time written without a time zone, cannot be compared.
+    rollout(second, SESSION, [meta(2, "exec"), called(at(2).removesuffix("Z"), 100_000, 15_000)])
+    with pytest.raises(TypeError):
+        index.refresh(NOW)
+    assert index.ready_at is not None
+    with pytest.raises(TypeError):
+        index.caches()
+
+
+def test_a_failed_account_refresh_leaves_no_stale_table_for_the_page(tmp_path: Path, monkeypatch) -> None:
+    first, second = tmp_path / "codex", tmp_path / "codex-2"
+    rollout(first, SESSION, [meta(3, "exec"), called(at(3), 85_000, 85_000)])
+    index = indexed(first, second)
+    assert index.caches()[SESSION]["tokens"] == 85_000
+    rollout(first, SESSION, [called(at(2), 120_000, 35_000)])
+
+    def broken(now: datetime) -> None:
+        raise RuntimeError("broken config.toml")
+
+    monkeypatch.setattr(index.accounts[1], "refresh", broken)
+    with pytest.raises(RuntimeError):
+        index.refresh(NOW)
+    assert index.caches()[SESSION]["tokens"] == 35_000
+
+
 def test_a_compaction_in_the_newer_copy_of_a_session_on_another_account_leaves_no_cache(tmp_path: Path) -> None:
     first, second = tmp_path / "codex", tmp_path / "codex-2"
     rollout(first, SESSION, [meta(3, "exec"), called(at(3), 85_000, 85_000)])
@@ -467,6 +508,24 @@ def test_a_codex_that_gives_no_resets_answer_keeps_the_last_reading(tmp_path, ca
     assert codex.read_resets(tmp_path, str(fake), NOW) is None
     assert codex.read_resets(tmp_path, str(tmp_path / "missing"), NOW) is None
     assert "banked resets" in caplog.text
+
+
+def test_a_codex_line_over_the_cap_is_refused_unread(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(codex, "PROBE_LINE_MAX", 100)
+    fake = tmp_path / "codex"
+    fake.write_text("#!/bin/sh\nread a\nprintf '%0200d\\n' 0\nsleep 60\n")
+    fake.chmod(0o755)
+    assert codex.read_resets(tmp_path, str(fake), NOW) is None
+    assert "a line over 100 bytes" in caplog.text
+
+
+def test_a_codex_line_that_is_not_utf8_is_logged_without_the_reply(tmp_path, caplog):
+    fake = tmp_path / "codex"
+    fake.write_text("#!/bin/sh\nread a\nprintf '{\"token\":\"secret-token\\377\"}\\n'\nsleep 60\n")
+    fake.chmod(0o755)
+    assert codex.read_resets(tmp_path, str(fake), NOW) is None
+    assert "not UTF-8 at byte" in caplog.text
+    assert "secret-token" not in caplog.text
 
 
 def _answer(used: float, resets_at: datetime) -> dict:

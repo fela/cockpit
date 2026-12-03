@@ -55,7 +55,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from cockpit import usage
+from cockpit import resume, usage
 
 log = logging.getLogger(__name__)
 
@@ -77,6 +77,8 @@ LATEST_FILES = 5
 LATEST_TAIL_BYTES = 1 << 20
 RESETS_EVERY_SECONDS = 15 * 60
 RESETS_TIMEOUT_SECONDS = 60
+# A usage probe line longer than this is cut off rather than held whole in memory.
+PROBE_LINE_MAX = 1 << 20
 # Codex's words for a sign-in that no longer works, from its 0.166.0 source and a try on a folder with made-up tokens.
 REFUSED = re.compile(r"\b401 Unauthorized\b|authentication required|log out and sign in again", re.IGNORECASE)
 # A refusal is asked about once more after this, so one bad moment of the server shows no warning.
@@ -108,6 +110,8 @@ class Session:
     # compaction's time; None before either. A count without the call's own tokens gives 0 and the count's time.
     last_input: int = 0
     last_input_at: datetime | None = None
+    # Every reading of the weekly meter in the file: (time, share used, resets_at in epoch seconds).
+    readings: list[tuple[str, float, int]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -207,7 +211,7 @@ def ask_limits(home: Path, command: str) -> dict[str, Any] | None:
     ]
     try:
         server = subprocess.Popen(
-            [command, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            [command, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             env=os.environ | {"CODEX_HOME": str(home)}, start_new_session=True,
         )
     except OSError as exc:
@@ -219,12 +223,18 @@ def ask_limits(home: Path, command: str) -> dict[str, Any] | None:
     limit = threading.Timer(RESETS_TIMEOUT_SECONDS, stop)
     limit.start()
     try:
-        server.stdin.write("".join(json.dumps(question) + "\n" for question in questions))  # ty: ignore[unresolved-attribute]  # Popen uses stdin=PIPE.
+        server.stdin.write("".join(json.dumps(question) + "\n" for question in questions).encode())  # ty: ignore[unresolved-attribute]  # Popen uses stdin=PIPE.
         server.stdin.flush()  # ty: ignore[unresolved-attribute]
-        for line in server.stdout:  # ty: ignore[not-iterable]  # Popen uses stdout=PIPE.
+        for line in iter(lambda: server.stdout.readline(PROBE_LINE_MAX + 1), b""):  # ty: ignore[unresolved-attribute]  # Popen uses stdout=PIPE.
+            if len(line) > PROBE_LINE_MAX:
+                raise ValueError(f"Codex app-server sent a line over {PROBE_LINE_MAX} bytes")
             answer = json.loads(line)
             if answer.get("id") == 2:
                 return answer
+    except UnicodeDecodeError as exc:
+        # The position only: the error holds the whole reply, which may echo a credential.
+        log.error("reading %s's banked resets from Codex failed: a line that is not UTF-8 at byte %d", home.name, exc.start)
+        return None
     except (OSError, ValueError, KeyError, TypeError) as exc:
         log.error("reading %s's banked resets from Codex failed: %r", home.name, exc)
         return None
@@ -338,8 +348,6 @@ class AccountIndex:
         # The last banked resets read for each address (read_resets), so a folder signed in to another account starts
         # without the old account's.
         self._resets: dict[str, dict[str, Any]] = {}
-        # Every reading of the weekly meter: (time, share used, resets_at in epoch seconds).
-        self._readings: list[tuple[str, float, int]] = []
         # Each call's share of the weekly limit, per session file in the order of its `added`, worked out again
         # whenever a line adds a call or a reading, or the hub's readings it came from change.
         self._shares: dict[Path, list[float]] | None = None
@@ -507,10 +515,32 @@ class AccountIndex:
                 known.total_at = counted_at
                 known.last_input, known.last_input_at = last_input, counted_at
         for window, reading in zip(weekly, readings, strict=True):
-            self._readings.append(reading)
+            known.readings.append(reading)
             self._shares = None
             if not self.email and (self._week is None or stamp >= self._week["captured_at"]):
                 self._week = _week(window, limits, stamp)
+
+    def _readings(self) -> list[tuple[str, float, int]]:
+        """Every reading of the weekly meter in the session files read. Called under the lock."""
+        return [reading for session in self._files.values() for reading in session.readings]
+
+    def load(self, files: dict[Path, Session], week: dict[str, Any] | None, now: datetime) -> None:
+        """Start from the session files `files` saved, without those a fresh count would not read: gone from disk,
+        unreadable or last written before HORIZON_DAYS. A folder without an account takes the saved weekly meter
+        `week` when it is newer, since _latest_week reads only the end of the newest files."""
+        oldest = (now - timedelta(days=HORIZON_DAYS)).timestamp()
+        kept: dict[Path, Session] = {}
+        for path, known in files.items():
+            try:
+                if path.stat().st_mtime >= oldest:
+                    kept[path] = known
+            except OSError:
+                continue
+        with self._lock:
+            self._files, self._shares = kept, None
+            if week is not None and not self.email and (self._week is None or week["captured_at"] > self._week["captured_at"]):
+                self._week = week
+        log.info("Codex use in %s resumes with %d of %d session files", self.home.name, len(kept), len(files))
 
     def _week_shares(self, hub: list[HubReading]) -> dict[Path, list[float]]:
         """Each call's share of the weekly limit, in percent: from the hub's readings `hub` in a folder on a provider
@@ -569,7 +599,7 @@ class AccountIndex:
         # readings of the same moment the higher comes first, so the lower one adds nothing.
         events = sorted(
             [(stamp, 0, 0.0, path, at) for path, session in self._files.items() for at, (stamp, _) in enumerate(session.added)]
-            + [(stamp, 1, -used, None, resets) for stamp, used, resets in self._readings],
+            + [(stamp, 1, -used, None, resets) for stamp, used, resets in self._readings()],
             key=lambda event: event[:3])
         # Each week by when it first said it resets, since that jitters by seconds between readings.
         weeks: list[int] = []
@@ -635,7 +665,7 @@ class AccountIndex:
                 weeks = _hub_weeks(hub, since.timestamp(), now.timestamp())
             else:
                 found: list[int] = []
-                for stamp, _, resets in self._readings:
+                for stamp, _, resets in self._readings():
                     if stamp >= start and all(abs(each - resets) > SAME_WEEK_SECONDS for each in found):
                         found.append(resets)
                 weeks = len(found)
@@ -739,8 +769,12 @@ class CodexIndex:
     def __init__(self, homes: tuple[Path, ...]) -> None:
         self.accounts = [AccountIndex(home) for home in homes]
         self.ready_at: str | None = None
+        self._caches: dict[str, dict[str, Any]] | None = {}
 
     def refresh(self, now: datetime) -> None:
+        # Cleared first, so after a failed refresh each page poll builds the table itself and fails loudly or shows
+        # the accounts' current state, not a stale table.
+        self._caches = None
         for account in self.accounts:
             account.refresh(now)
         on_hub = [account.home.name for account in self.accounts if account.on_hub]
@@ -748,6 +782,28 @@ class CodexIndex:
             log.error("Codex folders %s all run on a provider of their own: each counts the hub's whole use, so Usage "
                       "counts it %d times", ", ".join(on_hub), len(on_hub))
         self.ready_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        # Worked out here and not per page poll: with many session files, building it is slow.
+        # Built after ready_at, so a session whose state cannot be compared leaves the usage counted.
+        self._caches = self._build_caches()
+
+    def save(self, path: Path) -> None:
+        """Save every account's session files read, and its weekly meter, to `path`. Called by the thread that
+        refreshes, the only one that changes the files, so they are pickled without the lock and the page's polls do
+        not wait."""
+        resume.save(path, {account.home: (account._files, account._week if not account.email else None) for account in self.accounts})
+
+    def load(self, path: Path, now: datetime) -> None:
+        """Start each account from what `save` saved in `path`; an account it holds nothing for counts it all."""
+        state = resume.load(path, "Codex")
+        if state is None:
+            return
+        for account in self.accounts:
+            saved = state.get(account.home)
+            if saved is None:
+                log.info("no Codex use of %s saved in %s; counting it all", account.home.name, path)
+                continue
+            files, week = saved
+            account.load(files, week, now)
 
     def ask_accounts(self, command: str) -> None:
         """Ask Codex about every signed-in account: its banked resets, and whether its sign-in still works."""
@@ -780,11 +836,17 @@ class CodexIndex:
         return [{"email": account.email, "folder": account.home.name, "week": week} for account, week in listed if account.email or week]
 
     def caches(self) -> dict[str, dict[str, Any]]:
-        """What Codex's prompt cache likely holds of each session, from every account, by session id, in the shape of
-        spend.SpendIndex.caches: the latest call's input and until when it likely stays warm (CACHE_MINUTES,
-        measured, not stated by Codex). The latest state over all accounts counts, so a session whose latest state
-        is a compaction, or a count without the call's own tokens, has none. Cockpit holds no Codex prices, so
-        `cold_usd` is None, and the index does not follow the model, so `model` is None."""
+        """What Codex's prompt cache likely holds of each session, from every account, by session id, as of the
+        latest refresh, in the shape of spend.SpendIndex.caches: the latest call's input and until when it likely
+        stays warm (CACHE_MINUTES, an estimate). The latest state over all accounts counts, so a
+        session whose latest state is a compaction, or a count without the call's own tokens, has none. Cockpit
+        holds no Codex prices, so `cold_usd` is None, and the index does not follow the model, so `model` is None."""
+        caches = self._caches
+        if caches is None:
+            return self._build_caches()
+        return caches
+
+    def _build_caches(self) -> dict[str, dict[str, Any]]:
         latest: dict[str, tuple[datetime, int]] = {}
         for account in self.accounts:
             for session_id, (called_at, tokens) in account.latest_inputs().items():

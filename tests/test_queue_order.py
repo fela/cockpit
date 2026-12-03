@@ -10,7 +10,7 @@ import pytest
 
 from cockpit import db
 from tests.conftest import SESSION_A, World
-from tests.test_api import add_item, agent_client, put_card, put_item, put_step, queue_ids, run_sql, start_timer
+from tests.test_api import add_item, agent_client, put_card, put_item, put_step, queue_ids, run_sql, start_sweep, start_timer
 from tests.test_db import database_at
 
 
@@ -26,13 +26,15 @@ def set_priority(world: World, key: str, priority: str) -> None:
     assert edited.status_code == 200, edited.text
 
 
-def test_a_step_scored_well_above_a_queued_one_takes_its_place(world: World) -> None:
+def test_a_step_scored_above_a_queued_one_takes_its_place_whatever_the_gap(world: World) -> None:
+    # SPEC RANK-19: the four places hold the four best-ranked steps, so the list shows the order the user gets them in.
     steps = [put_card(world, f"n{n}", ask=f"Step {n}", score=70 - n)["step"] for n in range(4)]
-    close = put_card(world, "close", ask="Close call", score=77)["step"]  # within PLACE_MARGIN of the lowest
-    assert close["id"] in queue_ids(world)[1]
+    close = put_card(world, "close", ask="Close call", score=68)["step"]  # one point above the lowest
+    queue, ready = queue_ids(world)
+    assert close["id"] in queue and ready == [steps[3]["id"]]
     strong = put_card(world, "strong", ask="Strong step", score=90)["step"]
     queue, ready = queue_ids(world)
-    assert queue[0] == strong["id"] and steps[3]["id"] in ready and len(queue) == 4
+    assert queue[0] == strong["id"] and set(ready) == {steps[2]["id"], steps[3]["id"]} and len(queue) == 4
 
 
 def test_priority_and_kind_of_step_give_no_place_of_their_own(world: World) -> None:
@@ -89,12 +91,11 @@ def test_the_user_s_take_back_puts_the_step_at_the_top(world: World) -> None:
     assert queue_ids(world)[0][0] == steps[3]["id"]
 
 
-def test_the_user_s_own_take_and_a_started_step_keep_their_places(world: World) -> None:
+def test_the_user_s_own_take_and_the_step_they_are_on_keep_their_places(world: World) -> None:
     steps = [put_card(world, f"n{n}", ask=f"Step {n}", score=40 - n)["step"] for n in range(4)]
     weak = put_card(world, "weak", ask="Weak step", score=10)["step"]
     assert world.client.post(f"/api/steps/{weak['id']}/take", json={}, headers=world.user()).status_code == 200
     start_timer(world, steps[1]["id"])
-    assert world.client.post(f"/api/steps/{steps[1]['id']}/timer/pause", headers=world.user()).status_code == 200
     first = put_card(world, "reply:1", ask="Share the list with Alex?", score=90)["step"]
     second = put_card(world, "reply:2", ask="Invite Ana too?", score=90)["step"]
     third = put_card(world, "reply:3", ask="Invite Ana too?", score=90)["step"]
@@ -155,7 +156,7 @@ def test_a_sweep_s_scores_swap_places_once_it_finishes(world: World) -> None:
     quick = put_card(world, "quick", ask="Quick to-do", score=75)["step"]
     others = [put_card(world, f"n{n}", ask=f"Step {n}", score=70)["step"] for n in range(3)]
     waiting = put_card(world, "read", ask="Read the result", score=50)["step"]
-    sweep = agent_client(world).post("/api/sweeps/start", json={"reorder": False}, headers=world.agent()).json()
+    sweep = start_sweep(world)
     put_card(world, "read", score=86)
     # Another session's put in the middle of the sweep swaps nothing either.
     other = agent_client(world).post("/api/steps", json={"item_key": item["key"], "need": "other",
@@ -170,34 +171,21 @@ def test_a_sweep_s_scores_swap_places_once_it_finishes(world: World) -> None:
     assert quick["id"] in queue and waiting["id"] in queue and others[0]["id"] in ready
 
 
-def test_a_sweep_s_finish_swaps_places_whatever_the_gap(world: World) -> None:
+@pytest.mark.parametrize(("summary", "error"), [("Light: scores", ""), ("Fill: one task", ""),
+                                                ("Light: scores", "the sweeper stopped")])
+def test_a_sweep_s_finish_swaps_places_whatever_the_gap(world: World, summary: str, error: str) -> None:
+    # Puts during a sweep move no places; its finish swaps once, also after a fill or a failed sweep.
     put_item(world)
     queued = [put_card(world, f"n{n}", ask=f"Step {n}", score=70)["step"] for n in range(4)]
     waiting = put_card(world, "read", ask="Read the result", score=50)["step"]
-    put_card(world, "read", score=73)  # between sweeps, three points above a queued step move nothing
+    sweep = start_sweep(world)
+    put_card(world, "read", score=71)
     assert waiting["id"] in queue_ids(world)[1]
-    sweep = agent_client(world).post("/api/sweeps/start", json={"reorder": False}, headers=world.agent()).json()
-    put_card(world, "read", score=72)
-    finished = agent_client(world).post("/api/sweeps/finish", json={"sweep_id": sweep["id"], "summary": "Light: scores",
-                                                                     "error": ""}, headers=world.agent())
-    assert finished.status_code == 200, finished.text
-    queue, ready = queue_ids(world)
-    assert waiting["id"] in queue and len(ready) == 1 and ready[0] in {step["id"] for step in queued}
-
-
-@pytest.mark.parametrize(("summary", "error"), [("Fill: one task", ""), ("Light: scores", "the sweeper stopped")])
-def test_a_fill_or_failed_sweep_keeps_the_margin(world: World, summary: str, error: str) -> None:
-    put_item(world)
-    for n in range(4):
-        put_card(world, f"n{n}", ask=f"Step {n}", score=70)
-    waiting = put_card(world, "read", ask="Read the result", score=73)["step"]
-    sweep = agent_client(world).post("/api/sweeps/start", json={"reorder": False}, headers=world.agent()).json()
-    strong = put_card(world, "strong", ask="Strong ask", score=81)["step"]  # more than ten above: it still swaps
     finished = agent_client(world).post("/api/sweeps/finish", json={"sweep_id": sweep["id"], "summary": summary,
                                                                      "error": error}, headers=world.agent())
     assert finished.status_code == 200, finished.text
     queue, ready = queue_ids(world)
-    assert strong["id"] in queue and waiting["id"] in ready
+    assert waiting["id"] in queue and len(ready) == 1 and ready[0] in {step["id"] for step in queued}
 
 
 def test_the_migration_ends_only_the_takes_an_agent_s_return_made(tmp_path: Path) -> None:
@@ -311,13 +299,15 @@ def test_the_priority_picked_in_the_add_form_sets_the_item_s_priority(world: Wor
     assert refused.status_code == 400
 
 
-def test_the_user_s_close_lets_a_higher_waiting_step_replace_a_lower_one_whatever_the_gap(world: World) -> None:
-    # SPEC RANK-19: between presses a waiting step needs PLACE_MARGIN to take a place; the user's close
-    # re-sorts the queue once, so every waiting step scored above a movable queued one takes its place.
+def test_a_close_lets_the_step_the_user_worked_on_before_it_give_up_its_place(world: World) -> None:
+    # SPEC NEXT-16: a step the user timed keeps its place while they are on it. Their close moves them on, so with
+    # the press every waiting step scored above it takes its place, and the list shows the true order again.
     steps = [put_card(world, f"n{n}", ask=f"Step {n}", score=score)["step"] for n, score in enumerate((90, 80, 79, 70))]
+    start_timer(world, steps[3]["id"])
+    assert world.client.post(f"/api/steps/{steps[3]['id']}/timer/pause", headers=world.user()).status_code == 200
     first = put_card(world, "w1", ask="Waiting one", score=76)["step"]
     second = put_card(world, "w2", ask="Waiting two", score=74)["step"]
-    assert queue_ids(world)[1] == [first["id"], second["id"]]  # within PLACE_MARGIN of the 70
+    assert queue_ids(world)[1] == [first["id"], second["id"]]  # the 70 holds, and both are below the 79
     world.client.post(f"/api/steps/{steps[0]['id']}/done", json={}, headers=world.user())
     queue, ready = queue_ids(world)
     assert queue == [steps[1]["id"], steps[2]["id"], first["id"], second["id"]] and ready == [steps[3]["id"]]
@@ -325,6 +315,7 @@ def test_the_user_s_close_lets_a_higher_waiting_step_replace_a_lower_one_whateve
 
 def test_a_hand_off_re_sorts_but_an_agent_s_close_does_not(world: World) -> None:
     steps = [put_card(world, f"n{n}", ask=f"Step {n}", score=score)["step"] for n, score in enumerate((90, 85, 80, 70))]
+    start_sweep(world)  # its puts move no places
     first = put_card(world, "w1", ask="Waiting one", score=78)["step"]
     second = put_card(world, "w2", ask="Waiting two", score=75)["step"]
     third = put_card(world, "w3", ask="Waiting three", score=74)["step"]
@@ -338,10 +329,9 @@ def test_a_hand_off_re_sorts_but_an_agent_s_close_does_not(world: World) -> None
     assert {second["id"], third["id"]} <= set(queue) and ready == [steps[3]["id"]]
 
 
-def test_a_close_leaves_a_step_the_user_started_in_its_place(world: World) -> None:
+def test_a_close_leaves_the_step_whose_timer_runs_in_its_place(world: World) -> None:
     steps = [put_card(world, f"n{n}", ask=f"Step {n}", score=score)["step"] for n, score in enumerate((90, 80, 79, 70))]
     start_timer(world, steps[3]["id"])
-    assert world.client.post(f"/api/steps/{steps[3]['id']}/timer/pause", headers=world.user()).status_code == 200
     first = put_card(world, "w1", ask="Waiting one", score=76)["step"]
     second = put_card(world, "w2", ask="Waiting two", score=74)["step"]
     world.client.post(f"/api/steps/{steps[0]['id']}/done", json={}, headers=world.user())
@@ -352,6 +342,7 @@ def test_a_close_leaves_a_step_the_user_started_in_its_place(world: World) -> No
 def test_closing_a_waiting_step_leaves_the_queue_as_it_is(world: World) -> None:
     # The press frees no place, and the page draws no move (`resorted` in app.js), so the server makes none either.
     steps = [put_card(world, f"n{n}", ask=f"Step {n}", score=score)["step"] for n, score in enumerate((90, 80, 79, 70))]
+    start_sweep(world)  # its puts move no places
     first = put_card(world, "w1", ask="Waiting one", score=76)["step"]
     second = put_card(world, "w2", ask="Waiting two", score=72)["step"]
     world.client.post(f"/api/steps/{second['id']}/dismiss", json={}, headers=world.user())
@@ -365,6 +356,7 @@ def test_closing_a_snoozed_step_leaves_the_queue_as_it_is(world: World) -> None:
     slept = world.client.post(f"/api/steps/{steps[0]['id']}/snooze", json={"until": "2099-01-01T08:00:00Z"}, headers=world.user())
     assert slept.status_code == 200, slept.text
     filler = put_card(world, "n4", ask="Step 4", score=69)["step"]
+    start_sweep(world)  # its puts move no places
     first = put_card(world, "w1", ask="Waiting one", score=76)["step"]
     second = put_card(world, "w2", ask="Waiting two", score=74)["step"]
     before = queue_ids(world)

@@ -86,6 +86,8 @@ async function main() {
       const row = page.locator(`#sidebar li.warn-row:not(.motion-ghost)[data-session="${ID}"]`);
       await row.waitFor({ state: "attached" });
       assert.match(await row.textContent(), /Setup: Example landing page/);
+      // Waiting starts folded and draws its rows only when open; the snooze checks below find the warning's row there.
+      await page.evaluate(() => { ui.open.add("sidebar:waiting"); ui.closed.delete("sidebar:waiting"); render(false); });
       const openCard = async (id) => {
         if (phone) await page.evaluate(() => setPhoneScreen(true, false));
         await settled();

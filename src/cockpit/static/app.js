@@ -85,6 +85,8 @@ const reopened = takeReopened();
 
 const ui = {
   state: null,
+  // The step whose card last showed in Next up and the task picture it first showed (liftCover).
+  coverSeen: null,
   // Cockpit's time zone and any question about the browser's (zones.state, SPEC CONTROL-32), from the last report.
   zone: null,
   // The composers a poll left in place this redraw (render).
@@ -129,6 +131,8 @@ const ui = {
   // Per queue step: its hold on the server, asked or granted, with the place time it is for (holdPlace); it goes
   // when the step leaves the queue or comes back with a new place time (placeSteps).
   holdAsks: new Map(),
+  // The step the page last asked the server to hold: the server keeps the place of the step the user touched last.
+  lastHold: null,
   // Steps the page placed in a place the server has not given them yet (a freed place `refilled` fills before the
   // close's answer comes): id → whether this press placed it. Their hold is asked once the server queues them.
   holdLater: new Map(),
@@ -206,6 +210,12 @@ const ui = {
   releaseTimer: null,
   // Per permission request id: why the server refused the user's last answer, shown on the card.
   requestErrors: new Map(),
+  // The keys of requestErrors whose answer met Cockpit restarting, each with ui.tick when it did: the card holds its
+  // buttons until a state asked after that comes.
+  restartHeld: new Map(),
+  // By the same keys, the toast that said such an answer failed while its card's notice was out of view
+  // (watchRequestNotice).
+  requestToasts: new Map(),
   // The team typed into the first-use question so far (see `teamAsk`).
   teamDraft: "",
   // Per figure frame's address: the height its page last reported (see `fitFigure`).
@@ -217,6 +227,11 @@ const ui = {
   // What the last render drew from (see `drawnPrint`): an action's confirming state that
   // matches it needs no second redraw.
   drawnPrint: "",
+  // The `lastKnown` time the last render drew its live statuses with: a change draws them again.
+  drawnLastKnown: null,
+  // Set while the browser is offline and kept until Cockpit sends a state again: the live statuses read as last
+  // known until then, also while the connection is back but Cockpit has not answered yet.
+  outOfTouch: !navigator.onLine,
   // Since when the page has read the state without a long gap (`refresh`).
   watchedSince: null,
   refreshing: false,
@@ -390,9 +405,10 @@ const ui = {
   // Images on their way up, per item id: [{id: "local-<n>", url, savedId}], shown from the local
   // blob until the state lists the saved image (`savedId`, set once the server took it).
   uploading: new Map(),
-  // Images waiting in a message box to go with its words (SPEC MSG-18), by the box's key: entries as `uploading`'s,
-  // their `savedId` and `savedOn` (the item) set once uploaded, so a refused Send does not upload them twice.
-  composerImages: new Map(),
+  // Files waiting in a message box to go with its words (SPEC MSG-18), by the box's key: entries as `uploading`'s plus
+  // a `kind`, "image" or "file", their `savedId` and `savedOn` (the item) set once uploaded, so a refused Send does not
+  // upload them twice.
+  composerFiles: new Map(),
   // Adds still running, by the new item's id: Add more on that item waits for its Add, whose first message carries
   // the text it was made with (CONTROL-18).
   addsRunning: new Map(),
@@ -647,9 +663,14 @@ function rememberOpen(el, save) {
   el.addEventListener("toggle", () => save(el.open));
 }
 
+// Whether the disclosure `key` shows open: as the user last left it, else as it starts.
+function disclosureOpen(key, openByDefault) {
+  return ui.open.has(key) || (openByDefault && !ui.closed.has(key));
+}
+
 function disclosure(key, cls, summary, body, openByDefault) {
   const el = h("details", { class: cls });
-  el.open = ui.open.has(key) || (openByDefault && !ui.closed.has(key));
+  el.open = disclosureOpen(key, openByDefault);
   rememberOpen(el, (open) => {
     if (open) { ui.open.add(key); ui.closed.delete(key); } else { ui.open.delete(key); ui.closed.add(key); }
   });
@@ -873,9 +894,27 @@ async function readState(path) {
   stateSnapshot = structuredClone(next);
   stateCursor = result.response.headers.get("x-cockpit-state");
   // Save only the fully reconstructed state, never a delta tied to an in-memory cursor.
-  window.CockpitOffline?.save("/api/state", next).catch((error) => logError("saving the offline board", error));
+  boardToSave = { board: stateSnapshot, readAt: Date.now() };
+  if (Date.now() - boardSavedAt >= BOARD_SAVE_MS) saveBoard();
   return next;
 }
+
+// The saved copy of the board, shown first on the next load (UI-91), is written at most every 30 seconds and when
+// the page is hidden: each save copies the whole board and makes every other open Cockpit tab read it back.
+const BOARD_SAVE_MS = 30 * 1000;
+let boardToSave = null;
+let boardSavedAt = 0;
+function saveBoard() {
+  if (!boardToSave) return;
+  const { board, readAt } = boardToSave;
+  boardToSave = null;
+  boardSavedAt = Date.now();
+  window.CockpitOffline?.save("/api/state", board, readAt).catch((error) => logError("saving the offline board", error));
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) saveBoard(); });
+addEventListener("pagehide", saveBoard);
+
+const RESTARTING_WORDS = "Cockpit may be restarting";
 
 function answer({ response, data }) {
   if (response.status === 401) {
@@ -883,11 +922,13 @@ function answer({ response, data }) {
     throw Object.assign(new Error("Signed out"), { status: 401 });
   }
   if (!response.ok) {
-    const error = new Error(data.detail || `Cockpit answered ${response.status}`);
+    // A 502 with no words of Cockpit's own is likely its proxy's: Cockpit is not running, as during a restart.
+    const error = new Error(data.detail || (response.status === 502 ? RESTARTING_WORDS : `Cockpit answered ${response.status}`));
     // The status, for callers that expect one refusal (a 409 for a step that closed meanwhile), and whether
     // Cockpit stopped during the action, so it may or may not have happened (actions.CUT_OFF).
     error.status = response.status;
     error.cutOff = Boolean(data.cut_off);
+    error.restarting = !data.detail && response.status === 502;
     throw error;
   }
   return data;
@@ -923,6 +964,7 @@ async function refresh(saved = null) {
   ui.refreshing = true;
   const okBefore = ui.lastOk;
   const watchedBefore = ui.watchedSince;
+  let arrived = false;
   try {
     const asked = ++ui.tick;
     const askedAt = Date.now();
@@ -954,7 +996,19 @@ async function refresh(saved = null) {
     const usagePrint = JSON.stringify([usage, window.cockpitPart?.usageKey?.(state)]);
     const usageChanged = usagePrint !== ui.usagePrint;
     ui.state = state;
+    arrived = true;
     ui.savedState = Boolean(saved);
+    // Cockpit answers again, so the request cards a restart held take answers again (codexRequestCard). A state asked
+    // before the answer failed may have come before Cockpit went away. The redraw shortcut below would keep the held
+    // buttons on screen, so the card draws again.
+    if (!saved) {
+      for (const [key, heldAt] of ui.restartHeld) {
+        if (heldAt >= asked) continue;
+        ui.restartHeld.delete(key);
+        ui.requestErrors.delete(key);
+        ui.pendingRender = true;
+      }
+    }
     forgetListedMentions(state);
     // Drafts typed on another device come into their boxes (draft-sync.js); a state kept from before has none newer.
     const draftsTaken = !saved && window.CockpitDraftSync.take(state.drafts, askedAt);
@@ -979,19 +1033,21 @@ async function refresh(saved = null) {
     if (!ui.lastOk || okAt - ui.lastOk > ARRIVED_MS) ui.watchedSince = okAt.getTime();
     if (!saved) ui.lastOk = okAt;
     ui.error = saved ? SAVED_PAGE_NOTE : "";
+    if (!saved) ui.outOfTouch = false;
     ui.catchUpFailed = false;
     forgetSentMarks(state);
     settleUploads(state);
     noticeSideAnswers(state);
     const usageGenerationBefore = usageGeneration;
     const fresh = Date.now() - ui.renderedAt < RERENDER_MS;
-    if (ui.actionRender && !ui.pending.size && !ui.pendingRender && fresh && drawnPrint(state) === ui.drawnPrint) {
+    const relabel = ui.drawnLastKnown !== lastKnown();
+    if (ui.actionRender && !ui.pending.size && !ui.pendingRender && fresh && !relabel && drawnPrint(state) === ui.drawnPrint) {
       // The user's change already drew this state before the server confirmed it: a second
       // redraw would only restart the motion. The queue keeps the order it shows.
       ui.actionRender = false;
       ui.order = shownOrder(state.queue);
       renderStatus();
-    } else if (changed || draftsTaken || !fresh || ui.pendingRender || ui.actionRender
+    } else if (changed || draftsTaken || !fresh || relabel || ui.pendingRender || ui.actionRender
       || (dropped && drawnPrint(drawn(state)) !== ui.drawnPrint)) safeRender();
     else renderStatus();
     if (usageChanged && usageGeneration === usageGenerationBefore) renderUsage(state);
@@ -1012,7 +1068,10 @@ async function refresh(saved = null) {
     endCatchUp();
     // Reload gives an older page the code for the running Cockpit's state.
     ui.error = newerVersion() ? `this page is older than the running Cockpit; press Reload (${error.message})` : error.message;
-    renderStatus();
+    // The live statuses read as last known from the moment the header dot turns red. A state that came and failed to
+    // draw would fail again, and Reload would not show.
+    if (ui.state && !arrived && ui.drawnLastKnown !== lastKnown()) safeRender();
+    else renderStatus();
     if (ui.state) Motion.redraw(() => renderBanner(ui.state), "poll");
     else {
       Loading.failed(document);
@@ -1111,15 +1170,17 @@ function drawn(state) {
 }
 
 // After a change that took steps from the user's queue (Done, Dismiss, Snooze, a hand-off, Task done, Close item),
-// each waiting step scored above a queued step the user has not worked on in its place takes that place, whatever
-// the gap, as store._resort_after_close does with the press: the queue moves once, with the close.
-// The highest waiting step meets the lowest movable step first; an early look takes only an early look's place.
-// A step whose time runs out keeps its place (NEXT-60).
+// each waiting step scored above a queued step takes that place, as store._resort_after_close does with the press.
+// The close moves the user on from the steps they opened before it, so only the step whose timer runs keeps its
+// place for being worked on (store._user_on), with the steps they took to the top and those holding unsent words
+// (store._with_draft). The highest waiting step meets
+// the lowest movable step first; an early look takes only an early look's place. A step whose time runs out keeps
+// its place (NEXT-60).
 function resorted(before, after, order) {
   const still = new Set([...after.queue, ...after.ready_next].map((step) => step.id));
   if (!before.queue.some((step) => !still.has(step.id))) return after;
-  const movable = after.queue.filter((step) => !step.started_in_place && !ui.holdAsks.has(step.id) && !taken(step)
-    && !expiring(step) && !step.snoozed_until && !timerRuns(step)).sort((a, b) => a.score - b.score);
+  const movable = after.queue.filter((step) => !taken(step) && !expiring(step) && !step.snoozed_until
+    && !timerRuns(step) && !hasDraft(step.id)).sort((a, b) => a.score - b.score);
   const waiting = [...after.ready_next].sort(byRank);
   let shown = after;
   for (const early of [false, true]) {
@@ -1282,7 +1343,7 @@ function takePlace(state, step, startedInPlace) {
     const others = shown.queue.filter((other) => other.id !== step.id && !timerRuns(other));
     // An early look the user has not worked on waits first: the step the take sends back takes its place
     // (store.fill_queue, SPEC NEXT-42).
-    const fresh = others.filter((other) => !other.started_in_place);
+    const fresh = others.filter((other) => !other.started_in_place && !hasDraft(other.id));
     const back = fresh.filter((other) => other.early && !taken(other) && !other.snoozed_until).at(-1) || fresh.at(-1) || others.at(-1);
     if (!back) break;
     shown = withStep(shown, back, { queued_at: null, started_in_place: false });
@@ -1292,8 +1353,8 @@ function takePlace(state, step, startedInPlace) {
 
 // What the actions that take a step off the page say afterwards, and the action that undoes each.
 const ACTION_TOASTS = {
-  done: ["Done", (step) => act(step, "reopen")],
-  dismiss: ["Dismissed", (step) => act(step, "reopen")],
+  done: ["Done", (step) => act(step, "reopen", { item_id: step.item_id })],
+  dismiss: ["Dismissed", (step) => act(step, "reopen", { item_id: step.item_id })],
   snooze: ["Snoozed", (step) => act(step, "snooze", { until: null })],
 };
 // What a refusal of each action says first.
@@ -1388,10 +1449,14 @@ function tookBack(step, answer, following, takenMark) {
     ui.expanded.add(key);
     ui.expanded.add(`step:${step.id}`);
   }
-  // Its images stay on the item and go back above the box, to go with the words again (SPEC MSG-18).
-  const staged = new Set(stagedImages(key).map((entry) => entry.savedId));
-  const images = elsewhere ? [] : answer.unsent_images.filter((id) => !staged.has(id));
-  restoreStaged(key, images.map((id) => ({ id: `img-${++ui.sendCount}`, url: `/item-images/${id}`, file: null, savedId: id, savedOn: step.item_id })));
+  // Its images and files stay on the item and go back above the box, to go with the words again (SPEC MSG-18).
+  const staged = new Set(stagedFiles(key).map((entry) => `${entry.kind}:${entry.savedId}`));
+  const images = elsewhere ? [] : answer.unsent_images.filter((id) => !staged.has(`image:${id}`));
+  const files = elsewhere ? [] : (answer.unsent_files || []).filter((one) => !staged.has(`file:${one.id}`));
+  restoreStaged(key, [
+    ...images.map((id) => ({ id: `img-${++ui.sendCount}`, kind: "image", url: `/item-images/${id}`, file: null, savedId: id, savedOn: step.item_id })),
+    ...files.map((one) => ({ id: `file-${++ui.sendCount}`, kind: "file", name: one.name, size: one.size, file: null, savedId: one.id, savedOn: step.item_id })),
+  ]);
   // A Send made while this Take back was on its way (`handOffStep`) has its own receipt and its own notice
   // with Take back; this notice would take that one's place, and so let the newer message go at once.
   const later = ui.sent.get(step.id);
@@ -1585,7 +1650,7 @@ function finishItem(step, how, answer, note, images, reason, words, pressed) {
             if (how === "complete") await choicesSaved(step);
             // The session the page showed: the server refuses the finish when the step goes elsewhere now.
             const body = {
-              step_id: step.id, how, answer, note, images: await uploadStaged(step.item_id, images), reason,
+              step_id: step.id, how, answer, note, ...await uploadStaged(step.item_id, images), reason,
               session_id: step.target ? step.target.session_id : null,
             };
             return words ? apiWritten("POST", `/api/items/${step.item_id}/finish`, body, words) : api("POST", `/api/items/${step.item_id}/finish`, body);
@@ -1837,17 +1902,21 @@ function closeListed(step, items, card, pressed) {
   return finishing;
 }
 
+// The server's refusal to reopen a task merged into another task, or a step that moved with such a merge: trying
+// again gets the same answer.
+const MERGED_UNDO = /^(item \d+ was merged into|step \d+ moved from item \d+ to) item \d+$/;
+
 // Undo of Close these tasks: the tasks and the step (`own`) show again at once; once the close went through, the
 // server reopens each task it completed (`result.finished`, read once the close answered), one after the other, so
 // each step gets its place back, and then the step, when the press closed it (`result.step`) and its own task's
 // reopen did not already bring it back (a finish step, whose task is in `result.finished`). A reopen the server
-// refuses does not stop the others; the notice names what stayed closed and offers to try that again. Each press's
-// Undo is its own action, so one's does not swallow another's.
+// refuses does not stop the others; the notice names what stayed closed and offers to try that again, except a task
+// or the step that merged into another task, which stays closed (MERGED_UNDO). Each press's Undo is its own action,
+// so one's does not swallow another's.
 function reopenTasks(befores, own, finishing, result) {
   for (const before of [...befores, own]) for (const id of beforeIds(before)) ui.removedByUser.delete(id);
   return run(`reopen:tasks:${beforeIds(own).join(",")}:${befores.map((before) => before.itemId).join(",")}`, async () => {
     const failed = [];
-    let stepFailed = false;
     const sending = inTurn(async () => {
       if (!(await finishing)) return;
       await afterTimerPresses();
@@ -1860,9 +1929,11 @@ function reopenTasks(befores, own, finishing, result) {
       }
       if (result.step && result.step.status === "done" && !result.finished.includes(result.step.item_id)) {
         try {
-          await api("POST", `/api/steps/${result.step.id}/reopen`, {});
+          await api("POST", `/api/steps/${result.step.id}/reopen`, {
+            item_id: own.itemId,
+            undo_unconfirmed: failed.map((entry) => entry.itemId),
+          });
         } catch (error) {
-          stepFailed = true;
           failed.push({ itemId: null, error });
         }
       }
@@ -1872,11 +1943,13 @@ function reopenTasks(befores, own, finishing, result) {
     try {
       await optimistic((state) => [...befores, own].reduce((shown, before) => unfinished(shown, before), state), () => sending);
     } catch (error) {
-      const again = failed.filter((entry) => entry.itemId !== null).map((entry) => entry.itemId);
-      const count = again.length + (stepFailed ? 1 : 0);
-      const words = again.length ? `${plural(again.length, "task", "tasks")} not undone` : "Not undone";
-      throw Object.assign(refused(words, error), count
-        ? { retry: { label: "Try again", run: () => reopenTasks(befores.filter((before) => again.includes(before.itemId)), own, Promise.resolve(true), { finished: again, step: stepFailed ? result.step : null }) } }
+      const tasks = failed.filter((entry) => entry.itemId !== null).length;
+      const words = tasks ? `${plural(tasks, "task", "tasks")} not undone` : "Not undone";
+      const retried = failed.filter((entry) => !MERGED_UNDO.test(entry.error.message));
+      const again = retried.filter((entry) => entry.itemId !== null).map((entry) => entry.itemId);
+      const stepAgain = retried.some((entry) => entry.itemId === null);
+      throw Object.assign(refused(words, error), again.length || stepAgain
+        ? { retry: { label: "Try again", run: () => reopenTasks(befores.filter((before) => again.includes(before.itemId)), own, Promise.resolve(true), { finished: again, step: stepAgain ? result.step : null }) } }
         : {});
     }
   });
@@ -1933,13 +2006,13 @@ function secretBox(step, replyKey) {
     return el;
   };
   const name = field("name", { type: "text", class: "field secret-name", placeholder: "tasks-export-key", "aria-label": "Name",
-    pattern: "[A-Za-z0-9_\\-]{1,64}", maxlength: 64 });
+    pattern: "[A-Za-z0-9][A-Za-z0-9_\\-]{0,63}", maxlength: 64 });
   const value = field("value", { type: "password", class: "field secret-value", placeholder: "Value", "aria-label": "Value" });
   const close = () => { secretFields.delete(key); toggle(key); };
   const send = () => {
     const picked = secretFields.get(key) || {};
     if (!step.target || ui.busy.has(key)) return;
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(picked.name || "")) { name.focus(); toast("Name: letters, digits, - and _ only", true); return; }
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(picked.name || "")) { name.focus(); toast("Name: letters, digits, - and _, starting with a letter or digit", true); return; }
     if (!(picked.value || "").trim()) { value.focus(); toast("Paste the value first", true); return; }
     sendSecret(step, replyKey, key, picked.name, picked.value, target);
   };
@@ -2010,33 +2083,20 @@ function sendSecret(step, replyKey, key, name, value, target) {
   return giving;
 }
 
-// The close (CONTROL-15, CONTROL-17): every close of a task plays one of eleven animations from the close lab, picked
-// at random and never the same twice in a row. The key that closed it springs back from its press while light floods
-// it, and a ring leaves it, with sparks when the task is done (`sparks`); then the card, or the row, goes its
-// way: torn into paper pieces, stamped DONE, slung into the notice, burst into confetti, turned into coins, poured into
-// a portal, or, on the GPU (close-gpu.js), burnt from the key, burnt by flames climbing from the bottom, blown away as
-// dust, drained into the key or blasted apart. Copies do the moving, so the page redraws underneath at once, and the
-// CSS ones mostly move only transform and opacity, so the compositor runs them. The key goes down as the pointer does
-// (its `:active` look), so the press shows before the page redraws. `torn`: the step's card or the row, or null;
-// `pressed`: the key in it, or null. With reduced motion, a copy fades.
-const GPU_CLOSES = ["burn", "ignite", "snap", "vortex", "blast"];
-const CLOSES = {
-  tear: closeTear, stamp: closeStamp, slingshot: closeSlingshot, confetti: closeConfetti, coin: closeCoin, portal: closePortal,
-  ...Object.fromEntries(GPU_CLOSES.map((name) => [name, GpuCloses[name]])),
-};
-const CLOSE_IN = "cubic-bezier(0.5, 0, 0.75, 0)";
+// The close (CONTROL-15, CONTROL-17): every close of a task plays Snap (close-gpu.js). The key that closed it springs
+// back from its press while light floods it, and a ring leaves it, with sparks when the task is done (`sparks`); then
+// the card, or the row, breaks into dust that the wind blows up and to the right. A copy does the moving, so the page
+// redraws underneath at once. The key goes down as the pointer does (its `:active` look), so the press shows before
+// the page redraws. `torn`: the step's card or the row, or null; `pressed`: the key in it, or null. The copy fades
+// instead with reduced motion, before the GPU is ready, and for a card the GPU can't paint: an embedded page, video
+// or canvas in it would show blank.
 const CLOSE_SPRING = "cubic-bezier(0.2, 0.9, 0.3, 1.35)";
-let lastClose = null;
 
 function closeAnimation(torn, pressed, sparks) {
   const from = torn && torn.getBoundingClientRect();
   if (!from || !from.width) return;
-  // The GPU closes join the pick once their shaders are ready, for a card it can paint: an embedded page, video or
-  // canvas in it would show blank.
-  const gpu = GpuCloses.ready() && !torn.querySelector("iframe, video, canvas");
-  const names = Object.keys(CLOSES).filter((name) => name !== lastClose && (gpu || !GPU_CLOSES.includes(name)));
-  const name = REDUCED.matches ? "fade" : names[Math.floor(Math.random() * names.length)];
-  if (name !== "fade") lastClose = name;
+  const snap = !REDUCED.matches && GpuCloses.ready() && !torn.querySelector("iframe, video, canvas");
+  const name = snap ? "snap" : "fade";
   const key = pressed && torn.contains(pressed) ? pressed.getBoundingClientRect() : null;
   // Read before the copies go in, so the press forces no style work: how far down the key is now (the
   // pointer's press, or none from the keyboard) and its corners, for the ring.
@@ -2048,44 +2108,23 @@ function closeAnimation(torn, pressed, sparks) {
   const copy = closeCopy(torn, from, ground);
   if (key) delete pressed.dataset.pressed;
   const close = {
-    name, from, key, sparks, copy,
+    name, from, copy,
     // Where the key's middle is, in the page and in the card's own pixels; the card's middle without a key.
     x: key ? key.left + key.width / 2 : from.left + from.width / 2,
     y: key ? key.top + key.height / 2 : from.top + from.height / 2,
     pressIn: key && down > 0.99 ? 90 : 0,
   };
-  close.kx = close.x - from.left;
-  close.ky = close.y - from.top;
+  // On Next up the step after this one is drawn under the copy at once, so the card leaves with the next step
+  // already there. That step starts a shade darker and lightens as the card leaves.
+  if (torn.closest("#next")) Motion.coverNext();
   if (name === "fade") {
-    if (torn.closest("#next")) Motion.coverNext();
     const sheet = closePiece(close, from, copy);
     sheet.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 300, fill: "both" }).finished.catch(() => {}).then(() => sheet.remove());
     if (torn.closest("#next")) Motion.arrive(() => sheet.isConnected ? cardLeft(sheet) : 0);
-    return;
+  } else {
+    GpuCloses.snap(close);
   }
-  // On Next up the step after this one is drawn under the copy at once, so the card burns, tears or flies off
-  // the page with the next step already there. That step starts a shade darker and lightens as the
-  // card leaves.
-  const onNext = Boolean(torn.closest("#next"));
-  if (onNext) Motion.coverNext();
-  const had = new Set(document.querySelectorAll(".close-fx, .tear-piece"));
-  CLOSES[name](close);
-  if (onNext) Motion.arrive(() => cardGone(had));
-  if (key) pressKey(copy.hasAttribute("data-pressed") ? copy : copy.querySelector("[data-pressed]"), key, corners, down, close.pressIn, sparks);
-}
-
-// How long from now until the card a close just tore, stamped or flung is out of sight: the end of the longest
-// animation on the boxes it added (those not in `had`) that hold a copy of the card. NaN while there are none or
-// none of them moves yet (Tear and Portal build their pieces a frame or more later), and on the GPU closes, which
-// draw the card on a canvas.
-function cardGone(had) {
-  let end = NaN;
-  for (const piece of document.querySelectorAll(".close-fx, .tear-piece")) {
-    if (had.has(piece) || !piece.querySelector(".close-copy")) continue;
-    const left = cardLeft(piece);
-    if (!Number.isNaN(left)) end = Number.isNaN(end) ? left : Math.max(end, left);
-  }
-  return end;
+  if (key && !REDUCED.matches) pressKey(copy.hasAttribute("data-pressed") ? copy : copy.querySelector("[data-pressed]"), key, corners, down, close.pressIn, sparks);
 }
 
 // The ms until the last finite animation on `piece` itself ends: those inside it are the card's own (a pulse on a
@@ -2102,13 +2141,19 @@ function cardLeft(piece) {
 }
 
 // A copy of `el` at its size (`from`), out of the page's reach: no ids, no step, no pointer. A row is
-// see-through on its list; its copy takes the colour it stands on (`ground`).
+// see-through on its list; its copy takes the colour it stands on (`ground`). The copy sits outside `#next`, so
+// `#next > .next-card`'s padding misses it, and a phone card's margin, which reaches 16 px past the page's sides,
+// would shift it: it takes `el`'s padding as measured and no margin.
 function closeCopy(el, from, ground) {
+  const look = getComputedStyle(el);
   const copy = el.cloneNode(true);
   copy.removeAttribute("data-step");
   for (const inner of copy.querySelectorAll("[id]")) inner.removeAttribute("id");
   copy.classList.add("close-copy");
-  Object.assign(copy.style, { width: `${from.width}px`, height: `${from.height}px`, background: ground });
+  Object.assign(copy.style, {
+    width: `${from.width}px`, height: `${from.height}px`, background: ground, margin: "0",
+    paddingTop: look.paddingTop, paddingRight: look.paddingRight, paddingBottom: look.paddingBottom, paddingLeft: look.paddingLeft,
+  });
   return copy;
 }
 
@@ -2166,311 +2211,6 @@ function noticePop(mark, after, size = 1.7) {
     { duration: 380, delay: after, easing: EASE_OUT });
 }
 
-// Tear: the card tears from the key and breaks into many pieces that spin and fall away. The pieces are built
-// a few a frame while the key springs back, and start together as it settles.
-function closeTear(close) {
-  const { from } = close;
-  const sheet = closePiece(close, from, close.copy);
-  sheet.classList.add("tear-piece");
-  const tearAt = document.timeline.currentTime + close.pressIn + 200;
-  requestAnimationFrame(() => {
-    const pieces = tearPieces(sheet, from, { x: close.kx, y: close.ky });
-    const built = [];
-    const build = () => {
-      const batch = pieces.splice(0, 3).map((make) => make());
-      for (const { piece } of batch) piece.dataset.close = close.name;
-      sheet.before(...batch.map(({ piece }) => piece));
-      built.push(...batch);
-      if (pieces.length) { requestAnimationFrame(build); return; }
-      const start = Math.max(tearAt, document.timeline.currentTime);
-      for (const { flight } of built) flight.startTime = start;
-      const gone = sheet.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 1, fill: "forwards" });
-      gone.startTime = start;
-      closeEnd(gone, sheet);
-    };
-    build();
-  });
-}
-
-// Stamp: a plum DONE stamp falls onto the card and slams down; the card squashes under it and jolts, ink rings
-// out, a beat of stillness, then the stamped card drops away.
-function closeStamp(close) {
-  const { from, pressIn } = close;
-  const { copy } = close;
-  const sheet = closePiece(close, from, copy);
-  const fit = Math.min(1, (from.height - 8) / 60, (from.width - 32) / 210);
-  const half = 105 * fit;
-  const sx = Math.max(16 + half, Math.min(from.width - 16 - half, from.width * 0.58));
-  const sy = from.height * 0.45;
-  const stamp = h("div", { class: "close-stamp", text: "Done" });
-  Object.assign(stamp.style, { left: `${sx}px`, top: `${sy}px` });
-  const ring = h("div", { class: "close-ring" });
-  Object.assign(ring.style, { left: `${sx - 30}px`, top: `${sy - 30}px` });
-  sheet.append(stamp, ring);
-  const tilt = -9 + jitterOf(4);
-  const fall = 110;
-  const hit = pressIn + fall;
-  stamp.animate([
-    { transform: `translate(-50%, -50%) rotate(${tilt - 8}deg) scale(${2.6 * fit})`, opacity: 0 },
-    { opacity: 1, offset: 0.4 },
-    { transform: `translate(-50%, -50%) rotate(${tilt}deg) scale(${fit})`, opacity: 1 },
-  ], { duration: fall, delay: pressIn, easing: CLOSE_IN, fill: "both" });
-  // The impact: the card squashes and jolts, and an ink ring leaves the stamp.
-  const jolt = [5, 3.4, 2, 1, 0.4].map((px) => `translate(${jitterOf(2 * px).toFixed(1)}px, ${jitterOf(2 * px).toFixed(1)}px)`);
-  copy.animate([
-    { transform: "none" }, { transform: `${jolt[0]} scale(1.012, 0.965)` }, { transform: `${jolt[1]} scale(0.995, 1.008)` },
-    { transform: jolt[2] }, { transform: jolt[3] }, { transform: jolt[4] }, { transform: "none" },
-  ], { duration: 220, delay: hit, easing: "ease-out" });
-  ring.animate([{ transform: "scale(0.6)", opacity: 0.9 }, { transform: `scale(${(half * 2 / 60) * 1.6})`, opacity: 0 }],
-    { duration: 340, delay: hit, easing: EASE_OUT });
-  closeEnd(sheet.animate([
-    { transform: "none", opacity: 1 },
-    { transform: "translateY(-6px) scale(1.01)", opacity: 1, offset: 0.25 },
-    { transform: "translateY(60px) scale(0.94) rotate(1.5deg)", opacity: 0 },
-  ], { duration: 300, delay: hit + 90, easing: CLOSE_IN, fill: "both" }), sheet);
-}
-
-// The stamp's worn ink: a mask of specks, drawn once while the page is idle.
-(window.requestIdleCallback || setTimeout)(() => {
-  const canvas = h("canvas", { width: "160", height: "160" });
-  const paint = canvas.getContext("2d");
-  paint.fillRect(0, 0, 160, 160);
-  paint.globalCompositeOperation = "destination-out";
-  for (let i = 0; i < 900; i += 1) {
-    paint.fillStyle = `rgba(0, 0, 0, ${Math.random() * 0.9})`;
-    paint.beginPath();
-    paint.arc(Math.random() * 160, Math.random() * 160, Math.random() * 1.8, 0, Math.PI * 2);
-    paint.fill();
-  }
-  document.documentElement.style.setProperty("--close-grunge", `url(${canvas.toDataURL()})`);
-});
-
-// Slingshot: the card pulls back as if on a band, stretches as it launches, and streaks to where the close is
-// counted (`noticeMark`: Finished this week, or the closed notice's check), which swells as it lands.
-function closeSlingshot(close) {
-  const { from, pressIn } = close;
-  const sheet = closePiece(close, from, close.copy, { transformOrigin: "50% 50%" });
-  const pull = 10;
-  const pullFor = 90;
-  const fly = 260;
-  requestAnimationFrame(() => {
-    const mark = noticeMark();
-    const dx = mark.x - (from.left + from.width / 2);
-    const dy = mark.y - (from.top + from.height / 2);
-    const length = Math.hypot(dx, dy) || 1;
-    const ux = dx / length;
-    const uy = dy / length;
-    const angle = (Math.atan2(dy, dx) * 180) / Math.PI;
-    const total = pullFor + fly;
-    const back = pullFor / total;
-    const stretch = `rotate(${angle}deg) scale(1.08, 0.94) rotate(${-angle}deg)`;
-    closeEnd(sheet.animate([
-      { transform: "none", easing: "cubic-bezier(0.3, 0, 0.2, 1)" },
-      { transform: `translate(${-ux * pull}px, ${-uy * pull}px) scale(0.975)`, offset: back, easing: "cubic-bezier(0.6, 0, 0.9, 0.6)" },
-      { transform: `translate(${dx * 0.35}px, ${dy * 0.35}px) ${stretch} scale(0.66)`, offset: back + (1 - back) * 0.4, opacity: 1 },
-      { transform: `translate(${dx}px, ${dy}px) scale(0.03)`, opacity: 0 },
-    ], { duration: total, delay: pressIn, fill: "both" }), sheet);
-    // Streaks behind it.
-    for (let i = 0; i < 3; i += 1) {
-      const sx = from.left + from.width / 2 + jitterOf(from.width * 0.6);
-      const sy = from.top + from.height / 2 + jitterOf(from.height * 0.5);
-      const reach = Math.min(length, 260);
-      const streak = closePiece(close, { left: sx - reach, top: sy - 1, width: reach, height: 2 }, null, { transformOrigin: "100% 50%" });
-      streak.classList.add("close-streak");
-      const turn = `rotate(${angle}deg)`;
-      closeEnd(streak.animate([
-        { transform: `${turn} translateX(0) scaleX(0)`, opacity: 0 },
-        { transform: `${turn} translateX(${length * 0.4}px) scaleX(1)`, opacity: 0.8, offset: 0.4 },
-        { transform: `${turn} translateX(${length}px) scaleX(0.2)`, opacity: 0 },
-      ], { duration: fly * 0.9, delay: pressIn + pullFor + i * 25, easing: "cubic-bezier(0.4, 0, 0.6, 1)", fill: "both" }), streak);
-    }
-    noticePop(mark, pressIn + total - 10);
-  });
-}
-
-// Confetti: the card swells a touch, then shrinks into the key as a confetti cannon fires from it: paper
-// pieces flip in three dimensions, slow in the air and fall.
-function closeConfetti(close) {
-  const { from, pressIn } = close;
-  const sheet = closePiece(close, from, close.copy, { transformOrigin: `${close.kx}px ${close.ky}px` });
-  closeEnd(sheet.animate([
-    { transform: "scale(1)", opacity: 1 },
-    { transform: "scale(1.02)", offset: 0.25, opacity: 1, easing: "cubic-bezier(0.5, 0, 0.9, 0.5)" },
-    { transform: "scale(0.02)", opacity: 0 },
-  ], { duration: 260, delay: pressIn, fill: "both" }), sheet);
-  const width = close.key ? close.key.width : 40;
-  const pieces = [];
-  for (let i = 0; i < 90; i += 1) {
-    const angle = ((-90 + jitterOf(70)) * Math.PI) / 180;
-    const speed = 850 * (0.45 + Math.random() * 0.55);
-    pieces.push({ kind: "paper", x: close.x + jitterOf(width * 0.6), y: close.y, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed,
-      g: 1500, drag: 3.2, w: 6 + Math.random() * 4, h: 3 + Math.random() * 2, rot: Math.random() * 6, vr: jitterOf(14),
-      flip: Math.random() * 6, vf: 8 + Math.random() * 10, c: CONFETTI_COLOURS[i % CONFETTI_COLOURS.length], life: 0.9 + Math.random() * 0.5, t: -(pressIn + 140) / 1000 });
-  }
-  for (let i = 0; i < 10; i += 1) {
-    const angle = (i / 10) * Math.PI * 2 + jitterOf(0.4);
-    const speed = 260 + Math.random() * 260;
-    pieces.push({ kind: "spark", x: close.x, y: close.y, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed,
-      g: 300, drag: 6, w: 2.4, c: CONFETTI_COLOURS[i % CONFETTI_COLOURS.length], life: 0.32 + Math.random() * 0.18, t: -(pressIn + 120) / 1000 });
-  }
-  throwConfetti(close, pieces);
-}
-
-const CONFETTI_COLOURS = ["oklch(0.5 0.16 318)", "oklch(0.62 0.17 318)", "oklch(0.78 0.11 318)", "oklch(0.555 0.145 52)", "oklch(0.85 0.12 85)"];
-const confetti = { canvas: null, pieces: [], last: 0, scale: 1 };
-
-// Confetti and sparks on one canvas over the page, drawn only while pieces fly, and gone once they land.
-function throwConfetti(close, pieces) {
-  confetti.pieces.push(...pieces);
-  if (confetti.canvas) return;
-  const canvas = h("canvas", { class: "close-fx close-confetti", "aria-hidden": "true", "data-close": close.name });
-  confetti.scale = Math.min(2, window.devicePixelRatio || 1);
-  canvas.width = Math.round(innerWidth * confetti.scale);
-  canvas.height = Math.round(innerHeight * confetti.scale);
-  document.body.append(canvas);
-  confetti.canvas = canvas;
-  confetti.last = performance.now();
-  requestAnimationFrame(drawConfetti);
-}
-
-function drawConfetti(now) {
-  const { canvas, scale } = confetti;
-  const dt = Math.min(0.05, (now - confetti.last) / 1000);
-  confetti.last = now;
-  const paint = canvas.getContext("2d");
-  paint.setTransform(1, 0, 0, 1, 0, 0);
-  paint.clearRect(0, 0, canvas.width, canvas.height);
-  paint.setTransform(scale, 0, 0, scale, 0, 0);
-  confetti.pieces = confetti.pieces.filter((piece) => {
-    piece.t += dt;
-    if (piece.t < 0) return true;
-    if (piece.t > piece.life) return false;
-    piece.vy += piece.g * dt;
-    const slow = Math.exp(-piece.drag * dt);
-    piece.vx *= slow;
-    piece.vy *= slow;
-    piece.x += piece.vx * dt;
-    piece.y += piece.vy * dt;
-    const s = piece.t / piece.life;
-    paint.globalAlpha = s < 0.6 ? 1 : 1 - (s - 0.6) / 0.4;
-    if (piece.kind === "spark") {
-      paint.strokeStyle = piece.c;
-      paint.lineWidth = piece.w * (1 - s * 0.7);
-      paint.lineCap = "round";
-      paint.beginPath();
-      paint.moveTo(piece.x, piece.y);
-      paint.lineTo(piece.x - piece.vx * 0.035, piece.y - piece.vy * 0.035);
-      paint.stroke();
-    } else {
-      piece.rot += piece.vr * dt;
-      piece.flip += piece.vf * dt;
-      const cos = Math.cos(piece.rot);
-      const sin = Math.sin(piece.rot);
-      const tilt = Math.cos(piece.flip);
-      paint.setTransform(scale * cos, scale * sin, -scale * sin * tilt, scale * cos * tilt, scale * piece.x, scale * piece.y);
-      paint.fillStyle = piece.c;
-      paint.fillRect(-piece.w / 2, -piece.h / 2, piece.w, piece.h);
-      paint.setTransform(scale, 0, 0, scale, 0, 0);
-    }
-    return true;
-  });
-  paint.globalAlpha = 1;
-  if (confetti.pieces.length) { requestAnimationFrame(drawConfetti); return; }
-  canvas.remove();
-  confetti.canvas = null;
-}
-
-// Coin: the card collapses into the key, and three plum coins pop out of it, spin as they arc up and drop
-// where the close is counted (`noticeMark`: Finished this week, or the closed notice's check), which swells at
-// each catch.
-function closeCoin(close) {
-  const { from, pressIn } = close;
-  const sheet = closePiece(close, from, close.copy, { transformOrigin: `${close.kx}px ${close.ky}px` });
-  closeEnd(sheet.animate([
-    { transform: "scale(1)", opacity: 1, easing: "cubic-bezier(0.55, 0, 0.8, 0.4)" },
-    { transform: "scale(0.04)", opacity: 0 },
-  ], { duration: 200, delay: pressIn, fill: "both" }), sheet);
-  const size = 26;
-  const coins = 3;
-  const fly = 300;
-  requestAnimationFrame(() => {
-    const mark = noticeMark();
-    for (let i = 0; i < coins; i += 1) {
-      const coin = closePiece(close, { left: close.x - size / 2, top: close.y - size / 2, width: size, height: size }, null);
-      coin.classList.add("close-coin");
-      coin.textContent = "+";
-      const dx = mark.x - close.x + jitterOf(10);
-      const dy = mark.y - close.y;
-      const side = (i - (coins - 1) / 2) * 34;
-      const delay = pressIn + 120 + i * 55;
-      const frames = [];
-      for (let j = 0; j <= 12; j += 1) {
-        const u = j / 12;
-        // Out from the key to the side first, then a curve into the notice.
-        const pop = Math.sin((Math.min(1, u * 3) * Math.PI) / 2) * (1 - u);
-        const x = dx * u * u + side * pop;
-        const y = dy * u - 70 * 4 * u * (1 - u) - 18 * pop;
-        const grow = u < 0.15 ? 0.3 + (u / 0.15) * 0.95 : 1.25 - 0.75 * u;
-        frames.push({ offset: u, transform: `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) rotateY(${(u * 540).toFixed(0)}deg) scale(${grow.toFixed(3)})`, opacity: u > 0.92 ? 0 : 1 });
-      }
-      closeEnd(coin.animate(frames, { duration: fly, delay, easing: "cubic-bezier(0.3, 0, 0.6, 1)", fill: "both" }), coin);
-      noticePop(mark, delay + fly - 20, i ? 1.35 : 1.7);
-    }
-  });
-}
-
-// Portal: a plum portal opens at the key and the card pours into it like cloth through a ring: slices of it
-// nearest the key narrow and vanish first, the far ones follow. Each slice is a clipped copy that moves; one
-// whole copy holds the card while the slices are built a few a frame, with the key's spring going on in each.
-function closePortal(close) {
-  const { from, pressIn } = close;
-  const sheet = closePiece(close, from, close.copy);
-  const slices = Math.max(4, Math.min(14, Math.round(from.height / 18)));
-  const tall = from.height / slices;
-  const mouth = 34;
-  const pour = 300;
-  const lag = 110;
-  const portal = closePiece(close, { left: close.x - mouth, top: close.y - mouth * 0.35, width: mouth * 2, height: mouth * 0.7 }, null);
-  portal.classList.add("close-portal");
-  closeEnd(portal.animate([
-    { transform: "scale(0)" }, { transform: "scale(1.1)", offset: 0.18, easing: "ease-out" }, { transform: "scale(1)", offset: 0.8 }, { transform: "scale(0)" },
-  ], { duration: pour + lag + 120, delay: pressIn, easing: "cubic-bezier(0.3, 0.7, 0.4, 1)", fill: "both" }), portal);
-  const pourAt = document.timeline.currentTime + pressIn + 40;
-  const far = Math.max(close.ky, from.height - close.ky) || 1;
-  requestAnimationFrame(() => {
-    const twin = movingClone(sheet.firstChild);
-    const left = Array.from({ length: slices }, (_, i) => i);
-    const pours = [];
-    const build = () => {
-      for (const i of left.splice(0, 4)) {
-        const top = i * tall;
-        const copy = twin();
-        copy.style.top = `${-top}px`;
-        const slice = closePiece(close, { left: from.left, top: from.top + top, width: from.width, height: tall + 0.6 }, copy,
-          { transformOrigin: `${close.kx}px ${tall / 2}px` });
-        slice.classList.add("close-slice");
-        sheet.before(slice);
-        const rise = close.ky - (top + tall / 2);
-        const flow = slice.animate([
-          { transform: "none", opacity: 1, easing: "cubic-bezier(0.5, 0, 0.75, 0)" },
-          { transform: `translateY(${rise * 0.35}px) scale(0.55, 0.8)`, offset: 0.55, opacity: 1, easing: "cubic-bezier(0.2, 0, 0.6, 1)" },
-          { transform: `translateY(${rise}px) scale(0.02, 0.2)`, opacity: 0.3 },
-        ], { duration: pour, delay: (Math.abs(rise) / far) * lag, fill: "both" });
-        flow.pause();
-        closeEnd(flow, slice);
-        pours.push(flow);
-      }
-      if (left.length) { requestAnimationFrame(build); return; }
-      const start = Math.max(pourAt, document.timeline.currentTime);
-      for (const flow of pours) flow.startTime = start;
-      const gone = sheet.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 1, fill: "forwards" });
-      gone.startTime = start;
-      closeEnd(gone, sheet);
-    };
-    build();
-  });
-}
-
 // The key in the copy (`button`, or null) springs back from the press while light floods it from the
 // middle, and a ring with the key's `corners` leaves the key at `at`. `down`: the key's scale as it is now;
 // pressed from the keyboard it is 1, and the key first goes down here, for `pressIn` ms.
@@ -2497,158 +2237,6 @@ function pressKey(button, at, corners, down, pressIn, sparks) {
   ring.animate([{ transform: "scale(1)", opacity: 0.9 }, { transform: `scale(${1 + 28 / at.width}, ${1 + 28 / at.height})`, opacity: 0 }],
     { duration: 600, delay: pressIn + 20, easing: EASE_OUT, fill: "both" }).finished.catch(() => {}).then(() => ring.remove());
   if (sparks) burst(at.left + at.width / 2, at.top + at.height / 2, pressIn + 20);
-}
-
-// The pieces the copy in `sheet` (at `from`) tears into, as functions that each build one piece and return it
-// with its flight, paused. A jagged tear runs from top to foot through `at`, the key's middle in the copy's
-// own pixels; finer cracks cut each side into pieces about 130 px across, at most 3 by 4 a side. The two
-// sides tug and swing open round the foot of the tear, then each piece flies off on its own, the ones by the
-// key first, spinning as paper does, and falls away. The pieces share their edges exactly, so they make the
-// copy whole until they move. Each piece is a copy clipped to its shape, with a torn edge a shade off the
-// card on every side that was torn; its box is the shape's, so its layer stays small.
-function tearPieces(sheet, from, at) {
-  const w = from.width;
-  const tall = from.height;
-  const tearX = Math.min(Math.max(at.x, w * 0.25), w * 0.75);
-  const left = Math.min(3, Math.max(1, Math.round(tearX / 130)));
-  const right = Math.min(3, Math.max(1, Math.round((w - tearX) / 130)));
-  const xs = [...Array.from({ length: left }, (_, i) => (tearX * i) / left), tearX,
-    ...Array.from({ length: right }, (_, i) => tearX + ((w - tearX) * (i + 1)) / right)];
-  const rows = Math.min(4, Math.max(1, Math.round(tall / 130)));
-  const ys = Array.from({ length: rows + 1 }, (_, j) => (tall * j) / rows);
-  const cols = xs.length - 1;
-  // The corners where cracks meet move off the grid; the tear's own corners stay near its line.
-  const corner = xs.map((x, i) => ys.map((y, j) => [
-    i === 0 || i === cols ? x : x + jitterOf(i === left ? 10 : (xs[i + 1] - xs[i - 1]) * 0.22),
-    j === 0 || j === rows ? y : y + jitterOf((ys[j + 1] - ys[j - 1]) * 0.25),
-  ]));
-  // An edge from a to b: straight on the copy's border, otherwise teeth every few pixels.
-  const edge = (a, b, torn, rough, step) => {
-    if (!torn) return [a, b];
-    const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
-    const count = Math.max(1, Math.round(length / step));
-    const normal = [(a[1] - b[1]) / length, (b[0] - a[0]) / length];
-    const points = [a];
-    for (let k = 1; k < count; k += 1) {
-      const off = jitterOf(rough * 2);
-      points.push([a[0] + ((b[0] - a[0]) * k) / count + normal[0] * off, a[1] + ((b[1] - a[1]) * k) / count + normal[1] * off]);
-    }
-    points.push(b);
-    return points;
-  };
-  const across = xs.map((_, i) => ys.map((_, j) => i < cols && edge(corner[i][j], corner[i + 1][j], j > 0 && j < rows, 2.2, 11)));
-  const down = xs.map((_, i) => ys.map((_, j) => j < rows && edge(corner[i][j], corner[i][j + 1], i > 0 && i < cols, i === left ? 3.5 : 2.2, i === left ? 7 : 11)));
-  // The sides swing open round the foot of the tear by an angle that keeps a far corner within 40 px.
-  const foot = [corner[left][rows][0], tall];
-  const open = Math.min(9, (40 / Math.max(foot[0], w - foot[0])) * (180 / Math.PI));
-  const reachFromKey = Math.hypot(Math.max(tearX, w - tearX), Math.max(at.y, tall - at.y)) || 1;
-  // What moves inside the copy (the key's spring, its flood of light) goes on moving inside every piece.
-  const twin = movingClone(sheet.firstChild);
-  const pieces = [];
-  for (let i = 0; i < cols; i += 1) {
-    for (let j = 0; j < rows; j += 1) pieces.push(() => {
-      const sides = [
-        { points: across[i][j], torn: j > 0 },
-        { points: down[i + 1][j], torn: i + 1 < cols },
-        { points: [...across[i][j + 1]].reverse(), torn: j + 1 < rows },
-        { points: [...down[i][j]].reverse(), torn: i > 0 },
-      ];
-      const outline = sides.flatMap((side, n) => (n ? side.points.slice(1) : side.points)).slice(0, -1);
-      const box = {
-        left: Math.floor(Math.min(...outline.map(([x]) => x))), top: Math.floor(Math.min(...outline.map(([, y]) => y))),
-        right: Math.ceil(Math.max(...outline.map(([x]) => x))), bottom: Math.ceil(Math.max(...outline.map(([, y]) => y))),
-      };
-      const pw = box.right - box.left;
-      const ph = box.bottom - box.top;
-      const local = ([x, y]) => `${(x - box.left).toFixed(1)}px ${(y - box.top).toFixed(1)}px`;
-      const copy = twin();
-      Object.assign(copy.style, { left: `${-box.left}px`, top: `${-box.top}px` });
-      const piece = h("div", { class: "tear-piece tear-shard", "aria-hidden": "true" }, copy);
-      piece.inert = true;
-      const lines = sides.filter((side) => side.torn)
-        .map((side) => `<polyline points="${side.points.map(([x, y]) => `${(x - box.left).toFixed(1)},${(y - box.top).toFixed(1)}`).join(" ")}"/>`);
-      piece.insertAdjacentHTML("beforeend", `<svg class="tear-edge" viewBox="0 0 ${pw} ${ph}" width="${pw}" height="${ph}">${lines.join("")}</svg>`);
-      const middle = [(box.left + box.right) / 2, (box.top + box.bottom) / 2];
-      Object.assign(piece.style, {
-        left: `${from.left + box.left}px`, top: `${from.top + box.top}px`, width: `${pw}px`, height: `${ph}px`,
-        clipPath: `polygon(${outline.map(local).join(", ")})`, transformOrigin: `${middle[0] - box.left}px ${middle[1] - box.top}px`,
-      });
-      return { piece, flight: flyAway(piece, middle, i < left ? -1 : 1, { foot, open, at: [tearX, at.y], reach: reachFromKey }) };
-    });
-  }
-  return pieces;
-}
-
-// Makes copies of `source` in which what moves inside it (the key's spring, its flood of light) goes on
-// moving, in step with it.
-function movingClone(source) {
-  const moving = [source, ...source.querySelectorAll("*")].flatMap((el, n) => el.getAnimations().map((anim) => ({ n, anim })));
-  return () => {
-    const copy = source.cloneNode(true);
-    const twins = moving.length ? [copy, ...copy.querySelectorAll("*")] : [];
-    for (const { n, anim } of moving) {
-      const twin = twins[n].animate(anim.effect.getKeyframes(), anim.effect.getTiming());
-      if (anim.startTime === null) twin.currentTime = anim.currentTime;
-      else twin.startTime = anim.startTime;
-    }
-    return copy;
-  };
-}
-
-// One piece's flight. `middle`: its middle in the copy's pixels; `dir`: its side of the tear. Until it goes,
-// it turns with its side round the foot of the tear (written as a turn round its own middle and a shift);
-// then it is thrown away from the key and up a little, falls under gravity, spins in three dimensions and
-// shrinks, and fades over the last part. The flight is sampled into keyframes run at an even pace. Returns
-// the flight paused at its start; setting its start time sets it off.
-function flyAway(piece, middle, dir, tear) {
-  const toFoot = [middle[0] - tear.foot[0], middle[1] - tear.foot[1]];
-  const swung = (dx, dy, deg) => {
-    const turn = (deg * Math.PI) / 180;
-    return {
-      x: dx + toFoot[0] * Math.cos(turn) - toFoot[1] * Math.sin(turn) - toFoot[0],
-      y: dy + toFoot[0] * Math.sin(turn) + toFoot[1] * Math.cos(turn) - toFoot[1],
-      z: deg, rx: 0, ry: 0, scale: 1, opacity: 1,
-    };
-  };
-  const away = [middle[0] - tear.at[0], middle[1] - tear.at[1]];
-  const distance = Math.hypot(away[0], away[1]) || 1;
-  const near = distance / tear.reach;
-  const launch = 250 + near * 170 + Math.random() * 50;
-  const flying = 820 + Math.random() * 220;
-  const total = launch + flying;
-  const open = swung(dir * 12, -4, dir * tear.open);
-  const speed = [dir * 70 + (away[0] / distance) * 190 + jitterOf(80), -(150 + Math.random() * 170) + (away[1] / distance) * 110];
-  const spin = { z: dir * (35 + Math.random() * 150), rx: jitterOf(300), ry: jitterOf(300) };
-  const frames = [
-    { at: 0, pose: swung(0, 0, 0), easing: "cubic-bezier(0.3, 0, 0.2, 1)" },
-    { at: 90, pose: swung(dir * 2, -3, dir * tear.open * 0.12), easing: "cubic-bezier(0.2, 0.8, 0.3, 1)" },
-    { at: 250, pose: open, easing: "linear" },
-  ];
-  if (launch > 251) frames.push({ at: launch, pose: open, easing: "linear" });
-  const samples = 10;
-  for (let k = 1; k <= samples; k += 1) {
-    const s = k / samples;
-    const t = (s * flying) / 1000;
-    const turned = 1 - (1 - s) ** 1.6;
-    frames.push({ at: launch + s * flying, easing: "linear", pose: {
-      x: open.x + speed[0] * t, y: open.y + speed[1] * t + 1000 * t * t,
-      z: open.z + spin.z * turned, rx: spin.rx * turned, ry: spin.ry * turned,
-      scale: 1 - 0.2 * s, opacity: s < 0.55 ? 1 : 1 - (s - 0.55) / 0.45,
-    } });
-  }
-  const flight = piece.animate(frames.map(({ at, pose, easing }) => ({
-    offset: at / total,
-    easing,
-    opacity: pose.opacity,
-    transform: `perspective(700px) translate(${pose.x.toFixed(1)}px, ${pose.y.toFixed(1)}px) rotate(${pose.z.toFixed(2)}deg) rotateX(${pose.rx.toFixed(1)}deg) rotateY(${pose.ry.toFixed(1)}deg) scale(${pose.scale.toFixed(3)})`,
-  })), { duration: total, fill: "both" });
-  flight.pause();
-  flight.finished.catch(() => {}).then(() => piece.remove());
-  return flight;
-}
-
-function jitterOf(size) {
-  return (Math.random() - 0.5) * size;
 }
 
 // Sparks from the key's middle, `after` milliseconds into the press.
@@ -2853,10 +2441,10 @@ function sendMessage(key, context, where, label, step) {
   const sent = ui.drafts.get(key) || "";
   const text = sent.trim();
   if (!text) return null;
-  // The box's staged images go on the message's task (SPEC MSG-18); a message with none keeps them and its words.
+  // The box's staged files go on the message's task (SPEC MSG-18); a message with none keeps them and its words.
   const itemId = messageItem(context, step, where);
-  if (stagedImages(key).length && itemId === null) {
-    toast("Not sent: images go on a task, and this message has none. Remove the images, or send from the task", true);
+  if (stagedFiles(key).length && itemId === null) {
+    toast("Not sent: files go on a task, and this message has none. Remove the files, or send from the task", true);
     return null;
   }
   // A to-do the user added has no session until its first message started one. Words sent meanwhile to the box's
@@ -2869,7 +2457,7 @@ function sendMessage(key, context, where, label, step) {
     const choice = ui.choices.get(key) || null;
     takeDraft(key);
     ui.expanded.delete(key);
-    // Its images go on the to-do, which the first session's message lists (delivery._new_item_session).
+    // Its files go on the to-do, which the first session's message lists (delivery._new_item_session).
     const staged = takeStaged(key);
     return sendMore(todo, key, sent, choice, staged, () => {
       restoreStaged(key, staged);
@@ -2909,7 +2497,7 @@ function sendMessage(key, context, where, label, step) {
         async () => {
           if (handing) await handing;
           const ids = await uploadStaged(itemId, images);
-          return afterFinishes(() => apiWritten("POST", "/api/messages", { text, target: { ...context, ...where }, images: ids }, words));
+          return afterFinishes(() => apiWritten("POST", "/api/messages", { text, target: { ...context, ...where }, ...ids }, words));
         },
         () => {
           restoreStaged(key, images);
@@ -2951,7 +2539,7 @@ function reopenedByMessage(state, itemId) {
   if (!finishedTask(state, itemId) || !state.items.some((item) => item.id === itemId)) return state;
   const elsewhere = (step) => step.item_id !== itemId;
   const items = state.items.map((item) => (item.id === itemId
-    ? { ...item, stage: "building", waiting_on: [], archived: 0, ball: "agents", group: "busy", tip: "", tip_at: null, why: "", ended: null }
+    ? { ...item, stage: "building", waiting_on: [], archived: 0, ball: "agents", group: "busy", tip: "", tip_at: null, why: "", command: "", ended: null }
     : item));
   const closed = { ...state.closed_recently, items: state.closed_recently.items.filter((other) => other.id !== itemId) };
   return {
@@ -3201,7 +2789,7 @@ function handOffStep(step, text, where, images, label, fromRect, words, undo) {
         async () => {
           if (before) await before.request;
           await choicesSaved(step);
-          const body = { text, images: await uploadStaged(step.item_id, images), ...where };
+          const body = { text, ...await uploadStaged(step.item_id, images), ...where };
           return afterFinishes(() => (words ? apiWritten("POST", `/api/steps/${step.id}/hand-off`, body, words) : api("POST", `/api/steps/${step.id}/hand-off`, body)));
         },
         () => {
@@ -3369,9 +2957,10 @@ function takeBackDeadline(mark, message) {
   mark.takeBackTimer = setTimeout(expire, Math.max(0, mark.takeBackUntil - Date.now()));
 }
 // This box belongs to the notice and has no stored draft. Leaving asks while it holds words still being written.
+const followUpWriting = () => Boolean(document.querySelector("#toast:not([hidden]) .toast-follow textarea")?.value.trim());
+(window.leaveLoses ??= []).push(followUpWriting);
 addEventListener("beforeunload", (event) => {
-  const box = document.querySelector("#toast:not([hidden]) .toast-follow textarea");
-  if (box?.value.trim()) event.preventDefault();
+  if (followUpWriting()) event.preventDefault();
 });
 function offerFollowUp(shown, handing, mark, label, stepId) {
   const waiting = ui.toastWaiting;
@@ -5309,7 +4898,7 @@ function composer(key, { session, context, project, step, handOff, toSession }) 
   box.classList.toggle("filled", Boolean(area.value.trim()) || carried > 0);
   box.classList.toggle("drafted", Boolean(area.value.trim()));
   const sendButton = iconButton("send", "Send", { class: "button send", "data-key": "Ctrl+Enter", disabled: !area.value.trim() && !carried, onclick: send });
-  // The arrow attached to Send opens the other ways to send: Attach images, Ask and Fork.
+  // The arrow attached to Send opens the other ways to send: Attach files, Ask and Fork.
   const ways = h("details", { class: "menu send-ways" });
   const waysKey = `menu:send:${key}`;
   ways.open = ui.open.has(waysKey);
@@ -5326,22 +4915,22 @@ function composer(key, { session, context, project, step, handOff, toSession }) 
     title: step ? "Nothing goes back to this session; the step stays" : "Nothing goes back to this session",
     onclick: () => { closeWays(); forkSession(key, context.item_id, side.id, side.name); },
   }, h("span", { class: "menu-label" }, icon("fork"), "Fork"), h("span", { class: "when", text: "new item from this conversation" }));
-  // Images go with the words to the message's task (SPEC MSG-18), so the box takes them while it has one.
+  // Files go with the words to the message's task (SPEC MSG-18), so the box takes them while it has one.
   const attachable = () => messageItem(context, step, where()) !== null;
   const picker = h("input", {
-    type: "file", accept: [...IMAGE_TYPES].join(","), multiple: true, hidden: true, tabindex: "-1",
-    onchange: () => { stageComposerImages(key, imageFiles(picker)); picker.value = ""; },
+    type: "file", multiple: true, hidden: true, tabindex: "-1",
+    onchange: () => { stageComposerFiles(key, [...picker.files]); picker.value = ""; },
   });
   const attachButton = h("button", {
     class: "attach-way", type: "button", title: "They go on this task with your message",
     onclick: () => { closeWays(); picker.click(); },
-  }, h("span", { class: "menu-label" }, icon("image"), "Attach images"), h("span", { class: "when", text: "or paste or drop them in the box" }));
-  const staged = h("div", { class: "thumbs small composer-images", "data-staged": key, hidden: !stagedImages(key).length }, stagedThumbs(key));
+  }, h("span", { class: "menu-label" }, icon("doc"), "Attach files"), h("span", { class: "when", text: "or paste or drop them in the box" }));
+  const staged = h("div", { class: "thumbs small composer-images", "data-staged": key, hidden: !stagedFiles(key).length }, stagedThumbs(key));
   box.addEventListener("paste", (event) => {
-    const files = imageFiles(event.clipboardData);
+    const files = event.clipboardData ? [...event.clipboardData.files] : [];
     if (!files.length || !attachable()) return;
     event.preventDefault();
-    stageComposerImages(key, files);
+    stageComposerFiles(key, files);
   });
   const carriesFiles = (event) => event.dataTransfer && [...event.dataTransfer.types].includes("Files");
   box.addEventListener("dragover", (event) => {
@@ -5354,7 +4943,7 @@ function composer(key, { session, context, project, step, handOff, toSession }) 
     if (!carriesFiles(event) || !attachable()) return;
     event.preventDefault();
     box.classList.remove("drop-over");
-    stageComposerImages(key, imageFiles(event.dataTransfer));
+    stageComposerFiles(key, [...event.dataTransfer.files]);
   });
   const waysSummary = h("summary", { class: "button send-more", "aria-label": "Other ways to send", title: "Other ways to send" }, icon("chevron"));
   ways.append(waysSummary, h("div", { class: "menu-list" }, attachButton, askButton, forkButton));
@@ -5362,7 +4951,9 @@ function composer(key, { session, context, project, step, handOff, toSession }) 
     ui.choices.set(key, select.value);
     saveDrafts();
     const filled = Boolean(area.value.trim());
+    const revealed = (filled || carried > 0) && !box.classList.contains("filled");
     box.classList.toggle("filled", filled || carried > 0);
+    if (revealed) document.dispatchEvent(new CustomEvent("cockpit:shown", { detail: [box] }));
     box.classList.toggle("drafted", filled);
     sendButton.disabled = !filled && !carried;
     if (!filled) closeStartPicks(starting);
@@ -5404,7 +4995,7 @@ function composer(key, { session, context, project, step, handOff, toSession }) 
     starting.hidden = !fresh;
     // The buttons show only for a new session and once the box has words (an empty box drawn after Send too).
     if (!fresh || !area.value.trim()) closeStartPicks(starting);
-    // Ask and Fork go with the item's own session, so they show while the box writes to that session; Attach images
+    // Ask and Fork go with the item's own session, so they show while the box writes to that session; Attach files
     // while the message has a task. The arrow shows while one of them does.
     const withSide = Boolean(side) && select.value === `session:${side.id}`;
     if (askButton) askButton.hidden = !withSide;
@@ -5918,12 +5509,16 @@ function stepMenu(step, state, { group, about, full, closeOpen, secretKey, secre
     render(false);
     if (ui.open.has(taskKey)) document.querySelector(`[data-step="${step.id}"] .task-details`)?.scrollIntoView({ block: "nearest" });
   });
+  // The task's picture across the top of its card (liftCover); hiding it shows the task without one until shown again.
+  const picture = full && (full.cover_image_id || full.cover_hidden)
+    && entry("image", full.cover_hidden ? "Show picture" : "Hide picture", null,
+      () => patchItem(full, { cover_hidden: !full.cover_hidden }, null));
   const groups = [
     [...sessions, ...snooze, ...priority],
     timeEntries(step, full, group === "snoozed", close),
     [mark("good", "writing-good", "Good writing", null),
       mark("bad", "writing-bad", "Hard to understand", "Keep this step as an example of writing to avoid")],
-    [task],
+    [task, picture],
     [...about.map((line) => h("p", { class: "menu-note", text: line })),
       // Dismiss closes only this step; Close task closes the whole task and asks why (CONTROL-15).
       entry("x", "Dismiss this step: not needed", isNext ? "X" : null, () => act(step, "dismiss")),
@@ -6620,7 +6215,8 @@ const TIMER_PRESS_MS = 60e3;
 // `own`: as for setTimer; the press is sent at once either way, so the time counts from it.
 function sendTimer(stepId, running, own = true) {
   const at = Date.now();
-  const giveUpAt = performance.now() + TIMER_PRESS_MS;
+  const pressedAt = performance.now();
+  const giveUpAt = pressedAt + TIMER_PRESS_MS;
   const action = running ? "start" : "pause";
   const sequence = ++ui.timerPresses;
   return run(`timer:${stepId}:${action}:${sequence}`, async () => {
@@ -6638,6 +6234,14 @@ function sendTimer(stepId, running, own = true) {
       await optimistic((state) => timedState(state, stepId, running, at),
         () => sent.catch((error) => { if (error.status !== 409 || error.cutOff) throw error; }), null, own);
     } catch (error) {
+      // A press that waited behind an earlier one while Cockpit was out of reach, as in a restart, is the restart's:
+      // `cockpitAway` lets the server leave it unlogged when a restart explains it (CODE-2).
+      if (running && error.timerExpired && metAwaySince(pressedAt)) {
+        throw Object.assign(new Error("Timer not started: Cockpit was out of reach", { cause: error }), {
+          cockpitAway: true, tip: "The press waited for Cockpit, perhaps restarting, until it expired.",
+          retry: { label: "Start now", run: () => setTimer(stepId, true) },
+        });
+      }
       if (running && error.timerExpired) {
         throw Object.assign(refused("Timer not started", error), {
           tip: "The press expired before it was sent.",
@@ -6686,35 +6290,33 @@ function timerClockEl(spent) {
 function tickTimers() {
   checkIdle();
   if (document.hidden) return;
-  // A paused clock pulses with the seconds (TRACK-6); one class on the page keeps every paused clock in
-  // step, and a redraw does not restart it.
-  document.body.classList.toggle("pulse-dim");
-  for (const el of document.querySelectorAll("[data-timer-start]")) {
-    const text = timerClock(timerSeconds({ seconds: Number(el.dataset.timerSeconds), started_at: el.dataset.timerStart }));
-    if (el.textContent !== text) el.textContent = text;
-  }
-  for (const el of document.querySelectorAll("[data-total-since]")) {
-    const text = durationWords((Date.now() - Date.parse(el.dataset.totalSince)) / 1000);
-    if (el.textContent !== text) el.textContent = text;
-  }
-  for (const el of document.querySelectorAll("[data-ago]")) {
-    const text = ago(el.dataset.ago);
-    if (el.textContent !== text) el.textContent = text;
-    showFresh(el);
-  }
   // A step's time left (SPEC NEXT-60); once it runs out, the page draws once more, in the look after the time.
   // The card's band changes here, since a draw leaves a card alone while the user types in it.
   let ended = false;
-  for (const el of document.querySelectorAll("[data-expires]")) {
-    const expires_at = el.dataset.expires;
-    const left = secondsLeft(expires_at);
-    el.textContent = timerClock(left);
-    if (left === 0) {
-      el.removeAttribute("data-expires");
-      el.closest(".expiry-banner")?.replaceWith(expiryBanner({ expires_at }));
-      ended = true;
+  let paused = false;
+  for (const el of document.querySelectorAll(".paused-time,[data-timer-start],[data-total-since],[data-ago],[data-expires]")) {
+    if (el.classList.contains("paused-time")) { paused = true; continue; }
+    const data = el.dataset;
+    let text;
+    if (data.timerStart !== undefined) text = timerClock(timerSeconds({ seconds: Number(data.timerSeconds), started_at: data.timerStart }));
+    else if (data.totalSince !== undefined) text = durationWords((Date.now() - Date.parse(data.totalSince)) / 1000);
+    else if (data.ago !== undefined) text = ago(data.ago);
+    else {
+      const expires_at = data.expires;
+      const left = secondsLeft(expires_at);
+      text = timerClock(left);
+      if (left === 0) {
+        el.removeAttribute("data-expires");
+        el.closest(".expiry-banner")?.replaceWith(expiryBanner({ expires_at }));
+        ended = true;
+      }
     }
+    if (el.textContent !== text) el.textContent = text;
+    if (data.ago !== undefined) showFresh(el);
   }
+  // A paused clock pulses with the seconds (TRACK-6); one class on the page keeps every paused clock in
+  // step, and a redraw does not restart it.
+  if (paused) document.body.classList.toggle("pulse-dim");
   if (ended) safeRender();
 }
 
@@ -7543,7 +7145,7 @@ function reorderButton(step, state) {
 }
 
 // Whether the Resorted key shows on the step: the user holds it, and the queue's order changed under it or a step
-// scored well above it waits in Ready next because of it.
+// scored above it waits in Ready next because of it.
 function movedUnder(step, state) {
   if (!ui.placed.has(step.id)) return false;
   return Boolean(keptOut(state)) || state.queue.findIndex((other) => other.id === step.id) !== ui.order.indexOf(step.id);
@@ -7602,9 +7204,6 @@ document.addEventListener("pointermove", (event) => {
   pointerAt = event.pointerType === "touch" ? null : { x: event.clientX, y: event.clientY };
 }, { passive: true });
 
-// How far a ready-next step's score must pass a queued step's to take its place (store.PLACE_MARGIN).
-const PLACE_MARGIN = 10;
-
 // The strongest step in Ready next that would have taken a place by score, had the user not opened the step
 // (placed) that holds it.
 function keptOut(state) {
@@ -7613,7 +7212,7 @@ function keptOut(state) {
   // Another step takes an opened early look's place whatever the scores; an early look takes only an early look's
   // place (SPEC NEXT-42, store.fill_queue and store._stronger_first).
   const wouldTake = (waiting) => opened.some((step) => (step.early && !waiting.early)
-    || (!step.early === !waiting.early && waiting.score - step.score > PLACE_MARGIN));
+    || (!step.early === !waiting.early && waiting.score > step.score));
   // Other steps come before early looks, as when places fill (store._ordinary_first).
   return [...state.ready_next].sort(byRank).sort((a, b) => Boolean(a.early) - Boolean(b.early)).find(wouldTake) || null;
 }
@@ -7627,6 +7226,8 @@ function holdPlace(stepId) {
   const step = drawn(ui.state).queue.find((one) => one.id === stepId);
   const at = ui.order.indexOf(stepId);
   if (!step || at < 0) return;
+  // The user moved on to this step, so a step they opened before gives way like any other (NEXT-16).
+  releasePlaces(drawn(ui.state), stepId);
   const placedHere = !ui.placed.has(stepId);
   if (placedHere) ui.placed.set(stepId, at);
   // Kept as "Left your queue" if an agent closes it before the next redraw (keepLeftSteps).
@@ -7637,8 +7238,9 @@ function holdPlace(stepId) {
 // The server's hold for a step the page placed. A step that has its place only on this page so far waits in
 // `ui.holdLater` until the server queues it (`askLaterHolds`).
 function askHold(stepId, placedHere) {
-  // The server's hold lasts while the step keeps this place, also after Resorted, so it is asked once per place.
-  if (ui.holdAsks.has(stepId)) return;
+  // The server holds the step the user touched last (store._user_on), so a step asked before is asked again once the
+  // user held another one since.
+  if (ui.holdAsks.has(stepId) && ui.lastHold === stepId) return;
   const step = ui.state.queue.find((one) => one.id === stepId);
   if (!step) {
     if (!ui.holdLater.has(stepId)) ui.holdLater.set(stepId, placedHere);
@@ -7647,6 +7249,7 @@ function askHold(stepId, placedHere) {
   ui.holdLater.delete(stepId);
   const ask = { queuedAt: step.queued_at };
   ui.holdAsks.set(stepId, ask);
+  ui.lastHold = stepId;
   const forget = () => {
     if (ui.holdAsks.get(stepId) !== ask) return;
     ui.holdAsks.delete(stepId);
@@ -9005,7 +8608,9 @@ function warningMessageBox(warning) {
   sendButton.title = "Send: a new to-do with this warning attached, and a new session that starts on it";
   const shown = () => {
     const filled = Boolean(area.value.trim());
+    const revealed = filled && !box.classList.contains("filled");
     box.classList.toggle("filled", filled);
+    if (revealed) document.dispatchEvent(new CustomEvent("cockpit:shown", { detail: [box] }));
     box.classList.toggle("drafted", filled);
     sendButton.disabled = !filled;
   };
@@ -9336,7 +8941,8 @@ function emptyNotice(state) {
     if (working.length) {
       const names = working.slice(0, 2).map((session) => sessionLabel(session, ""));
       const rest = working.length - names.length;
-      parts.push(`${plural(working.length, "session", "sessions")} working: ${names.join(", ")}${rest ? ` and ${rest} more` : ""}.`);
+      const seen = lastKnown();
+      parts.push(`${plural(working.length, "session", "sessions")} ${seen ? `last seen working at ${seen}` : "working"}: ${names.join(", ")}${rest ? ` and ${rest} more` : ""}.`);
     }
     const finished = sweep && sweep.finished_at ? new Date(sweep.finished_at).getTime() : null;
     if (finished !== null) parts.push(`Last sweep ${ago(sweep.finished_at)}.`);
@@ -9358,27 +8964,40 @@ function renderNext(step, state) {
   // A to-do's step takes pasted and dropped images, as the item's row did before it showed only as its steps.
   const full = stepItem(step, state);
   const card = h("article", { class: `card next-card${step.left ? " left" : ""}${clockClass(step)}`,
-    "data-step": step.id, "data-parts": true, "data-drop-item": full && full.todo ? full.id : null }, mergedNote(state), stepBody(step, state, "next"),
+    "data-step": step.id, "data-parts": true, "data-drop-item": full && full.todo ? full.id : null }, stepBody(step, state, "next"),
     !step.left && draftCorner(step));
   // The Resorted key or the red arrows stand just before the heading, whose line the ⋯ key ends, so a banner or
   // context line above the heading moves them with the ⋯ (SPEC UI-52).
   const pin = reorderButton(step, state);
   if (pin) card.insertBefore(pin, card.querySelector(":scope > .destination-heading"));
+  liftCover(card, step, full);
   fill("next", card);
+  fitCover(card);
 }
 
-// One line on top of Next up for the items an agent closed with no finish step: their PR merged (CONTROL-15), a
-// fire-and-forget to-do finished (CONTROL-24) or a recurring run ended (CONTROL-33).
-function mergedNote(state) {
-  const closes = state.merged_closes;
-  if (closes.length === 0) return null;
-  const names = closes.map((close) => (close.pull ? `${close.pull} merged: ${close.title}` : `${close.title}: ${close.note}`));
-  const lines = closes.map((close) => (close.pull
-    ? `${close.pull} merged, so ${close.closed_by.replace(/^agent:/, "")} closed "${close.title}" at ${clock(close.closed_at)}`
-    : `${close.closed_by.replace(/^agent:/, "")} finished the ${close.recurring ? "recurring run" : "fire-and-forget to-do"} "${close.title}" at ${clock(close.closed_at)}: ${close.note}`));
-  return h("p", { class: "merged-note", title: `${lines.join("\n")}\nYou find ${closes.length === 1 ? "it" : "them"} under Finished this week. This line goes once you act on a step.` },
-    icon("done"), h("span", { text: `Closed: ${names.join("; ")}` }));
+// The task's picture across the top of Next up. A screenshot in the step's body stays in the body, whole,
+// since the banner's 3:1 crop would cut it (SPEC NEXT-68). Hide picture on the ⋯ hides the banner. A picture
+// set while the user reads a pictureless step waits for the next step's card, so the text stays put; `ui.coverSeen`
+// notes whether the step's card first showed one. A picture that replaces the shown one shows at once.
+function liftCover(card, step, item) {
+  if (item && item.cover_hidden) return;
+  if (!ui.coverSeen || ui.coverSeen.step !== step.id) ui.coverSeen = { step: step.id, cover: item ? item.cover_image_id : null };
+  if (!ui.coverSeen.cover || !item || !item.cover_image_id) return;
+  ui.coverSeen.cover = item.cover_image_id;
+  const image = h("img", { class: "figure-image", src: `/item-images/${ui.coverSeen.cover}`, alt: "" });
+  card.classList.add("has-cover");
+  card.prepend(h("div", { class: "card-cover" }, image));
 }
+
+// The banner reaches the card's edges whatever padding the layout gives the card.
+function fitCover(card) {
+  if (!card.classList.contains("has-cover")) return;
+  const style = getComputedStyle(card);
+  card.style.setProperty("--cover-top", style.paddingTop);
+  card.style.setProperty("--cover-left", style.paddingLeft);
+  card.style.setProperty("--cover-right", style.paddingRight);
+}
+window.addEventListener("resize", () => { const card = document.querySelector("#next > .next-card.has-cover"); if (card) fitCover(card); });
 
 // Who closed something, in words: the sweeper, Cockpit, a session by its name, or an agent by the name
 // it gave with --as.
@@ -9398,6 +9017,11 @@ function closerWords(actor, sessions) {
 function endedHow(entry, state) {
   const said = (words, note) => (note ? `${words}: ${note}` : words);
   if (entry.action === "archived") {
+    // A merged task has no Unarchive (closedItemRow), so its line names the task to go to instead.
+    if (entry.merged_into) {
+      const words = said(`Merged into task ${entry.merged_into} by ${closerWords(entry.closed_by, state.sessions)}`, entry.note);
+      return { kind: "archived", words, joined: state.items.find((item) => item.id === entry.merged_into) || { id: entry.merged_into } };
+    }
     return entry.closed_by === "user"
       ? { kind: "archived", words: said("Closed as not needed by you", entry.note) }
       : { kind: "archived", words: said(`Archived by ${closerWords(entry.closed_by, state.sessions)}`, entry.note) };
@@ -9411,8 +9035,20 @@ function endedHow(entry, state) {
 const ENDED_ICONS = { done: "check", handled: "check", archived: "archive" };
 
 function endedLine(how) {
-  return h("span", { class: `row-sub ended-line ${how.kind}`, title: how.words },
-    h("span", { class: `ended-icon ${how.kind}`, "aria-hidden": "true" }, icon(ENDED_ICONS[how.kind])), h("span", { text: how.words }));
+  const line = h("span", { class: `row-sub ended-line ${how.kind}`, title: how.words },
+    h("span", { class: `ended-icon ${how.kind}`, "aria-hidden": "true" }, icon(ENDED_ICONS[how.kind])),
+    how.joined ? joinedWords(how) : h("span", { text: how.words }));
+  Icons.markMentions(line);
+  return line;
+}
+
+// A merged task's words with "task N" a link to the task it joined, as a mention in page text is (SPEC UI-74).
+function joinedWords(how) {
+  const ref = `task ${how.joined.id}`;
+  const at = how.words.indexOf(ref);
+  return h("span", {}, how.words.slice(0, at),
+    h("a", { class: "item-ref", href: `/#item/${how.joined.id}`, title: how.joined.title, "data-project": how.joined.project || null, text: ref }),
+    how.words.slice(at + ref.length));
 }
 
 // When a finished task ended, for the order of Finished this week.
@@ -9423,7 +9059,8 @@ function endedAt(entry) {
 
 // A task closed as not needed in the last week, in Finished this week beside the done ones (SPEC VIEW-20): its
 // title, how it ended and who closed it, and Unarchive (VIEW-4). Search's Closed earlier group (VIEW-21) shows
-// older closed work the same way; a task done before this week has no Unarchive.
+// older closed work the same way; a task done before this week has no Unarchive, nor has a task merged into
+// another, as Cockpit refuses to unarchive it (NEXT-55).
 function closedItemRow(entry, state) {
   return h("div", { class: "row closed-item", "data-item": entry.id },
     h("div", { class: "row-head" },
@@ -9431,7 +9068,7 @@ function closedItemRow(entry, state) {
         h("div", { class: "row-line1" }, h("span", { class: "row-title", text: entry.title })),
         h("div", { class: "row-line2" }, cockpitChip(entry.project), endedLine(endedHow(entry, state)))),
       h("div", { class: "row-side" },
-        entry.action === "archived" && iconButton("back", "Unarchive", { class: "button small ghost reopen", onclick: () => unarchiveClosed(entry) }),
+        entry.action === "archived" && !entry.merged_into && iconButton("back", "Unarchive", { class: "button small ghost reopen", onclick: () => unarchiveClosed(entry) }),
         h("span", { class: "row-age", "data-time": entry.closed_at, title: "Closed", text: age(entry.closed_at) }))));
 }
 
@@ -10337,13 +9974,36 @@ function withoutCodexRequest(state, id) {
   return { ...state, codex_requests: (state.codex_requests || []).filter((other) => other.id !== id) };
 }
 
+// The toast that said a request's answer failed goes once the card's whole notice is in view, so the two never say it
+// twice; a toast shown since stays.
+let requestNotices = null;
+function watchRequestNotice(key, notice) {
+  requestNotices ||= new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.intersectionRatio < 1 || entry.boundingClientRect.height === 0) continue;
+      requestNotices.unobserve(entry.target);
+      const shown = ui.requestToasts.get(entry.target.dataset.toastFor);
+      if (shown === undefined) continue;
+      ui.requestToasts.delete(entry.target.dataset.toastFor);
+      if (ui.toastWaiting?.id === shown) ui.toastWaiting = null;
+      else if (toastShows(shown)) hideToast();
+    }
+  }, { threshold: 1 });
+  notice.dataset.toastFor = key;
+  requestNotices.observe(notice);
+}
+
 function codexRequestCard(request) {
   const p = request.params;
   const session = sessionMap(ui.state).get(p.threadId);
   const errorKey = `codex:${request.id}`;
+  const agent = providerName(request.provider || "codex");
   // An answer takes the card off at once, as on a Claude call's card (PERM-30); if Cockpit or Codex refuses it, the
   // card comes back with the reason on it. An answer to a secret question goes once from this page, like a sign-in
-  // code, never into the outbox's storage, and stays in its box until it went through.
+  // code, never into the outbox's storage, and stays in its box until it went through. An answer that met Cockpit
+  // restarting brings the card back with its buttons held until Cockpit answers again, so repeated presses during
+  // the restart cannot fail one after another. Codex's own process outlives a restart of Cockpit and keeps its
+  // request; Gemini's and Grok's run inside Cockpit, whose restart ends their turn and its requests.
   const send = (result, secret) => {
     ui.requestErrors.delete(errorKey);
     return run(`codex:${request.id}`, async () => {
@@ -10353,23 +10013,49 @@ function codexRequestCard(request) {
         try {
           return await (secret ? apiCredential(path, result) : api("POST", path, result));
         } catch (error) {
-          ui.requestErrors.set(errorKey, error.message);
+          if (error.restarting) {
+            ui.restartHeld.set(errorKey, ui.tick);
+            ui.requestErrors.set(errorKey, request.provider && request.provider !== "codex"
+              ? `Cockpit may be restarting, which would end ${agent}'s request. If it stays, answer again once Cockpit is back.`
+              : "Cockpit may be restarting. Answer again once it is back.");
+          } else ui.requestErrors.set(errorKey, error.message);
           throw new Error(`The answer did not go through, the request is back: ${error.message}`, { cause: error });
         }
       };
-      await optimistic((state) => withoutCodexRequest(state, request.id), answer, null);
+      try {
+        await optimistic((state) => withoutCodexRequest(state, request.id), answer, null);
+      } catch (error) {
+        // With the card back in view its notice says it. Otherwise a toast does, until the notice comes into view.
+        render(false);
+        logError("answering a request", error);
+        // A card leaving plays out on a copy (motion.js); the notice counts only on the card itself.
+        const notice = [...document.querySelectorAll(`#next [data-codex="${request.id}"] .answer-notice`)]
+          .find((el) => !el.closest(".motion-ghost, .close-copy"));
+        // A card the phone's list hides measures nothing.
+        const box = notice && notice.getBoundingClientRect();
+        if (box && box.height > 0 && box.top >= 0 && box.bottom <= window.innerHeight) return;
+        ui.requestToasts.set(errorKey, toast(error.message, true));
+        if (notice) watchRequestNotice(errorKey, notice);
+        return;
+      }
       for (const answers of [secretAnswers, questionPicks]) {
         for (const key of answers.keys()) if (key.startsWith(`codex:${request.id}:`)) answers.delete(key);
       }
     });
   };
-  const agent = providerName(request.provider || "codex");
   const title = request.method === "item/tool/requestUserInput" ? `${agent} needs your answer` : `${agent} requests permission`;
   const error = ui.requestErrors.get(errorKey);
+  const held = ui.restartHeld.has(errorKey) || null;
+  const notice = error && (held ? h("p", { class: "request-note answer-notice", role: "status" }, icon("retry"), h("span", { text: error }))
+    : h("p", { class: "request-error answer-notice", role: "alert" }, icon("alert"), h("span", { text: error })));
+  if (notice && ui.requestToasts.has(errorKey)) {
+    if (toastShows(ui.requestToasts.get(errorKey))) watchRequestNotice(errorKey, notice);
+    else ui.requestToasts.delete(errorKey);
+  }
   const content = h("div", { class: "blocked-card", "data-codex": request.id },
     h("h3", { text: title }), h("p", { text: session?.name || p.threadId }),
     p.reason && h("p", { text: p.reason }),
-    error && h("p", { class: "request-error", role: "alert" }, icon("alert"), h("span", { text: error })));
+    notice);
   if (request.method === "item/tool/requestUserInput") {
     const questions = p.questions || [];
     // A question that takes only one of its options (an Antigravity question always does) shows them as answer keys.
@@ -10385,7 +10071,7 @@ function codexRequestCard(request) {
         content.append(h("div", { class: "answers", role: "group", "aria-label": q.question }, q.options.map((o) => {
           const on = !oneClick && questionPicks.get(key) === o.label;
           return h("button", {
-            type: "button", class: `button answer${on ? " on" : ""}`, "aria-pressed": oneClick ? null : String(on),
+            type: "button", class: `button answer${on ? " on" : ""}`, "aria-pressed": oneClick ? null : String(on), disabled: held,
             onclick: () => {
               if (oneClick) return send({ answers: { [q.id]: { answers: [o.label] } } }, false);
               questionPicks.set(key, o.label);
@@ -10404,7 +10090,7 @@ function codexRequestCard(request) {
       fields.set(q.id, field);
       content.append(field);
     }
-    if (!oneClick) content.append(h("button", { type: "button", class: "button", onclick: () => send({
+    if (!oneClick) content.append(h("button", { type: "button", class: "button", disabled: held, onclick: () => send({
       answers: Object.fromEntries([...fields].map(([id, field]) => [id, { answers: [field.value] }])),
     }, questions.some((q) => q.isSecret)) }, "Send answer"));
   } else {
@@ -10432,11 +10118,11 @@ function codexRequestCard(request) {
     if (folder) content.append(folder);
     const offered = p.availableDecisions;
     if (!offered || offered.includes("accept")) content.append(h("button", {
-      type: "button", class: "button", onclick: () => send({ decision: "accept" }, false),
+      type: "button", class: "button", disabled: held, onclick: () => send({ decision: "accept" }, false),
     }, request.method === "item/permissions/requestApproval" ? "Allow for this turn"
       : request.method === "item/commandExecution/requestApproval" ? "Run" : "Allow once"));
     const denial = !offered || offered.includes("decline") ? "decline" : "cancel";
-    content.append(h("button", { type: "button", class: "button ghost", onclick: () => send({ decision: denial }, false) }, "Deny"));
+    content.append(h("button", { type: "button", class: "button ghost", disabled: held, onclick: () => send({ decision: denial }, false) }, "Deny"));
   }
   return content;
 }
@@ -10611,11 +10297,19 @@ function sessionList(linked, item, step, state) {
       h("span", { class: "session-entry" }, sessionBot(), stateDot(session ? sessionState(session) : "stopped", session ? sessionState(session) : "not running"),
         name,
         session && sessionMarks(session),
-        session && session.detail && h("span", { class: "meta", title: plainSummary(session.detail), text: clip(plainSummary(session.detail), 80) }),
         session && sessionSpend(session),
         session && h("span", { class: "row-age", "data-time": session.updated_at, text: age(session.updated_at) })),
+      session && session.detail && sessionDetail(session),
       talks && ui.expanded.has(key) && composer(key, { session, context: {}, project: null, step: null, handOff: false, toSession: false }));
   }));
+}
+
+// A session's detail, on a line of its own. A failed session's ends with the line that says why, so it shows in full;
+// any other, such as a finished session's whole last reply, is cut to the 100 characters UI-TEXT allows a value.
+function sessionDetail(session) {
+  const detail = plainSummary(session.detail);
+  if (session.state === "failed" || detail.length <= 100) return h("p", { class: "meta session-detail", text: detail });
+  return h("p", { class: "meta session-detail", title: detail, text: clip(detail, 100) });
 }
 
 // The task behind a step (VIEW-18): work that waits for the user shows as its steps and has no row of its own, so
@@ -11420,9 +11114,9 @@ function readImage(file) {
   });
 }
 
-// An image on its way up: {id, url, file, savedId}; `url` fills in once the file is read.
+// An image on its way up: {id, kind, url, file, savedId}; `url` fills in once the file is read.
 function localImage(file) {
-  const entry = { id: `img-${++ui.sendCount}`, url: "", file, savedId: null };
+  const entry = { id: `img-${++ui.sendCount}`, kind: "image", url: "", file, savedId: null };
   readImage(file).then((url) => { entry.url = url; render(false); renderAddBox(); },
     (error) => toast(`Image not shown: the browser could not read it (${error.message})`, true));
   return entry;
@@ -11450,7 +11144,8 @@ function figureImages(step) {
 // (NEXT-17).
 function stepImages(key, item, size, step) {
   const figures = figureImages(step);
-  const rest = shownImages(item).filter((image) => !(image.saved && figures.has(image.id)));
+  // The task's picture shows across the card's top, or stays hidden there (liftCover); it is no attachment.
+  const rest = shownImages(item).filter((image) => !(image.saved && (figures.has(image.id) || image.id === item.cover_image_id)));
   const earlier = (image) => image.saved && image.by !== "user" && Boolean(step.round_from) && image.at < step.round_from;
   const strip = rest.filter((image) => !earlier(image));
   const other = rest.filter(earlier);
@@ -11518,10 +11213,14 @@ function removeImage(imageId) {
   render(false);
 }
 
-// Images sent with a message (SPEC MSG-18): pasted or dropped into any message box, or picked with Attach images under
+// Files sent with a message (SPEC MSG-18): pasted or dropped into any message box, or picked with Attach files under
 // Send's arrow, they wait above the box. On Send they go up to the message's task, and the message names them, so its
-// session reads them with `cockpit image get`. The server holds a message to the same number as an item.
+// session reads them: an image with `cockpit image get`, any other file at its place on disk. An image Cockpit can
+// show waits as a thumbnail; any other file, an image over 10 MB too, as its name and size. The server holds a message
+// to these numbers.
 const MESSAGE_IMAGES_MAX = 10;
+const MESSAGE_FILES_MAX = 10;
+const FILE_MAX = 100 * 1024 * 1024;
 
 // The task a message's images go on: the box's item, the step's, or the item the session works on; null when none.
 function messageItem(context, step, where) {
@@ -11532,69 +11231,90 @@ function messageItem(context, step, where) {
   return item ? item.id : null;
 }
 
-function stagedImages(key) {
-  return ui.composerImages.get(key) || [];
+function stagedFiles(key) {
+  return ui.composerFiles.get(key) || [];
 }
 
-function stageComposerImages(key, files) {
-  const entries = [...stagedImages(key)];
+function stageComposerFiles(key, files) {
+  const entries = [...stagedFiles(key)];
+  const count = (kind) => entries.filter((entry) => entry.kind === kind).length;
   for (const file of files) {
-    const problem = imageProblem(file) || (entries.length >= MESSAGE_IMAGES_MAX ? `a message carries at most ${MESSAGE_IMAGES_MAX} images` : "");
-    if (problem) { toast(`Image not added: ${problem}`, true); continue; }
-    const entry = { id: `img-${++ui.sendCount}`, url: "", file, savedId: null, savedOn: null };
-    readImage(file).then((url) => { entry.url = url; drawStaged(key); },
-      (error) => toast(`Image not shown: the browser could not read it (${error.message})`, true));
-    entries.push(entry);
+    if (!imageProblem(file)) {
+      if (count("image") >= MESSAGE_IMAGES_MAX) { toast(`Image not added: a message carries at most ${MESSAGE_IMAGES_MAX} images`, true); continue; }
+      const entry = { id: `img-${++ui.sendCount}`, kind: "image", url: "", file, savedId: null, savedOn: null };
+      readImage(file).then((url) => { entry.url = url; drawStaged(key); },
+        (error) => toast(`Image not shown: the browser could not read it (${error.message})`, true));
+      entries.push(entry);
+      continue;
+    }
+    const problem = file.size > FILE_MAX ? "a file can be at most 100 MB"
+      : count("file") >= MESSAGE_FILES_MAX ? `a message carries at most ${MESSAGE_FILES_MAX} files` : "";
+    if (problem) { toast(`${file.name} not added: ${problem}`, true); continue; }
+    entries.push({ id: `file-${++ui.sendCount}`, kind: "file", name: file.name, size: file.size, file, savedId: null, savedOn: null });
   }
-  ui.composerImages.set(key, entries);
+  ui.composerFiles.set(key, entries);
   drawStaged(key);
 }
 
-// The box's staged images, which leave it as Send takes them.
+// The box's staged files, which leave it as Send takes them.
 function takeStaged(key) {
-  const entries = stagedImages(key);
-  ui.composerImages.delete(key);
+  const entries = stagedFiles(key);
+  ui.composerFiles.delete(key);
   drawStaged(key);
   return entries;
 }
 
-// A refused Send puts its images back in the box, before any staged since.
+// A refused Send puts its files back in the box, before any staged since.
 function restoreStaged(key, entries) {
   if (!entries.length) return;
-  ui.composerImages.set(key, [...entries, ...stagedImages(key)]);
+  ui.composerFiles.set(key, [...entries, ...stagedFiles(key)]);
   drawStaged(key);
 }
 
-// Uploads the images not yet on this item and returns all their ids, in order.
+// Uploads the files not yet on this item and returns all their ids, in order, as a message's `images` and `files`.
 async function uploadStaged(itemId, entries) {
   for (const entry of entries) {
     if (entry.savedOn === itemId) continue;
+    const image = entry.kind === "image";
     try {
-      entry.savedId = (await upload(`/api/items/${itemId}/images`, entry.file)).id;
+      entry.savedId = (await upload(image ? `/api/items/${itemId}/images` : `/api/items/${itemId}/files?name=${encodeURIComponent(entry.name)}`, entry.file)).id;
     } catch (error) {
-      throw Object.assign(new Error(`image not added: ${error.message}`, { cause: error }), { status: error.status });
+      throw Object.assign(new Error(`${image ? "image" : entry.name} not added: ${error.message}`, { cause: error }), { status: error.status });
     }
     entry.savedOn = itemId;
   }
-  return entries.map((entry) => entry.savedId);
+  const ids = (kind) => entries.filter((entry) => entry.kind === kind).map((entry) => entry.savedId);
+  // `files` only when there are some, so a page still open after a rollback to a server without files sends as before.
+  const files = ids("file");
+  return files.length ? { images: ids("image"), files } : { images: ids("image") };
+}
+
+// A file's size in the words the message to the session uses (delivery.file_line).
+function fileSize(bytes) {
+  return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
 function stagedThumbs(key) {
-  return stagedImages(key).map((entry) => h("span", { class: "thumb" },
-    entry.url && h("button", { class: "thumb-open", type: "button", title: "Open image", "aria-label": "Open image full size",
-      onclick: (event) => openLightbox(entry.url, event.currentTarget) }, h("img", { src: entry.url, alt: "" })),
-    h("button", { class: "thumb-remove", type: "button", title: "Remove image", "aria-label": "Remove this image",
-      onclick: () => {
-        ui.composerImages.set(key, stagedImages(key).filter((other) => other !== entry));
-        drawStaged(key);
-      } }, icon("x"))));
+  const remove = (entry, what) => h("button", { class: "thumb-remove", type: "button", title: `Remove ${what}`, "aria-label": `Remove ${what}`,
+    onclick: () => {
+      ui.composerFiles.set(key, stagedFiles(key).filter((other) => other !== entry));
+      drawStaged(key);
+    } }, icon("x"));
+  return stagedFiles(key).map((entry) => entry.kind === "image"
+    ? h("span", { class: "thumb" },
+      entry.url && h("button", { class: "thumb-open", type: "button", title: "Open image", "aria-label": "Open image full size",
+        onclick: (event) => openLightbox(entry.url, event.currentTarget) }, h("img", { src: entry.url, alt: "" })),
+      remove(entry, "this image"))
+    : h("span", { class: "thumb file-chip", title: entry.name },
+      icon("doc"), h("span", { class: "file-chip-name", text: entry.name }), h("span", { class: "file-chip-size", text: fileSize(entry.size) }),
+      remove(entry, entry.name)));
 }
 
-// Every box drawn for this key shows its staged images (the same draft can show in two places).
+// Every box drawn for this key shows its staged files (the same draft can show in two places).
 function drawStaged(key) {
   for (const strip of document.querySelectorAll(`[data-staged="${CSS.escape(key)}"]`)) {
     strip.replaceChildren(...stagedThumbs(key));
-    strip.hidden = !stagedImages(key).length;
+    strip.hidden = !stagedFiles(key).length;
   }
 }
 
@@ -12346,16 +12066,17 @@ function sendMore(target, key, sent, choice, staged, putWordsBack) {
   const reopens = reopening(itemId);
   const reopen = reopenBy(reopens, itemId);
   if (!reopens) toast(`Added to ${clip(target.title, 60)}. Its session gets your words.`, false, { label: "Open", run: () => openAdded(itemId) });
-  if (staged.length) ui.uploading.set(itemId, staged);
+  const pictures = staged.filter((entry) => entry.kind === "image");
+  if (pictures.length) ui.uploading.set(itemId, pictures);
   let back = true;
   const adding = run(`add-more:${itemId}:${++ui.sendCount}`, async () => {
-    // The images go first, so the session finds them on the item when the words reach it, and the words carry their
-    // ids (SPEC MSG-18). An image the item refuses stops the words too, and both go back where they were written;
+    // The files go first, so the session finds them on the item when the words reach it, and the words carry their
+    // ids (SPEC MSG-18). A file the item refuses stops the words too, and both go back where they were written;
     // those already up are not sent again.
     await ui.addsRunning.get(itemId);
-    let images;
+    let ids;
     try {
-      images = await uploadStaged(itemId, staged);
+      ids = await uploadStaged(itemId, staged);
     } catch (error) {
       ui.uploading.set(itemId, (ui.uploading.get(itemId) || []).filter((entry) => !staged.includes(entry) || entry.savedOn === itemId));
       back = putWordsBack() !== false;
@@ -12363,11 +12084,11 @@ function sendMore(target, key, sent, choice, staged, putWordsBack) {
     }
     try {
       await optimistic((state) => reopen({ ...state, items: state.items.map((one) => one.id === itemId ? { ...one, summary: `${one.summary}\n\n${text}`, summary_html: undefined } : one) }),
-        () => afterFinishes(() => apiWritten("POST", `/api/items/${itemId}/add-more`, { text, images }, { key, text: sent, choice })),
+        () => afterFinishes(() => apiWritten("POST", `/api/items/${itemId}/add-more`, { text, ...ids }, { key, text: sent, choice })),
         () => { back = putWordsBack() !== false; takeBackReopened(reopens); });
       reopenConfirmed(reopens);
     } catch (error) {
-      throw keptInNotice(refused(staged.length ? "Images added, words not" : "Not added", error), back, text);
+      throw keptInNotice(refused(staged.length ? "Files added, words not" : "Not added", error), back, text);
     }
   }, null);
   if (staged.length) holdLeave(adding);
@@ -13361,6 +13082,7 @@ function changeRuleBack(list, rule, old) {
 // storage, so a reload keeps them.
 function renderStatus() {
   const live = document.getElementById("live");
+  document.body.classList.toggle("out-of-touch", lastKnown() !== null);
   const when = (date) => date.toLocaleTimeString([], { ...TIME_FORMAT, second: "2-digit" });
   // The saved copy drawn while the first fresh state loads is no failure; the offline note names it if it lasts.
   if (ui.error && ui.error !== SAVED_PAGE_NOTE) {
@@ -13373,6 +13095,34 @@ function renderStatus() {
     live.setAttribute("aria-label", "Up to date");
   }
   document.getElementById("reload").hidden = !newerVersion();
+  greyReload();
+}
+
+// Reload turns grey while leaving the page would lose something (UI-13): a press still on its way that the browser
+// could not keep, an offline edit being written, words in a notice's Add more, or an edit still saving in the page open
+// in the center. It turns gold again once that is through. The hover text changes only with the colour, since setting
+// it restarts a touch tooltip's timer.
+const RELOAD_READY = "A newer Cockpit is running; reloading keeps your drafts";
+const RELOAD_WAITING = "Still saving; a reload now would lose it, so wait until this turns gold";
+function greyReload() {
+  if (document.getElementById("reload").hidden) return;
+  // A frame on another origin (a sandboxed report, a sign-in page) has no document to read and no list.
+  const center = document.querySelector("iframe.center-page")?.contentDocument?.defaultView;
+  const loses = [window, center].some((frame) => (frame?.leaveLoses ?? []).some((check) => check()));
+  for (const key of document.querySelectorAll("#reload, .phone-reload")) {
+    if (key.classList.contains("unsaved") === loses) continue;
+    key.classList.toggle("unsaved", loses);
+    key.title = loses ? RELOAD_WAITING : RELOAD_READY;
+  }
+}
+setInterval(greyReload, 1000);
+
+// While polls fail or the browser is offline, when the page last read the state, as the live statuses show it
+// ("14:05"); null while they work. Online it is the header dot's test, so a session's Working turns to last seen
+// working as the dot turns red, and back.
+function lastKnown() {
+  if (!ui.state || !ui.outOfTouch && (!ui.error || ui.error === SAVED_PAGE_NOTE)) return null;
+  return when(ui.lastOk || new Date(ui.state.now));
 }
 
 // A saved copy carries the version that ran when it was saved, which says nothing of the one running now.
@@ -13512,14 +13262,14 @@ function renderSteps(state) {
   renderSelected(state, { queue, ready, snoozed });
 }
 
-// The user's press took Next up's step away, so they have moved on from the steps they opened before it: those give up
-// the places they held on this page and Next up shows the queue's first step by rank, which `holdFollowing` then holds.
-// A step whose timer runs in `state` (the state as drawn, with the user's pending pauses) or that holds the user's
-// unsent draft keeps its place. Without this, a step the user once opened lower down climbed as the steps above it
-// closed and took Next up over a higher one.
-function releasePlaces(state) {
+// The user moved on from the steps they opened before (their press took Next up's step away, or they opened another
+// step, `keepId`, which keeps its place): those give up the places they held on this page, so Next up shows the queue's
+// first step by rank, which `holdFollowing` then holds. A step whose timer runs in `state` (the state as drawn, with
+// the user's pending pauses) or that holds the user's unsent draft keeps its place. Without this, a step the user once
+// opened lower down climbed as the steps above it closed and took Next up over a higher one.
+function releasePlaces(state, keepId) {
   const steps = new Map(STEP_LISTS.flatMap((name) => state[name]).map((step) => [step.id, step]));
-  for (const id of ui.placed.keys()) if (!timerRuns(steps.get(id)) && !hasDraft(id)) ui.placed.delete(id);
+  for (const id of ui.placed.keys()) if (id !== keepId && !timerRuns(steps.get(id)) && !hasDraft(id)) ui.placed.delete(id);
 }
 
 // The holds that waited for the server to queue their steps: asked once it does, dropped once the page lets go of
@@ -13610,10 +13360,11 @@ function render(keepFocused) {
   }
   const state = drawn(ui.state);
   ui.drawnPrint = drawnPrint(state);
+  ui.drawnLastKnown = lastKnown();
   ui.pendingRender = false;
   // Read before keepLeftSteps forgets the user's removal of a step that is gone from the drawn state.
   const took = ui.next && ui.removedByUser.has(ui.next.id) ? ui.next : null;
-  if (took) releasePlaces(state);
+  if (took) releasePlaces(state, null);
   keepLeftSteps(state);
   Icons.setProjects(state.projects || []);
   const focus = captureFocus();
@@ -14258,6 +14009,12 @@ document.addEventListener("visibilitychange", () => {
 
 // A connection that comes back shows the latest state at once, rather than at the next poll.
 window.addEventListener("online", () => refresh());
+// The poll waits out a browser offline without failing, so going offline turns the live statuses to last known here.
+window.addEventListener("offline", () => {
+  ui.outOfTouch = true;
+  if (ui.state && ui.drawnLastKnown !== lastKnown()) safeRender();
+  else renderStatus();
+});
 
 // Actions a closed or reloaded page left behind went from this page (errors.js, CODE-5). One Cockpit did not
 // take puts its words back into their box, open, and the toast says why; the redraw after the refresh shows it.
@@ -14536,9 +14293,9 @@ window.CockpitKeys?.connect({
     const found = foundWork(ui.state, words);
     return { tasks: found.items.length, sessions: found.sessions };
   },
-  // G P opens Priorities and inbox.
+  // G P opens Priorities, and Search's Inbox ranking the inbox's settings.
   showSection: (id) => {
-    if (id === "goals") openSettings("goals");
+    if (id === "goals" || id === "inbox") openSettings(id);
   },
   reply: keyboardReply,
   // T on a highlighted ready-next row (NEXT-36); false leaves the key alone on any other row.
@@ -14549,17 +14306,23 @@ window.CockpitKeys?.connect({
     return true;
   },
   actions: () => [
-    { id: "add", title: "Add work", words: "create new task todo", keys: ["C"], run: openAddBox },
-    { id: "update", title: "Update board", words: "refresh sync sweep", keys: ["U"], run: update },
-    { id: "new-session", title: "Start a new agent session", words: "new codex claude conversation", run: startKeyboardSession },
+    { id: "add", title: "Add work", words: "create new task todo", keys: ["C"],
+      about: "Add a to-do; a session starts on it", click: "Add button", run: openAddBox },
+    { id: "feedback", title: "Feedback on part of the page", words: "feedback bug report pick", keys: ["F"],
+      about: "Pick a part of the page, then add a to-do about it", click: "Feedback button", run: openAddWithPart },
+    { id: "update", title: "Update board", words: "refresh sync sweep", keys: ["U"],
+      about: "Check your top steps against live state, or sweep when the queue is empty", click: "", run: update },
+    { id: "new-session", title: "Start a new agent session", words: "new codex claude conversation",
+      about: "A session that is not on any task yet", click: "", run: startKeyboardSession },
     { id: "vim", title: `${window.CockpitEditor?.get() ? "Disable" : "Enable"} Vim editing`,
-      words: "settings preferences editor prompts keybindings", run: () => window.CockpitEditor?.set(!window.CockpitEditor.get()) },
-    ...(ui.next ? [
-      { id: "done", title: "Mark Next up done", keys: ["E"], run: () => nextStepAction("e") },
-      { id: "dismiss", title: "Dismiss Next up", keys: ["X"], run: () => nextStepAction("x") },
-      { id: "snooze", title: "Snooze Next up for two hours", keys: ["Z"], run: () => nextStepAction("z") },
-    ] : []),
+      words: "settings preferences editor prompts keybindings", about: "Vim keys in the boxes you write prompts in",
+      click: "Logo menu › Vim editing", run: () => window.CockpitEditor?.set(!window.CockpitEditor.get()) },
   ],
+  stepActions: () => (ui.next ? [
+    { id: "done", title: "Mark Next up done", keys: ["E"], run: () => nextStepAction("e") },
+    { id: "dismiss", title: "Dismiss Next up", keys: ["X"], run: () => nextStepAction("x") },
+    { id: "snooze", title: "Snooze Next up for two hours", keys: ["Z"], run: () => nextStepAction("z") },
+  ] : []),
 });
 
 // A mention of another item in a step's or a session's words opens that item (SPEC UI-74): its step or its row, as

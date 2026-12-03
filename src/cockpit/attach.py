@@ -67,9 +67,9 @@ def open_window(session: str, name: str, folder: Path, command: str) -> tuple[st
                      f"#{{session_name}}\t#{{window_id}}\t#{{{WINDOW_OPTION}}}\t#{{pane_current_command}}")
         found = next((row for row in (line.split("\t") for line in rows.splitlines()) if row[2] == session), None)
         if found is not None:
-            target, window, running = found[0], found[1], found[3]
+            previous, window, running = found[0], found[1], found[3]
             if running == program:
-                return target, window
+                return previous, window
             _tmux("set-option", "-w", "-u", "-t", window, WINDOW_OPTION)
             found = None
         if found is None:

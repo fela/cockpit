@@ -51,13 +51,14 @@ import json
 import logging
 import os
 import re
+import shlex
 import socket
 import subprocess
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -238,11 +239,18 @@ def compose(conn: Any, message: dict[str, Any]) -> str:
     text = prefixed(message["author"], message["text"])
     if message.get("handover_context"):
         text += "\n\n---\nCockpit context: agent transfer\n" + message["handover_context"]
+    # Who attached images or files: the user, or an agent sending from its own session.
+    sender = user_name() if message["author"] == "user" else "The sender"
     if message["images"]:
-        # The images the user sent with the words (SPEC MSG-18), on the message's task.
+        # The images sent with the words (SPEC MSG-18), on the message's task.
         ids = ", ".join(map(str, message["images"]))
-        text += (f"\n\n{user_name()} sent {'this image' if len(message['images']) == 1 else 'these images'} with the"
+        text += (f"\n\n{sender} sent {'this image' if len(message['images']) == 1 else 'these images'} with the"
                  f" message: {ids}. Save each with `cockpit image get ID --out FILE`, then open the file to see it.")
+    if message["files"]:
+        # The files of any kind sent with the words (SPEC MSG-18), on disk where the session reads them.
+        files = store.message_files(conn, message)
+        text += (f"\n\n{sender} sent {'this file' if len(files) == 1 else 'these files'} with the message: "
+                 + "; ".join(file_line(each) for each in files) + ".")
     if message["from_session"] is not None:
         text += "\n\n" + reply_line(message)
     # A message that starts a session (`new_cwd`) is its first prompt until delivered, also on a retry after
@@ -323,13 +331,15 @@ def compose(conn: Any, message: dict[str, Any]) -> str:
                     ' "<your reply>"`.'
                 ),
                 (
-                    "Cockpit then rewrites the step. Its ask becomes your reply's first sentence. Below it come"
-                    f" {user_name()}'s message and your reply, then the task and where it stands."
+                    "If you rewrote the step since the hand-off, Cockpit keeps that card and puts your note at the"
+                    " top of its body. Otherwise Cockpit rewrites the step around your reply: its ask becomes your"
+                    f" reply's first sentence, below it come {user_name()}'s message and your reply, then where the"
+                    " task stands, and old answers go."
                 ),
                 (
                     "Keep the step while part of what the message asks is still pending, such as a PR to ship, a"
-                    " review or a reply. Rewrite its ask as what is left and who holds it, and put the item's"
-                    " waiting_on."
+                    " review or a reply: put the item's waiting_on (if you rewrite the step's ask while waiting,"
+                    " rewrite it again to the finished card before returning it)."
                 ),
             ]
         else:
@@ -534,6 +544,38 @@ def kept_defaults(key: str, value: str) -> Iterator[SavedDefaults]:
             _put_back(saved)
 
 
+@contextmanager
+def allowed_switch(path: Path, session_id: str, model: str) -> Iterator[None]:
+    """While the body runs, let Claude switch `session_id` to `model` without asking. Claude Code asks the user to
+    confirm a `/model` that makes it re-read a cached conversation, and a background session
+    waits on that question with no one there to answer it. A PreModelSwitch hook in the session's account's settings
+    file `path` allows that one switch (cli.allow_model_switch). Run inside kept_defaults, which holds SETTINGS_LOCK.
+    A second account's settings file can be a link to the first's (scripts/second-account.sh), so Cockpit writes the
+    file the link points to and keeps the link."""
+    path = path.resolve()
+    command = shlex.join(["cockpit", "allow-model-switch", session_id, model])
+    entry = {"hooks": [{"type": "command", "command": command, "timeout": 30}]}
+    if not path.exists():
+        path.write_text("{}")
+    settings = _settings(path)
+    settings.setdefault("hooks", {}).setdefault("PreModelSwitch", []).append(entry)
+    _replace_json(path, settings)
+    try:
+        yield
+    finally:
+        settings = _settings(path)
+        hooks = settings.get("hooks", {})
+        if entry in hooks.get("PreModelSwitch", []):
+            hooks["PreModelSwitch"].remove(entry)
+            if not hooks["PreModelSwitch"]:
+                del hooks["PreModelSwitch"]
+            if not hooks:
+                del settings["hooks"]
+            _replace_json(path, settings)
+        else:
+            log.error("Cockpit's PreModelSwitch hook for session %s left %s before Cockpit removed it", session_id, path)
+
+
 def _model_saved(saved: SavedDefaults) -> bool:
     """Whether Claude has saved the value of Cockpit's command as the default. Claude saves `/effort` before it shows
     the command's output; it shows `/model`'s output after waiting at most 3 s for the save (Claude Code 2.1.325),
@@ -649,6 +691,9 @@ class Deliverer:
         self._sends_done = threading.Condition()
         self._places: list[Place] = []
         self._places_guard = threading.Lock()
+        # The reason each waiting message last logged; a retry logs only a new or changed reason.
+        self._waits: dict[int, str] = {}
+        self._waits_guard = threading.Lock()
 
     def _lock(self, key: str) -> threading.Lock:
         with self._locks_guard:
@@ -734,11 +779,19 @@ class Deliverer:
             self._sent()
             raise
 
-    def drain(self, seconds: float) -> int:
-        """Wait until no delivery is under way, `seconds` at most; returns how many still were. Cockpit calls it when
-        it stops, so a restart does not cut a message off mid-send (SPEC MSG-5): `cockpit deploy` restarts Cockpit
-        3 s after it ends, while the Run that started it is still delivering its start message or its result."""
+    def drain(self, polls: list[threading.Thread], seconds: float) -> int:
+        """Wait until the polls have ended and no delivery is under way, `seconds` at most in all; returns how many
+        deliveries still were. Cockpit calls it when it stops, so a restart does not cut a message off mid-send
+        (SPEC MSG-5): `cockpit deploy` restarts Cockpit 3 s after it ends, while the Run that started it is still
+        delivering its start message or its result. The polls are the background threads that start deliveries; they
+        end once the stop begins, and a round under way finishes first, so the wait counts every delivery it starts.
+        Each round retries the messages waiting on a busy or unreachable session, so a round can start deliveries."""
         deadline = time.monotonic() + seconds
+        for poll in polls:
+            poll.join(max(0.0, deadline - time.monotonic()))
+        if running := [poll.name for poll in polls if poll.is_alive()]:
+            log.error("poll(s) %s still ran after %d s; a delivery they start, the restart cuts off",
+                      ", ".join(running), seconds)
         with self._sends_done:
             while self._sending and (left := deadline - time.monotonic()) > 0:
                 self._sends_done.wait(left)
@@ -1067,6 +1120,33 @@ class Deliverer:
             self._sending -= 1
             self._sends_done.notify_all()
 
+    def _wait(self, ids: list[int], reason: str) -> None:
+        with self._waits_guard:
+            changed = [each for each in ids if self._waits.get(each) != reason]
+            self._waits.update(dict.fromkeys(ids, reason))
+        if changed:
+            log.info("message(s) %s %s", changed, reason)
+
+    def _end_wait(self, ids: list[int], outcome: str) -> None:
+        with self._waits_guard:
+            ended = [each for each in ids if self._waits.pop(each, None) is not None]
+        if ended:
+            log.info("message(s) %s stopped waiting: %s", ended, outcome)
+
+    def end_settled_waits(self, conn) -> None:
+        """Log the end of each wait that ended outside a delivery attempt, such as a dismissal, Take back or a
+        quota cancel, which mark the message failed without a retry seeing it."""
+        with self._waits_guard:
+            ids = list(self._waits)
+        if not ids:
+            return
+        states = dict(conn.execute(
+            f"SELECT id, state FROM messages WHERE id IN ({','.join('?' * len(ids))})", ids
+        ).fetchall())
+        for each in ids:
+            if states.get(each) not in ("queued", "sending"):
+                self._end_wait([each], states.get(each) or "gone")
+
     def _send_counted(self, message_id: int, restart: bool, past_limit: bool) -> None:
         conn = db.connect(self.db_path)
         try:
@@ -1074,6 +1154,7 @@ class Deliverer:
             if message is None:
                 raise LookupError(f"message {message_id} does not exist")
             if message["quota_recovery_stop"] and limits.cancel_stale(conn, message, self._session(message["session_id"]), datetime.now(UTC)):
+                self._end_wait([message_id], "cancelled")
                 return
             if message["session_id"] is not None:
                 handover = handovers.status(conn, message["session_id"])
@@ -1095,6 +1176,7 @@ class Deliverer:
                 current_session = self._session(message["session_id"]) if message["quota_recovery_stop"] else None
                 with db.transaction(conn):
                     if limits.cancel_stale(conn, store.get_message(conn, message_id), current_session, datetime.now(UTC)):
+                        self._end_wait([message_id], "cancelled")
                         return
                     claimed = conn.execute(
                         "UPDATE messages SET state = 'sending' WHERE id = ? AND state = 'queued' AND take_back_until IS NULL",
@@ -1102,6 +1184,7 @@ class Deliverer:
                     )
                 if claimed.rowcount == 0:
                     log.warning("message %s is no longer queued, or still waits for Take back; not sent", message_id)
+                    self._end_wait([message_id], "no longer queued")
                     return
                 # From the claim on, a failure records the claimed messages as failed, so none stays 'sending'.
                 batch, ids = [message], [message_id]
@@ -1135,7 +1218,7 @@ class Deliverer:
                             " waits_since = COALESCE(waits_since, ?) WHERE id = ?",
                             [(db.now_iso(), each) for each in ids],
                         )
-                    log.info("message(s) %s wait: %s", ids, wait)
+                    self._wait(ids, f"wait: {wait}")
                     return
                 except AtCapacity as wait:
                     with db.transaction(conn):
@@ -1144,7 +1227,7 @@ class Deliverer:
                             " capacity_since = COALESCE(capacity_since, ?) WHERE id = ?",
                             [(db.now_iso(), each) for each in ids],
                         )
-                    log.info("message(s) %s wait for a place: %s", ids, wait)
+                    self._wait(ids, f"wait for a place: {wait}")
                     return
                 except Exception as exc:
                     detail = str(exc) if isinstance(exc, DeliveryError) else f"{type(exc).__name__}: {exc}"
@@ -1156,6 +1239,7 @@ class Deliverer:
                                 conn, "message.failed", each["author"], each["item_id"], each["step_id"], None,
                                 {"message_id": each["id"], "detail": detail},
                             )
+                    self._end_wait(ids, "failed")
                     return
                 with db.transaction(conn):
                     for each in batch:
@@ -1170,6 +1254,7 @@ class Deliverer:
                         )
                         if each["item_id"] is not None:
                             _after_send(conn, each, sent.via == "new", sent.session_id if sent.via == "new" else None)
+                self._end_wait(ids, "sent")
         finally:
             conn.close()
 
@@ -1458,7 +1543,10 @@ class Deliverer:
         account = config.account(session.account)
         command = f"/{key} {value}"
         self.trust(account, Path(session.cwd))
-        with kept_defaults(key, value) as saved:
+        allowed = (
+            allowed_switch(account.folder / "settings.json", session.session_id, value) if key == "model" else nullcontext()
+        )
+        with kept_defaults(key, value) as saved, allowed:
             started_ms = int(time.time() * 1000)
             output = _run_claude(self.run, account, self._resume(session, command), Path(session.cwd), command)
             _refuse_copy(output, session, command)
@@ -1729,6 +1817,13 @@ class Deliverer:
         )
 
 
+def file_line(found: dict[str, Any]) -> str:
+    """A file's name, size and path for the session, such as "build-logs.zip (18.2 MB), at /path/build-logs.zip"."""
+    size = found["size"]
+    shown = f"{size / (1024 * 1024):.1f} MB" if size >= 1024 * 1024 else f"{max(1, round(size / 1024))} KB"
+    return f"{found['name']} ({shown}), at {found['path']}"
+
+
 def _new_item_session(conn: Any, item_id: int) -> list[str]:
     """What a new session for an item needs besides the user's words: which item it is, its links and images,
     and that it reaches the user through steps on that item."""
@@ -1739,6 +1834,9 @@ def _new_item_session(conn: Any, item_id: int) -> list[str]:
         lines += ["", "Links: " + ", ".join(f"[{link['label']}]({link['url']})" for link in item["links"])]  # ty: ignore[not-subscriptable]
     if images:
         lines += ["", f"Images on this item: {', '.join(map(str, images))}. Read one with `cockpit image get ID --out FILE`."]
+    files = db.rows(conn.execute(f"SELECT {store.FILE_FIELDS} FROM item_files WHERE item_id = ? ORDER BY id", (item_id,)))
+    if files:
+        lines += ["", "Files on this item: " + "; ".join(file_line(each) for each in files) + "."]
     lines += [
         "",
         (

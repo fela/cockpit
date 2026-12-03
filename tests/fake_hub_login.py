@@ -15,6 +15,10 @@ if (folder / "no-link").exists():
 print("Codex device URL: https://auth.openai.com/codex/device", flush=True)
 print("Codex device code: WXYZ-1234", flush=True)
 while True:
+    # A browser check removes this folder as it ends (work.cjs, or the server's parent_watch.py when the check ended
+    # first), and Cockpit's sign-in outlives the check's server, so a login the check left waiting ends with its folder.
+    if not folder.is_dir():
+        sys.exit(f"{folder} is gone: the check that started this login has ended")
     if (folder / "finish").exists():
         print("Codex authentication successful! Saved to codex-me@example.com-plus.json", flush=True)
         sys.exit(0)

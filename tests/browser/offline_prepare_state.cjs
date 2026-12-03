@@ -157,6 +157,7 @@ function legacyPrepare(capability) {
   const failed = await prepare().done();
   assert.match(failed.error, /file-5\.js.*HTTP 503/);
   assert.equal(failed.download, true);
+  assert.equal(failed.connectionFailure, false, "An HTTP error is separate from a connection failure");
   assert.equal(failed.version, "two", "An asset download failure names the shell it was serving");
   assert.equal(await (await shellCache.match("/")).text(), previous);
   console.log("pass: genuine HTTP503 reports its status and preserves the previous complete shell");
@@ -168,7 +169,10 @@ function legacyPrepare(capability) {
   expire(stalled[0]);
   while (stalled.length < 2) await new Promise((resolve) => setTimeout(resolve, 1));
   expire(stalled[1]);
-  assert.match((await stuck.done()).error, /timed out/);
+  const timedOut = await stuck.done();
+  assert.match(timedOut.error, /timed out/);
+  assert.equal(timedOut.download, true);
+  assert.equal(timedOut.connectionFailure, true, "A download timeout is identified in the worker reply");
   assert.equal(await (await shellCache.match("/")).text(), previous);
   assert.equal(pending, 0);
   stall = "";
@@ -218,6 +222,7 @@ function legacyPrepare(capability) {
   const missingResult = await missing.done();
   assert.match(missingResult.error, /Could not download the offline page: Failed to fetch/);
   assert.equal(missingResult.download, true);
+  assert.equal(missingResult.connectionFailure, true);
   assert.equal(missingResult.version, version, "A failure before the page loads names the initiating tab's build");
   assert.equal(shellRetries.length, 0, "A second failed fetch is reported");
   assert.equal(await (await shellCache.match("/")).text(), beforeFailure);
@@ -240,6 +245,11 @@ function legacyPrepare(capability) {
   assert.equal(assetInterrupted.download, true, "A broken script response body is a download failure too");
   assert.equal(assetInterrupted.version, version);
   assert.equal(await (await shellCache.match("/")).text(), beforeFailure);
+  version = "mixed-download-failure"; dropAssetBody = 2; refuse = "/static/file-1.js";
+  const mixedFailure = await prepare(version).done();
+  assert.match(mixedFailure.error, /file-1\.js.*HTTP 503/);
+  assert.equal(mixedFailure.connectionFailure, false, "A connection drop must not hide another file's server failure");
+  refuse = "";
   version = "priority";
   const heldRetries = new Promise((resolve) => { release = resolve; });
   const attempts = new Map();

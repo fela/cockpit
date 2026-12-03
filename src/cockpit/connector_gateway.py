@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import re
 import sqlite3
+import time
 from collections.abc import AsyncGenerator
 from datetime import timedelta
 from typing import Any, NamedTuple
@@ -37,6 +39,11 @@ LOOPBACK = frozenset({"127.0.0.1", "::1"})
 TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,110}")
 TIMEOUT = 60
 CATALOG_SECONDS = 15
+# Clients list tools whenever they connect, and each provider is slow
+# to connect and list. Tool calls still fetch the provider's current list and schemas before dispatch.
+CATALOG_CACHE_SECONDS = 600
+# Loading the CA bundle is slow; one shared context keeps that off every upstream connection.
+SSL_CONTEXT = httpx.create_ssl_context(trust_env=False)
 STATUS_TOOL = "cockpit__connector_status"
 WRITE_UNKNOWN = "This write may have happened. Inspect the service before retrying; the gateway did not replay it."
 # Each name was reviewed as a read operation. Other names (even with readOnlyHint) require write access.
@@ -100,9 +107,19 @@ async def upstream_message(message: object) -> None:
         raise GatewayError("Connector returned an invalid response") from None
 
 
+@functools.lru_cache(maxsize=1024)
+def checked_schema(text: str) -> None:
+    """Connectors republish the same schemas on every tool list, and each meta-schema check is slow."""
+    try:
+        Draft202012Validator.check_schema(json.loads(text))
+    except SchemaError:
+        raise GatewayError("Connector published an invalid input schema") from None
+
+
 def safe_schema(schema: dict[str, Any]) -> None:
     """Validation must resolve only local schema references, never fetch an upstream-provided URL."""
-    if len(canonical(schema).encode()) > 100_000:
+    text = canonical(schema)
+    if len(text.encode()) > 100_000:
         raise GatewayError("Connector tool schema is too large")
 
     def visit(value: Any) -> None:
@@ -118,10 +135,38 @@ def safe_schema(schema: dict[str, Any]) -> None:
                 visit(item)
 
     visit(schema)
+    checked_schema(text)
+
+
+def check_arguments(schema: dict[str, Any], arguments: dict[str, Any]) -> None:
+    """Large schemas are slow to check, so callers run this off the event loop."""
+    safe_schema(schema)
     try:
-        Draft202012Validator.check_schema(schema)
-    except SchemaError:
-        raise GatewayError("Connector published an invalid input schema") from None
+        Draft202012Validator(schema, registry=Registry()).validate(arguments)
+    except (ValidationError, Unresolvable):
+        raise GatewayError("Arguments do not match the connector's current input schema") from None
+
+
+def visible_tools(provider: str, tools: list[types.Tool], access: str) -> list[types.Tool]:
+    """Filter and vet a provider's catalog for one client. Callers run this off the event loop."""
+    visible: list[types.Tool] = []
+    for tool in tools:
+        if access == "read" and tool.name not in READS[provider]:
+            continue
+        if TOOL_NAME.fullmatch(tool.name) is None:
+            raise GatewayError("Connector published an invalid tool name")
+        schema = input_schema(provider, tool, access)
+        safe_schema(schema)
+        readonly = tool.name in READS[provider] and not (
+            access == "read_write" and provider == "notion" and tool.name == "notion-query-data-sources"
+        )
+        visible.append(types.Tool(
+            name=f"{provider}__{tool.name}", title=tool.title, description=tool.description,
+            inputSchema=schema,
+            annotations=types.ToolAnnotations(readOnlyHint=readonly, destructiveHint=not readonly,
+                                              idempotentHint=readonly, openWorldHint=True),
+        ))
+    return visible
 
 
 class CatalogLookup(NamedTuple):
@@ -130,10 +175,17 @@ class CatalogLookup(NamedTuple):
     authorization: tuple[str, str | None] | None = None
 
 
+class CachedCatalog(NamedTuple):
+    generation: str
+    expires: float
+    lookup: CatalogLookup
+
+
 class Gateway:
     def __init__(self, store: Store) -> None:
         self.store = store
         self.catalog_checks: dict[tuple[str, str], asyncio.Task[CatalogLookup]] = {}
+        self.catalogs: dict[str, CachedCatalog] = {}
         self.server: Server = Server("Cockpit connectors")
         self.manager = StreamableHTTPSessionManager(
             self.server, json_response=True, stateless=True,
@@ -142,47 +194,31 @@ class Gateway:
         )
         @self.server.list_tools()
         async def list_tools() -> list[types.Tool]:
-            tools, _, _ = await self.catalog(self.principal())
+            tools, _, _ = await self.catalog(await self.principal(), use_cache=True)
             return tools
 
         @self.server.call_tool(validate_input=False)
         async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
             try:
-                return await self.call(self.principal(), name, arguments)
+                return await self.call(await self.principal(), name, arguments)
             except GatewayError as exc:
                 return types.CallToolResult(content=[types.TextContent(type="text", text=str(exc))], isError=True)
 
-    async def catalog(self, client: str) -> tuple[list[types.Tool], list[dict[str, Any]], str]:
+    async def catalog(self, client: str, *, use_cache: bool) -> tuple[list[types.Tool], list[dict[str, Any]], str]:
         tools = [types.Tool(name=STATUS_TOOL,
                             description="Check this client's read/write permissions and which connectors need sign-in.",
                             inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
                             annotations=types.ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True))]
         statuses: list[dict[str, Any]] = []
-        catalogs = await asyncio.gather(*(self.provider_catalog(provider) for provider in PROVIDERS))
+        catalogs = await asyncio.gather(*(self.provider_catalog(provider, use_cache=use_cache) for provider in PROVIDERS))
         # Recheck grants and client permissions after all upstream waits.
         catalogs = await asyncio.gather(*(self.confirm_catalog(provider, lookup)
                                           for provider, lookup in zip(PROVIDERS, catalogs, strict=True)))
-        access = self.store.access(client)
+        access = await asyncio.to_thread(self.store.access, client)
         for lookup, provider in zip(catalogs, PROVIDERS, strict=True):
             status = lookup.status
-            visible: list[types.Tool] = []
             try:
-                for tool in lookup.tools:
-                    if access == "read" and tool.name not in READS[provider]:
-                        continue
-                    if TOOL_NAME.fullmatch(tool.name) is None:
-                        raise GatewayError("Connector published an invalid tool name")
-                    schema = input_schema(provider, tool, access)
-                    safe_schema(schema)
-                    readonly = tool.name in READS[provider] and not (
-                        access == "read_write" and provider == "notion" and tool.name == "notion-query-data-sources"
-                    )
-                    visible.append(types.Tool(
-                        name=f"{provider}__{tool.name}", title=tool.title, description=tool.description,
-                        inputSchema=schema,
-                        annotations=types.ToolAnnotations(readOnlyHint=readonly, destructiveHint=not readonly,
-                                                          idempotentHint=readonly, openWorldHint=True),
-                    ))
+                visible = await asyncio.to_thread(visible_tools, provider, lookup.tools, access)
                 tools.extend(visible)
                 if status["available"]:
                     status["tools"] = len(visible)
@@ -192,9 +228,9 @@ class Gateway:
             statuses.append(status)
         return tools, statuses, access
 
-    async def provider_catalog(self, provider: str) -> CatalogLookup:
+    async def provider_catalog(self, provider: str, *, use_cache: bool) -> CatalogLookup:
         try:
-            row = self.store.provider(provider)
+            row = await asyncio.to_thread(self.store.provider, provider)
         except GatewayError:
             return CatalogLookup([], {"provider": provider, "configured": False, "available": False})
         status: dict[str, Any] = {"provider": provider, "configured": True, "available": False,
@@ -203,6 +239,10 @@ class Gateway:
             error = (str(gateway_claude.signin_error(provider)) if gateway_claude.shared(row)
                      else "Signed out; run cockpit connectors signin " + provider)
             return CatalogLookup([], status | {"error": error})
+        cached = self.catalogs.get(provider)
+        if (use_cache and cached is not None and cached.generation == row["generation"] and time.monotonic() < cached.expires
+                and await asyncio.to_thread(self.still_current, provider, *cached.lookup.authorization)):
+            return CatalogLookup(cached.lookup.tools, status | cached.lookup.status, cached.lookup.authorization)
         # Reconnecting clients can all ask for the same tool list. Share only the in-flight upstream lookup
         # for this grant. catalog() still checks and filters by each client's current permissions.
         key = (provider, row["generation"])
@@ -228,7 +268,7 @@ class Gateway:
         status = lookup.status
         try:
             try:
-                gateway_claude.assert_current(self.store, provider, generation, fingerprint)
+                gateway_claude.assert_current(self.store, provider, generation, fingerprint, 0)
             finally:
                 current = self.store.provider(provider)
                 status = status | gateway_claude.status(current)
@@ -239,6 +279,18 @@ class Gateway:
             return CatalogLookup([], status | {"available": False, "error": str(exc)})
         return CatalogLookup(lookup.tools, status)
 
+    def still_current(self, provider: str, generation: str, fingerprint: str | None) -> bool:
+        """Whether a cached catalog's authorization still holds. A miss lets the normal lookup renew or report it."""
+        try:
+            gateway_claude.assert_current(self.store, provider, generation, fingerprint, gateway_claude.RENEW_BEFORE)
+            row = self.store.provider(provider)
+        except GatewayError:
+            return False
+        if row["generation"] != generation or not row["grant"]:
+            return False
+        grant = row["grant"]
+        return gateway_claude.shared(row) or bool(grant.get("refresh_token")) or not gateway_oauth.expiring(grant)
+
     async def check_catalog(self, key: tuple[str, str]) -> CatalogLookup:
         provider, expected_generation = key
         try:
@@ -246,7 +298,9 @@ class Gateway:
                 provider, catalog_generation=expected_generation,
             ) as (session, generation, fingerprint):
                 tools = await self.tools(session)
-            return CatalogLookup(tools, {"available": True}, (generation, fingerprint))
+            lookup = CatalogLookup(tools, {"available": True}, (generation, fingerprint))
+            self.catalogs[provider] = CachedCatalog(generation, time.monotonic() + CATALOG_CACHE_SECONDS, lookup)
+            return lookup
         except (GatewayError, TimeoutError) as exc:
             log.error("Connector unavailable: provider=%s exception=%s", provider, type(exc).__name__)
             error = str(exc) if isinstance(exc, GatewayError) else "Connector catalog timed out"
@@ -254,7 +308,7 @@ class Gateway:
         finally:
             self.catalog_checks.pop(key, None)
 
-    def principal(self) -> str:
+    async def principal(self) -> str:
         request = self.server.request_context.request
         if not isinstance(request, Request):
             raise GatewayError("Missing gateway request context")
@@ -263,7 +317,7 @@ class Gateway:
             raise GatewayError("Missing gateway client identity")
         # Recheck after any wait, rather than trusting the lifetime of an MCP session.
         header = request.headers.get("authorization")
-        if self.store.authenticate(header) != client:
+        if await asyncio.to_thread(self.store.authenticate, header) != client:
             raise GatewayError("Gateway client was revoked")
         return client
 
@@ -279,7 +333,7 @@ class Gateway:
                     fingerprint = await asyncio.to_thread(gateway_claude.token_fingerprint, self.store, provider, token, generation)
                     async with (
                         httpx.AsyncClient(headers={"Authorization": "Bearer " + token}, timeout=TIMEOUT,
-                                          follow_redirects=False, trust_env=False,
+                                          verify=SSL_CONTEXT, follow_redirects=False, trust_env=False,
                                           event_hooks={"response": [refuse_tool_redirect]}) as client,
                         streamable_http_client(PROVIDERS[provider], http_client=client) as (read, write, _),
                         ClientSession(read, write, read_timeout_seconds=timedelta(seconds=TIMEOUT),
@@ -315,11 +369,12 @@ class Gateway:
         return tools
 
     async def call(self, client: str, name: str, arguments: dict[str, Any]) -> types.CallToolResult:
-        access = self.store.access(client)
+        access = await asyncio.to_thread(self.store.access, client)
         if name == STATUS_TOOL:
             if arguments:
                 raise GatewayError("Connector status takes no arguments")
-            _, statuses, access = await self.catalog(client)
+            # Status reports live availability, so it reloads every provider's list instead of the cache.
+            _, statuses, access = await self.catalog(client, use_cache=False)
             payload = {"mode": access, "connectors": statuses}
             return types.CallToolResult(content=[types.TextContent(type="text", text=canonical(payload))],
                                         structuredContent=payload)
@@ -330,8 +385,7 @@ class Gateway:
             raise GatewayError("Tool arguments are too large")
         readonly = reviewed_read(provider, tool_name, arguments)
         if access == "read" and not readonly:
-            with self.store.connection() as conn:
-                self.store.audit(conn, "denied", client, provider, tool_name)
+            await asyncio.to_thread(self.record, "denied", client, provider, tool_name)
             raise GatewayError("This connector gateway allows reviewed read tools only")
         required_access, operation = ("read", "read") if readonly else ("read_write", "write")
         dispatched = False
@@ -341,34 +395,49 @@ class Gateway:
                 tool = next((tool for tool in tools if tool.name == tool_name), None)
                 if tool is None:
                     raise GatewayError("Connector no longer lists this tool")
-                schema = input_schema(provider, tool, self.store.access(client))
-                safe_schema(schema)
+                schema = input_schema(provider, tool, await asyncio.to_thread(self.store.access, client))
+                await asyncio.to_thread(check_arguments, schema, arguments)
+                await asyncio.to_thread(gateway_claude.assert_current, self.store, provider, generation, fingerprint, 0)
                 try:
-                    Draft202012Validator(schema, registry=Registry()).validate(arguments)
-                except (ValidationError, Unresolvable):
-                    raise GatewayError("Arguments do not match the connector's current input schema") from None
-                await asyncio.to_thread(gateway_claude.assert_current, self.store, provider, generation, fingerprint)
-                with self.store.connection() as conn:
-                    if not self.store.active(conn, client, provider, generation, required_access):
-                        raise GatewayError("Client access changed or the client or connector was revoked before execution")
-                    self.store.audit(conn, operation + ".started", client, provider, tool_name)
+                    await asyncio.to_thread(self.start, client, provider, generation, required_access,
+                                            operation, tool_name)
+                except asyncio.CancelledError:
+                    # The start record may already be committed, so this call's outcome is reported as unknown.
+                    dispatched = True
+                    raise
                 dispatched = True
                 result = await session.call_tool(tool_name, arguments)
-            with self.store.connection() as conn:
-                self.store.audit(conn, operation + (".error" if result.isError else ".completed"), client, provider, tool_name)
+            await asyncio.to_thread(self.record, operation + (".error" if result.isError else ".completed"),
+                                    client, provider, tool_name)
             return result
         except BaseException as exc:
             if dispatched:
-                try:
-                    with self.store.connection() as conn:
-                        self.store.audit(conn, "read.failed" if readonly else "write.unknown", client, provider, tool_name)
-                except Exception as audit_error:  # noqa: BLE001 - failed audit storage must preserve the unknown-write warning
-                    log.error("Connector audit failed: client=%s provider=%s exception=%s", client, provider, type(audit_error).__name__)
                 if not readonly:
                     log.error("Connector write outcome unknown: client=%s provider=%s tool=%s", client, provider, tool_name)
-                    if isinstance(exc, Exception):
-                        raise GatewayError(WRITE_UNKNOWN) from None
+                # Shielded so a cancelled call still records its outcome once the store answers.
+                await asyncio.shield(asyncio.to_thread(self.record_failure, "read.failed" if readonly else "write.unknown",
+                                                       client, provider, tool_name))
+                if not readonly and isinstance(exc, Exception):
+                    raise GatewayError(WRITE_UNKNOWN) from None
             raise
+
+    def start(self, client: str, provider: str, generation: str, required_access: str, operation: str,
+              tool_name: str) -> None:
+        with self.store.connection() as conn:
+            if not self.store.active(conn, client, provider, generation, required_access):
+                raise GatewayError("Client access changed or the client or connector was revoked before execution")
+            self.store.audit(conn, operation + ".started", client, provider, tool_name)
+
+    def record(self, status: str, client: str, provider: str, tool_name: str) -> None:
+        with self.store.connection() as conn:
+            self.store.audit(conn, status, client, provider, tool_name)
+
+    def record_failure(self, status: str, client: str, provider: str, tool_name: str) -> None:
+        # Handled inside the shielded thread because a cancelled caller is no longer awaiting it.
+        try:
+            self.record(status, client, provider, tool_name)
+        except Exception as audit_error:  # noqa: BLE001 - failed audit storage must preserve the unknown-write warning
+            log.error("Connector audit failed: client=%s provider=%s exception=%s", client, provider, type(audit_error).__name__)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         # The SDK also logs malformed client envelopes before a tool handler runs.

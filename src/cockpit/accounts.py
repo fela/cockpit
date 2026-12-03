@@ -229,7 +229,8 @@ def sign_ins(accounts: tuple[Account, ...], now: datetime) -> list[dict[str, Any
 
 def in_use(accounts: tuple[Account, ...], warnings: list[str]) -> list[Account]:
     """The accounts sessions run on: the default one, and each other one not retired whose folder holds a sign-in. A
-    folder without one adds a line to `warnings`, which the page shows; a missing folder is logged once."""
+    folder without one adds a line to `warnings`, which the page shows, unless the sign-ins go unused
+    (sign_ins_unused); a missing folder is logged once."""
     used = []
     for account in accounts:
         if retired(account):
@@ -237,6 +238,8 @@ def in_use(accounts: tuple[Account, ...], warnings: list[str]) -> list[Account]:
         if account.default or signed_in(account):
             used.append(account)
         elif account.folder.is_dir():
+            if sign_ins_unused():
+                continue
             warnings.append(
                 f"The {account.name} Claude account's folder {account.folder} has no sign-in, so every session runs on"
                 f" the other account. Sign in there: CLAUDE_CONFIG_DIR={account.folder} claude, then /login."

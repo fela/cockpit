@@ -133,19 +133,25 @@ async function desktop(browser) {
   await d.p.click("#demo-reset");
   await d.wait(1500);
 
-  // The briefing's link to the whole briefing opens it in a layer over the board, as in Cockpit. The layer has no
-  // header of its own, and its X and Escape each close it with the board unchanged underneath.
+  // A link to a briefing, such as one an agent puts in a step, opens it in a layer over the board, as in Cockpit. The
+  // layer has no header of its own, and its X and Escape each close it with the board unchanged underneath. The
+  // briefing's own card holds the whole briefing and has no such link, so the check adds one to the board.
   const back = d.p.locator("#demo-back");
   pass("Back hidden on the board", !(await back.isVisible()));
   const layer = d.view.locator("dialog.page-overlay[open]");
   const inLayer = d.view.frameLocator("iframe.page-overlay-frame:not(.page-overlay-loading-page)");
-  const briefingLink = d.view.locator("a", { hasText: "Open the whole briefing" }).first();
-  await d.view.getByText("Show 5 more").first().click().catch(() => {});
-  await d.wait(600);
-  await d.row("Briefing").click();
-  await d.wait(1200);
+  const briefingLink = d.view.locator("a#check-briefing-link");
+  const briefingId = await (await d.frame()).evaluate(async () => (await (await fetch("/api/briefings")).json()).briefings[0].id);
+  const openBriefing = async () => {
+    await (await d.frame()).evaluate((id) => {
+      if (document.getElementById("check-briefing-link")) return;
+      const link = Object.assign(document.createElement("a"), { id: "check-briefing-link", href: `/briefing?id=${id}`, textContent: "This morning's briefing" });
+      document.body.prepend(link);
+    }, briefingId);
+    await briefingLink.click();
+  };
   const toastBefore = await d.toast();
-  await briefingLink.click();
+  await openBriefing();
   await d.wait(1800);
   const where = await (await d.frame()).evaluate(() => window.__demoBoot.path);
   pass("whole briefing opens in a layer", (await layer.count()) === 1 && where === "/" && d.ctx.pages().length === 1, where);
@@ -156,20 +162,20 @@ async function desktop(browser) {
   await d.view.locator(".page-overlay-close").first().click();
   await d.wait(800);
   pass("the X closes the layer", (await layer.count()) === 0);
-  await briefingLink.click();
+  await openBriefing();
   await d.wait(1800);
   await inLayer.locator(".briefing-doc").first().click({ position: { x: 5, y: 5 } }).catch(() => {});
   await d.p.keyboard.press("Escape");
   await d.wait(800);
   pass("Escape inside the briefing closes the layer", (await layer.count()) === 0);
-  await briefingLink.click();
+  await openBriefing();
   await d.wait(1800);
   await d.p.keyboard.press("Escape");
   await d.wait(800);
   const after = await (await d.frame()).evaluate(() => window.__demoBoot.path);
   pass("Escape on the board closes the layer", (await layer.count()) === 0 && after === "/", after);
   // A task the briefing mentions opens on the board, and the layer closes, rather than Cockpit loading in the layer.
-  await briefingLink.click();
+  await openBriefing();
   await d.wait(1800);
   const mention = inLayer.locator(".briefing-body a.item-ref", { hasText: /^item \d+$/ }).first();
   await mention.waitFor({ state: "visible" });
@@ -184,34 +190,29 @@ async function desktop(browser) {
   await d.p.click("#demo-reset");
   await d.wait(1500);
 
-  // Every view in the command palette opens. As in Cockpit, the helper pages open in the center layer over the board,
-  // and Escape inside one closes the layer; the rest open as their own view.
+  // Every helper page in the command palette opens in the center layer over the board, as in Cockpit, and Escape
+  // inside one closes the layer. Each option's name starts with what it is and goes on with what the page holds.
   const centered = d.view.locator("section.center-layer:not([hidden])");
-  for (const name of ["Briefing", "Pages", "Usage", "Spec", "Skills", "Sessions", "Messages"]) {
+  for (const name of ["Briefing", "Pages", "Usage", "Spec", "Skills"]) {
     await d.view.getByRole("button", { name: "Search commands" }).click();
     const search = d.view.getByRole("combobox", { name: "Search commands, work, and sessions", exact: true });
     await search.fill(name);
-    await d.view.getByRole("option", { name: `Go to: ${name}`, exact: true }).waitFor({ state: "visible" });
+    await d.view.getByRole("option", { name: new RegExp(`^Go to: ${name}\\.`) }).waitFor({ state: "visible" });
     await search.press("Enter");
     await d.wait(2000);
     // The page runs from srcdoc, so the path it was opened at is in its boot data.
     const where = await (await d.frame()).evaluate(() => window.__demoBoot?.path ?? location.href);
-    if (["Briefing", "Pages", "Usage", "Spec", "Skills"].includes(name)) {
-      const inner = d.view.frameLocator("iframe.center-page");
-      await inner.locator("main").waitFor({ state: "visible" });
-      const [path, text] = await inner.locator("body").evaluate((body) => [window.__demoBoot?.path ?? location.href, body.innerText.length]);
-      pass(`${name} opens in the center layer`,
-        where === "/" && (await centered.count()) === 1 && path === `/${name.toLowerCase()}` && text > 100,
-        JSON.stringify({ where, path, text }));
-      if (name === "Usage") {
-        await inner.locator("body").click({ position: { x: 5, y: 5 } }).catch(() => {});
-        await d.p.keyboard.press("Escape");
-        await d.wait(800);
-        pass("Escape inside a helper page closes the center layer", (await centered.count()) === 0);
-      }
-    } else {
-      const text = await (await d.frame()).evaluate(() => document.body.innerText.length);
-      pass(`${name} opens`, where !== "/" && text > 100 && (await d.p.locator("#demo-back").isVisible()), where);
+    const inner = d.view.frameLocator("iframe.center-page");
+    await inner.locator("main").waitFor({ state: "visible" });
+    const [path, text] = await inner.locator("body").evaluate((body) => [window.__demoBoot?.path ?? location.href, body.innerText.length]);
+    pass(`${name} opens in the center layer`,
+      where === "/" && (await centered.count()) === 1 && path === `/${name.toLowerCase()}` && text > 100,
+      JSON.stringify({ where, path, text }));
+    if (name === "Usage") {
+      await inner.locator("body").click({ position: { x: 5, y: 5 } }).catch(() => {});
+      await d.p.keyboard.press("Escape");
+      await d.wait(800);
+      pass("Escape inside a helper page closes the center layer", (await centered.count()) === 0);
     }
     await d.p.click("#demo-reset");
     await d.wait(1500);
@@ -301,9 +302,19 @@ async function phone(browser) {
   await d.wait(800);
   await d.row("New pricing page").tap();
   await d.wait(1800);
-  const fig = (await d.frame()).childFrames()[0];
+  // At phone width the layouts page is taller than a step's frame, so the step shows it as a button that opens the
+  // page over the board, and the pick is made there (NEXT-57).
+  await d.view.locator("a.page-button").first().tap();
+  await d.wait(2000);
+  const overlay = (await d.frame()).childFrames().flatMap((f) => f.childFrames());
+  const fig = await (async () => {
+    for (const f of overlay) if (await f.getByLabel("Three columns").count()) return f;
+    return null;
+  })();
   if (fig) {
     await fig.getByLabel("Three columns").tap();
+    await d.wait(800);
+    await d.view.getByRole("button", { name: "Close the page" }).tap();
     await d.wait(800);
     const ship = d.view.getByRole("button", { name: "Ship the one I picked" });
     await ship.scrollIntoViewIfNeeded();

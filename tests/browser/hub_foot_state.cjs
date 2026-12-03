@@ -65,7 +65,7 @@ const failing = (state) => main.cockpitPart.warnings({ hub: state }).filter((eac
 const [codexFailing] = failing(busy);
 assert.equal(codexFailing.key, "hub-failing-codex");
 assert.equal(codexFailing.tone, "fail");
-assert.match(codexFailing.more, /^24 of 84 Codex requests failed in the last 20 minutes/);
+assert.match(codexFailing.more, /^24 of 84 attempts across Codex accounts failed in the last 20 minutes/);
 busy.accounts[1].traffic = [span("2026-11-18T08:40:00Z", 60, 4)];
 assert.equal(failing(busy).length, 0, "a quarter of the requests failing, at least, is the bar");
 busy.accounts = [codex("a", [span("2026-11-18T08:40:00Z", 1, 19)])];

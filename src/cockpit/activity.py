@@ -69,14 +69,15 @@ def new_code(conn: sqlite3.Connection, now: datetime) -> str:
     """A one-time code for the line the user pastes on the Mac; the installer trades it for the Mac's key. Only the
     newest code works, once, for CODE_LASTS. The key the Mac has now keeps working until a code is traded."""
     code = secrets.token_urlsafe(16)
-    db.kv_set(conn, CODE, {"sha256": _sha(code), "until": (now + CODE_LASTS).strftime(STAMP)})
+    with db.durable_transaction(conn):
+        db.kv_set(conn, CODE, {"sha256": _sha(code), "until": (now + CODE_LASTS).strftime(STAMP)})
     return code
 
 
 def claim(conn: sqlite3.Connection, code: str, now: datetime) -> str | None:
     """Trade a one-time code for a new key for the Mac, so the key before stops working; None when the code is not
     the newest, was used, or is past CODE_LASTS."""
-    with db.transaction(conn):
+    with db.durable_transaction(conn):
         stored = db.kv_get(conn, CODE)
         if stored is None or not hmac.compare_digest(_sha(code), stored["sha256"]):
             return None
@@ -90,7 +91,8 @@ def claim(conn: sqlite3.Connection, code: str, now: datetime) -> str | None:
 
 def disconnect(conn: sqlite3.Connection) -> None:
     """The Mac was uninstalled: its key stops working, and the page offers Install on your Mac again."""
-    db.kv_set(conn, KEY_SHA, None)
+    with db.durable_transaction(conn):
+        db.kv_set(conn, KEY_SHA, None)
 
 
 def _sha(secret: str) -> str:

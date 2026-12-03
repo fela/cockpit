@@ -310,7 +310,7 @@ class Seeder:
         self.clock.offset = before
 
     def hand_off(self, step_id: int, text: str, sent_after_s: int = 20) -> int:
-        result = store.hand_off_step(self.conn, step_id, text, {"session_id": None, "new_cwd": None}, [], self.checkouts)
+        result = store.hand_off_step(self.conn, step_id, text, {"session_id": None, "new_cwd": None}, [], [], self.checkouts)
         message = result.get("message", result)
         sent = iso(datetime.now(UTC) + timedelta(seconds=sent_after_s))
         self.conn.execute(

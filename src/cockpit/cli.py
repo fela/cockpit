@@ -6,7 +6,8 @@ Every write names the agent with --as; Cockpit records it on the rows it changes
 `cockpit spec` reads and edits docs/SPEC.md through the server, which commits each edit.
 `cockpit permission` holds the two hooks that report tool calls to Cockpit (SPEC PERM-1), and lets
 the session that made a call list, withdraw it or propose an auto-mode sentence for it (SPEC PERM-6, PERM-7).
-`cockpit image` saves an image on an item to a file, and adds or removes one, e.g. a screenshot or a graph.
+`cockpit image` saves an image on an item to a file, adds or removes one, e.g. a screenshot or a graph, and makes one the
+item's picture.
 `cockpit page` shares an HTML page on an item, e.g. a report, and updates, saves or removes one (SPEC API-3).
 `cockpit message` dismisses a failed message whose work was done another way, or a waiting one whose text reached
 its session another way, or retries one of your own (SPEC MSG-5).
@@ -19,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -29,7 +31,9 @@ from pathlib import Path
 from string import Template
 from typing import Any
 
-from cockpit import attach, config, moves, parts, permissions, rank, removals, sessions, store
+# Commands import the server's modules (store, sessions, permissions...) where they use them: importing them here
+# would slow every command, and agents run many commands.
+from cockpit import config, parts, rank, sweep_lists
 from cockpit.auth import read_or_create_secret
 from cockpit.config import user_name
 
@@ -44,14 +48,12 @@ LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 # message is still sending, and the page shows how it ends.
 SEND_WAIT_SECONDS = 300
 SEND_POLL_SECONDS = 1.0
-# `cockpit get` lists live sessions idle this long for the sweeper to judge (SPEC SESSION-13). Claude Code closes a
-# background session after about an hour idle, but not one that watches an artifact it published or has a queued task,
-# so the ones still running past the hour are those.
-IDLE_LISTED_SECONDS = 60 * 60
 # How often a waiting permission hook checks Cockpit and the transcript, and how much of auto mode's reason it
 # sends. The tool input goes whole, since Allow lets the whole call run. The transcript tail covers the
 # turn that made the call.
 ASK_POLL_SECONDS = 2.0
+# permissions.ASK_WAIT_SECONDS for `cockpit permission --help`, which would otherwise import the server's modules.
+ASK_WAIT_MINUTES = 25
 # How long a permission hook keeps sending a request Cockpit refused the connection for: a deploy restarts
 # cockpit.service, which can leave its port closed for up to a minute.
 RESTART_WAIT_SECONDS = 120
@@ -69,13 +71,20 @@ FAILED_HEAD = (
 )
 # `cockpit get` shows this much of a failed message's detail, on one line.
 FAILED_DETAIL_CHARS = 300
-# `cockpit get` lists stalled agent work (SPEC SWEEP-20) by priority, then the longest stalled first.
-STALL_ORDER = {"urgent": 0, "high": 1, "normal": 2, "low": 3}
 GROUP_LABELS = {"you": "waiting for you", "busy": "busy", "waiting": "waiting", "done": "done"}
-# `cockpit get` lists the waiting work unchanged this long for the sweeper's review (SPEC SWEEP-21), at most
-# WAITING_REVIEW_MAX of it, the longest unchanged first.
-WAITING_REVIEW_AFTER_HOURS = 24
-WAITING_REVIEW_MAX = 10
+# The system's temp folder, one of the places `spec get`, `image get` and `page get` write to (`_download_target`).
+# Named here rather than read from TMPDIR, which the command's caller sets.
+SYSTEM_TEMP = Path("/tmp")
+# Folders and files those commands never write into or over, wherever they lie: a session's settings and hooks, and
+# a git checkout's hooks and internals.
+DOWNLOAD_REFUSED_PARTS = frozenset({".claude", ".git"})
+DOWNLOAD_PLACES = (
+    "the checkouts folder or a Claude Code worktree in it (.claude/worktrees/<name>), /tmp, a Claude Code job's temp"
+    " folder (<account folder>/jobs/<job>/tmp) or a Gemini conversation's scratch folder"
+    " (~/.gemini/antigravity-cli/brain/<conversation>/scratch), and never in a .claude or .git folder below one of"
+    " those"
+)
+DOWNLOAD_HELP = f"the file to write, inside {DOWNLOAD_PLACES}"
 
 
 class CockpitError(Exception):
@@ -98,8 +107,8 @@ JSON fields (left-out fields keep their value; lists are replaced whole):
               todo-<n> is an item $user added with Add. You may update it but not create one.
   title       required for a new item: what the item is about in 3 to 4 words, such as "Fix recurring reminders".
               Refused past 5 words or 40 characters.
-  summary     one line: where it stands. On an item $user added, ${user}'s text stays, and the summary you
-              put shows beside it as the session's latest status.
+  summary     one line: where it stands; at most 300 characters. On an item $user added, ${user}'s text
+              stays, and the summary you put shows beside it as the session's latest status.
   doing       what you work on now, in a few words, such as "Add list sharing"; at most 60 characters.
               Put it when you start a new piece of work on the item. The page shows it when $user hovers
               the item in Busy.
@@ -278,6 +287,8 @@ def lean(state: dict[str, Any]) -> dict[str, Any]:
         return kept
 
     def session(entry: dict[str, Any]) -> dict[str, Any]:
+        # A server from before the release that dropped `intent` still sends a session's first prompt as `intent`
+        # while a deploy installs this CLI.
         return {key: value for key, value in entry.items() if key not in ("intent", "last_message_html")}
 
     def request(entry: dict[str, Any]) -> dict[str, Any]:
@@ -301,7 +312,7 @@ def lean(state: dict[str, Any]) -> dict[str, Any]:
 def _request_words(request: dict[str, Any]) -> str:
     """An open permission request on one line, after its id."""
     what = "waiting for permission" if request["kind"] == "asked" else f"blocked by auto mode ×{request['count']}"
-    return f"{what}: {request['summary'].splitlines()[0][:160]}"
+    return f"{what}: {(request['summary'].splitlines() or [''])[0][:160]}"
 
 
 def _bar_words(step: dict[str, Any]) -> str:
@@ -326,6 +337,88 @@ def _expiry_words(step: dict[str, Any], now: datetime) -> str:
     if rank.expiring(step, now):
         return f", useful until {step['expires_at']} (leads the queue until then)"
     return f", its time ran out at {step['expires_at']}"
+
+
+def board_text(board: dict[str, Any]) -> str:
+    """`cockpit sweep board`: one line per step and per count, for a sweep's first read."""
+    now = datetime.fromisoformat(board["now"])
+    user = user_name()
+
+    def one_line(text: str) -> str:
+        return " ".join(line.strip() for line in text.splitlines() if line.strip())
+
+    def step_line(step: dict[str, Any]) -> str:
+        marks = [f"{user.upper()} IS ON IT"] if step["user_on_it"] else []
+        marks += ["early look"] if step["early"] else []
+        expires = rank.parse_time(step["expires_at"])
+        marks += [f"{'expired at' if expires <= now else 'expires'} {step['expires_at']}"] if expires else []
+        snoozed = rank.parse_time(step["snoozed_until"])
+        marks += [f"snoozed until {step['snoozed_until']}"] if snoozed and snoozed > now else []
+        return (
+            f"step {step['id']}, score {step['score']}, item {step['item_id']} {step['key']}, need {one_line(step['need'])}"
+            f"{''.join(f', {mark}' for mark in marks)}: {one_line(step['ask'])}"
+        )
+
+    lines = [f"{user}'s time: {board['local_now']}"]
+    sweep = board["last_sweep"]
+    if sweep is None:
+        lines.append("Last sweep: never")
+    elif not sweep["finished_at"]:
+        status = "running" if board["sweep_running"] else "abandoned (stopped writing)"
+        lines.append(f"Sweep {sweep['id']} {status}, started {_ago(sweep['started_at'], now)} by {sweep['by']}")
+    else:
+        outcome = f"ERROR {sweep['error']}" if sweep["error"] else sweep["summary"]
+        lines.append(f"Last sweep: {_ago(sweep['finished_at'], now)}: {outcome}")
+    lines.append(
+        f"Unread feedback {board['unread_feedback']}, open page errors {board['page_errors']}, failed messages"
+        f" {board['failed_messages']}, queued messages created over 30 min ago {board['stale_messages']}"
+    )
+    lines += [f"WARNING: {warning}" for warning in board["warnings"]]
+    if board["permission_requests"]:
+        lines.append(f"Permission requests ({user} answers on the page):")
+        for request in board["permission_requests"]:
+            lines.append(f"  request {request['id']}, session {request['session_id']}, {_request_words(request)}")
+    lines.append(f"Queue ({user}'s order):")
+    lines += [f"  {place}. {step_line(step)}" for place, step in enumerate(board["queue"], start=1)] or ["  (empty)"]
+    for title, steps in (("Ready next", board["ready_next"]), ("Snoozed", board["snoozed"])):
+        if steps:
+            lines.append(f"{title}:")
+            lines += [f"  - {step_line(step)}" for step in steps]
+    if board["with_agents"]:
+        lines.append(f"With agents ({user} handed these off):")
+        for step in board["with_agents"]:
+            handoff = step["handoff"]
+            to = f"session {handoff['session_id']}" if handoff["session_id"] else f"a new session in {handoff['new_cwd']}"
+            lines.append(
+                f"  - {step_line(step)} (to {to}, handed off {_ago(handoff['created_at'], now)}, message {handoff['state']})"
+            )
+    lines += _untriaged_lines(board["items"])
+    lines += _attention_lines(board, now)
+    hub = board["hub"]
+    if hub is not None and hub["accounts"] is None:
+        lines.append("Model hub: accounts not read yet (the hub's first read since Cockpit started is under way)")
+    elif hub is not None:
+        lines.append("Model hub: each provider's tightness, then each account's 7-day pace and week used:")
+        if hub["error"] and hub["accounts"]:
+            lines.append(f"  the hub's last read failed, so these figures are from its read at {hub['read_at']}")
+        elif hub["error"]:
+            lines.append("  the hub's last read failed, and Cockpit has no saved account figures to show")
+        if hub["tightness"] is None:
+            lines.append("  tightness not worked out yet, or its working out failed (the server's log says)")
+        readings = hub["tightness"] or {}
+        for provider in dict.fromkeys([*readings, *(account["provider"] for account in hub["accounts"])]):
+            reading = readings.get(provider)
+            tightness = f"{reading['reading']}, next reset {reading['next_reset']}" if reading else "no reading"
+            paces = [
+                (
+                    f"{account['week']['pace']} {account['week']['used']}%"
+                    if account["week"] and account["week"]["used"] is not None else "week unread"
+                )
+                + ("" if account["state"] == "working" else f" ({account['state']})")
+                for account in hub["accounts"] if account["provider"] == provider
+            ]
+            lines.append(f"  {provider}: {tightness}; accounts {', '.join(paces) or 'none'}")
+    return "\n".join(lines).rstrip("\n")
 
 
 def _cache_lines(step: dict[str, Any], indent: str) -> list[str]:
@@ -358,6 +451,126 @@ def _effort_lines(step: dict[str, Any], indent: str) -> list[str]:
             " since progress last rose"
         )
     return [f"{indent}{'; '.join(words)}"]
+
+
+def _untriaged_lines(items: list[dict[str, Any]]) -> list[str]:
+    """The items the user added whose session did not start, as `cockpit get` and the sweep board list them."""
+    untriaged = sweep_lists.untriaged(items)
+    if not untriaged:
+        return []
+    lines = [
+        "",
+        f"Items {user_name()} added whose session did not start. Add normally starts one. Start one for each"
+        f" with `cockpit send --item ID --new-in CHECKOUT`, with {user_name()}'s words as the message.",
+    ]
+    for item in untriaged:
+        images = f"; images {', '.join(str(image['id']) for image in item['images'])}" if item["images"] else ""
+        lines.append(f"  item {item['id']} {item['key']}{images}:")
+        lines.extend(f"    {line}" for line in item["summary"].splitlines())
+    return lines
+
+
+def _attention_lines(state: dict[str, Any], now: datetime) -> list[str]:
+    """The archives, sessions and work a sweep judges each run (sweep_lists.py), as `cockpit get` and the sweep board
+    list them."""
+    lines = []
+    if state["recent_archives"]:
+        lines.append(
+            f"{user_name()}'s archives of sessions, last two days (check each makes sense; a message to the session"
+            " brings it back):"
+        )
+        for archive in state["recent_archives"]:
+            lines.append(
+                f"  session {archive['session_id']}, {_ago(archive['asked_at'], now)}, after step {archive['step_id']}"
+                f" [item {archive['item_id']}]: {archive_words(archive)}"
+            )
+    if state["waiting_sessions"]:
+        lines.append(f"Sessions at a dialog in their terminal (a question to {user_name()} is a step instead):")
+        for session in state["waiting_sessions"]:
+            lines.append(
+                f"  {session['id']} {session['name'] or '(unnamed)'} [{session['session_id']}]: "
+                f"{session['needs'] or session['detail']}"
+            )
+    idle = sweep_lists.idle(state["sessions"], now)
+    if idle:
+        lines.append(
+            "Sessions idle over an hour, with nothing running or waiting in Cockpit. Judge each. When its work is"
+            ' done, close it with `cockpit session close UUID --as sweep --reason "..."`; a later message resumes it.'
+        )
+        for session in idle:
+            items = [
+                f"{item['id']} {item['title']}"
+                for item in state["items"]
+                if session["session_id"] in item["related_sessions"]
+            ]
+            lines += [
+                f"  {session['id']} {session['name'] or '(unnamed)'} [{session['session_id']}]",
+                f"    {session['state']}, last change {_ago(session['updated_at'], now)}",
+                f"    background: {', '.join(session['in_flight']) or 'none'}",
+                f"    items: {'; '.join(items) or 'none'}",
+            ]
+    quiet = sweep_lists.quiet(state["sessions"])
+    if quiet:
+        lines.append(
+            "Sessions busy only through background work, unchanged for an hour or more. They can keep their items in Busy."
+            " Fix each as the sweep procedure says under 'Busy without progress':"
+        )
+        for session in quiet:
+            items = [
+                f"{item['id']} {item['title']}"
+                for item in state["items"]
+                if session["session_id"] in item["related_sessions"]
+            ]
+            lines += [
+                f"  {session['id']} {session['name'] or '(unnamed)'} [{session['session_id']}] pid {session['pid']}",
+                f"    {session['state']}, last change {_ago(session['quiet_busy_since'], now)}",
+                f"    busy with: {', '.join(session['busy_with'])}",
+                f"    items: {'; '.join(items) or 'none'}",
+            ]
+    stalled = sweep_lists.stalled(state["items"])
+    if stalled:
+        lines.append("")
+        lines.append(
+            "Agent work that stalled: no session on it has worked for 30 minutes or more. Ask the sessions of all"
+            " but the low-priority items to check their work and record their next move:"
+        )
+        states = {session["session_id"]: session["state"] for session in state["sessions"]}
+        for item in stalled:
+            sent = item["last_agent_message_at"]
+            lines += [
+                f"  item {item['id']} {item['title']} ({item['priority']}, stage {item['stage'] or 'none'})",
+                f"    stalled since {item['stalled_since'][11:16]} UTC ({_ago(item['stalled_since'], now)})",
+                f"    sessions: {', '.join(f'{sid} ({states.get(sid, 'not listed')})' for sid in item['sessions']) or 'none'}",
+                f"    last agent message to it: {_ago(sent, now) if sent else 'never'}",
+            ]
+    unmoved = sweep_lists.unmoved(state["items"], state["snoozed"])
+    if unmoved:
+        lines.append("")
+        lines.append(
+            f"Work no one has the next move on: nothing in its wait list and no step for {user_name()}. Give each a"
+            " next move this run: ask its session, or start one in the project's checkout with"
+            " `cockpit send --item ID --new-in CHECKOUT --as sweep`, when agent work can move it; put the step only"
+            f" {user_name()} can take; or put its finish step when the work is done:"
+        )
+        for item in unmoved:
+            lines += [
+                f"  item {item['id']} {item['key']} {item['title']} ({item['priority']}, stage {item['stage'] or 'none'})",
+                f"    sessions: {', '.join(item['sessions']) or 'none'}; unchanged {_ago(item['updated_at'], now)}",
+            ]
+    lines.append("")
+    review = sweep_lists.waiting_review(state["items"], now)
+    if review:
+        lines.append(
+            f"Waiting work unchanged for {sweep_lists.WAITING_REVIEW_AFTER_HOURS} hours or more, longest first. Review"
+            " each as the sweep procedure says under 'Waiting work':"
+        )
+        for item in review:
+            lines.append(
+                f"  item {item['id']} {item['title']} ({item['priority']}, stage {item['stage'] or 'none'}):"
+                f" {_tip(item)}; unchanged {_ago(item['updated_at'], now)}"
+            )
+        lines.append("")
+    return lines
 
 
 def summary(state: dict[str, Any]) -> str:
@@ -449,17 +662,7 @@ def summary(state: dict[str, Any]) -> str:
             lines.append(f"  request {entry['id']}, session {entry['session_id']}, {_request_words(entry)}")
             if entry["proposed_sentence"] is not None:
                 lines.append(f"    the session proposes: {entry['proposed_sentence']}")
-    untriaged = [item for item in state["items"] if item["untriaged"]]
-    if untriaged:
-        lines.append("")
-        lines.append(
-            f"Items {user_name()} added whose session did not start. Add normally starts one. Start one for each"
-            f" with `cockpit send --item ID --new-in CHECKOUT`, with {user_name()}'s words as the message."
-        )
-        for item in sorted(untriaged, key=lambda item: item["id"]):
-            images = f"; images {', '.join(str(image['id']) for image in item['images'])}" if item["images"] else ""
-            lines.append(f"  item {item['id']} {item['key']}{images}:")
-            lines.extend(f"    {line}" for line in item["summary"].splitlines())
+    lines += _untriaged_lines(state["items"])
     lines.append("")
     lines.append(f"Queue ({user_name()}'s order):")
     for position, step in enumerate(state["queue"], start=1):
@@ -501,104 +704,7 @@ def summary(state: dict[str, Any]) -> str:
                 *_cache_lines(step, "    "),
                 *_effort_lines(step, "    "),
             ]
-    if state["recent_archives"]:
-        lines.append(
-            f"{user_name()}'s archives of sessions, last two days (check each makes sense; a message to the session"
-            " brings it back):"
-        )
-        for archive in state["recent_archives"]:
-            lines.append(
-                f"  session {archive['session_id']}, {_ago(archive['asked_at'], now)}, after step {archive['step_id']}"
-                f" [item {archive['item_id']}]: {archive_words(archive)}"
-            )
-    if state["waiting_sessions"]:
-        lines.append(f"Sessions at a dialog in their terminal (a question to {user_name()} is a step instead):")
-        for session in state["waiting_sessions"]:
-            lines.append(
-                f"  {session['id']} {session['name'] or '(unnamed)'} [{session['session_id']}]: "
-                f"{session['needs'] or session['detail']}"
-            )
-    idle = [
-        session for session in state["sessions"]
-        if session["alive"] and session["close_refusal"] is None
-        and (now - rank.parse_time(session["updated_at"])).total_seconds() >= IDLE_LISTED_SECONDS  # ty: ignore[unsupported-operator]
-    ]
-    if idle:
-        lines.append(
-            "Sessions idle over an hour, with nothing running or waiting in Cockpit. Judge each. When its work is"
-            ' done, close it with `cockpit session close UUID --as sweep --reason "..."`; a later message resumes it.'
-        )
-        for session in sorted(idle, key=lambda session: session["updated_at"]):
-            items = [f"{item['id']} {item['title']}" for item in state["items"] if session["session_id"] in item["sessions"]]
-            lines += [
-                f"  {session['id']} {session['name'] or '(unnamed)'} [{session['session_id']}]",
-                f"    {session['state']}, last change {_ago(session['updated_at'], now)}",
-                f"    background: {', '.join(session['in_flight']) or 'none'}",
-                f"    items: {'; '.join(items) or 'none'}",
-            ]
-    stalled = sorted(
-        (item for item in state["items"] if item["stalled_since"]),
-        key=lambda item: (STALL_ORDER[item["priority"]], item["stalled_since"]),
-    )
-    if stalled:
-        lines.append("")
-        lines.append(
-            "Agent work that stalled: no session on it has worked for 30 minutes or more. Ask the sessions of all"
-            " but the low-priority items to check their work and record their next move:"
-        )
-        states = {session["session_id"]: session["state"] for session in state["sessions"]}
-        for item in stalled:
-            sent = item["last_agent_message_at"]
-            lines += [
-                f"  item {item['id']} {item['title']} ({item['priority']}, stage {item['stage'] or 'none'})",
-                f"    stalled since {item['stalled_since'][11:16]} UTC ({_ago(item['stalled_since'], now)})",
-                f"    sessions: {', '.join(f'{sid} ({states.get(sid, 'not listed')})' for sid in item['sessions']) or 'none'}",
-                f"    last agent message to it: {_ago(sent, now) if sent else 'never'}",
-            ]
-    # Open work no one has the next move on that the untriaged list does not already hold, such as an agent's note left
-    # with no session, wait or step. With stalled work it fills Waiting's Stuck part (SPEC VIEW-33). An item whose step
-    # the user snoozed has its next move: the step comes back to the user when it wakes.
-    snoozed = {step["item_id"] for step in state["snoozed"]}
-    unmoved = sorted(
-        (
-            item for item in state["items"]
-            if item["ball"] == "nobody" and not item["archived"] and not item["untriaged"] and item["id"] not in snoozed
-        ),
-        key=lambda item: item["updated_at"],
-    )
-    if unmoved:
-        lines.append("")
-        lines.append(
-            f"Work no one has the next move on: nothing in its wait list and no step for {user_name()}. Give each a"
-            " next move this run: ask its session, or start one in the project's checkout with"
-            " `cockpit send --item ID --new-in CHECKOUT --as sweep`, when agent work can move it; put the step only"
-            f" {user_name()} can take; or put its finish step when the work is done:"
-        )
-        for item in unmoved:
-            lines += [
-                f"  item {item['id']} {item['key']} {item['title']} ({item['priority']}, stage {item['stage'] or 'none'})",
-                f"    sessions: {', '.join(item['sessions']) or 'none'}; unchanged {_ago(item['updated_at'], now)}",
-            ]
-    lines.append("")
-    review = sorted(
-        (
-            item for item in state["items"]
-            if item["group"] == "waiting" and not item["archived"]
-            and (now - rank.parse_time(item["updated_at"])).total_seconds() >= WAITING_REVIEW_AFTER_HOURS * 3600  # ty: ignore[unsupported-operator]
-        ),
-        key=lambda item: item["updated_at"],
-    )[:WAITING_REVIEW_MAX]
-    if review:
-        lines.append(
-            f"Waiting work unchanged for {WAITING_REVIEW_AFTER_HOURS} hours or more, longest first. Review each as the"
-            " sweep procedure says under 'Waiting work':"
-        )
-        for item in review:
-            lines.append(
-                f"  item {item['id']} {item['title']} ({item['priority']}, stage {item['stage'] or 'none'}):"
-                f" {_tip(item)}; unchanged {_ago(item['updated_at'], now)}"
-            )
-        lines.append("")
+    lines += _attention_lines(state, now)
     lines.append("Items by group:")
     for group, label in GROUP_LABELS.items():
         items = [item for item in state["items"] if item["group"] == group]
@@ -873,6 +979,8 @@ def goals_text(goals: list[dict[str, Any]]) -> str:
 def wait_for_delivery(message: dict[str, Any]) -> dict[str, Any] | str:
     """The message once it is delivered; or, in words, that it waits for a place among the working sessions
     (SPEC SESSION-23), which is no failure: Cockpit sends it when a session finishes."""
+    from cockpit import store
+
     deadline = time.monotonic() + SEND_WAIT_SECONDS
     while message["state"] in ("queued", "sending"):
         if message["state"] == "queued" and message["capacity_since"] is not None:
@@ -909,6 +1017,47 @@ def _read_file(path: str) -> str:
         raise CockpitError(f"cannot read {path}: {exc}") from exc
 
 
+def _refused(parts: tuple[str, ...]) -> bool:
+    # Compared without case: on a disk that ignores case, `.GIT/config` is `.git/config`.
+    return any(part.casefold() in DOWNLOAD_REFUSED_PARTS for part in parts)
+
+
+def _download_target(out: str) -> Path:
+    """Where `spec get`, `image get` and `page get` write their file: `out` with links and `..` resolved, which must
+    lie below one of DOWNLOAD_PLACES, with no DOWNLOAD_REFUSED_PARTS folder or file between that place and the file.
+    Sessions may run these commands without asking, so a command can't replace a setting, a key, a shell profile or a
+    git hook. A worktree counts when the folder holding its `.claude/worktrees` is itself allowed, so worktrees of
+    worktrees count too. The job's folder counts by where it lies, not by $CLAUDE_JOB_DIR, which the command's caller
+    sets."""
+    from cockpit import safe_shell
+
+    target = Path(out).resolve()
+    checkouts = config.setup().checkouts.resolve()
+    places = [checkouts, SYSTEM_TEMP.resolve()]
+    in_checkouts = target.relative_to(checkouts).parts if checkouts in target.parents else ()
+    # Where the last allowed place inside the checkouts folder starts, as an index into in_checkouts.
+    place_at = 0
+    for at in range(len(in_checkouts) - 3):
+        crossed = (*in_checkouts[place_at:at], in_checkouts[at + 2])
+        if in_checkouts[at:at + 2] == (".claude", "worktrees") and not _refused(crossed):
+            places.append(checkouts.joinpath(*in_checkouts[:at + 3]))
+            place_at = at + 3
+    scratch = re.match(re.escape(str(config.HOME.resolve()).rstrip("/")) + "/" + safe_shell.SCRATCH, str(target))
+    if scratch:
+        places.append(Path(scratch[0]))
+    for account in config.ACCOUNTS:
+        jobs = account.jobs.resolve()
+        below = target.relative_to(jobs).parts if jobs in target.parents else ()
+        if len(below) > 2 and below[1] == "tmp":
+            places.append(jobs / below[0] / "tmp")
+    if not any(place in target.parents and not _refused(target.relative_to(place).parts) for place in places):
+        raise CockpitError(
+            f"--out {out} resolves to {target}, where Cockpit writes no file. The checkouts folder is"
+            f" {config.setup().checkouts}; files go only inside {DOWNLOAD_PLACES}"
+        )
+    return target
+
+
 def _edit_outcome(result: dict[str, Any]) -> str:
     if not result["changed"]:
         return f"nothing changed; version {result['version']}"
@@ -923,8 +1072,9 @@ def _edit_outcome(result: dict[str, Any]) -> str:
 
 def spec_command(args: argparse.Namespace) -> str:
     if args.action == "get":
+        target = _download_target(args.out)
         page = call("GET", "/api/spec", None, None)
-        Path(args.out).write_text(page["text"])
+        target.write_text(page["text"])
         return page["version"]
     if args.action == "edit":
         body = {"old": _read_file(args.old_file).strip("\n"), "new": _read_file(args.new_file).strip("\n")}
@@ -934,13 +1084,19 @@ def spec_command(args: argparse.Namespace) -> str:
 
 
 def image_command(args: argparse.Namespace) -> str:
+    from cockpit import store
+
     if args.action == "get":
+        target = _download_target(args.out)
         content, content_type = fetch("GET", f"/api/item-images/{args.image_id}", None, None)
-        args.out.write_bytes(content)
+        target.write_bytes(content)
         return f"wrote image {args.image_id} ({content_type}, {len(content)} bytes) to {args.out}"
     if args.action == "remove":
         image = call("DELETE", f"/api/item-images/{args.image_id}", None, args.agent)
         return f"removed image {image['id']} from item {image['item_id']}"
+    if args.action == "cover":
+        cover = call("POST", f"/api/item-images/{args.image_id}/cover", None, args.agent)
+        return f"image {cover['cover_image_id']} is item {cover['item_id']}'s picture now"
     try:
         content = args.file.read_bytes()
     except OSError as exc:
@@ -958,8 +1114,9 @@ def image_command(args: argparse.Namespace) -> str:
 
 def page_command(args: argparse.Namespace) -> str:
     if args.action == "get":
+        target = _download_target(args.out)
         content, _ = fetch("GET", f"/pages/{args.page_id}", None, None)
-        args.out.write_bytes(content)
+        target.write_bytes(content)
         return f"wrote page {args.page_id} ({len(content)} bytes) to {args.out}"
     if args.action == "choices":
         return json.dumps(call("GET", f"/api/item-pages/{args.page_id}/choices", None, None)["choices"], indent=2)
@@ -1043,6 +1200,8 @@ def result_written(transcript: Path, tool_use_id: str, offset: int) -> tuple[boo
 def _hook_report(kind: str, payload: Any, tool_use_id: str) -> dict[str, Any] | None:
     """The call to report, whole; None for one too long for Cockpit to show whole, which stays with the session:
     its dialog waits in the session, and auto mode's refusal stands."""
+    from cockpit import permissions
+
     if not isinstance(payload, dict):
         raise CockpitError("the hook input is not a JSON object")
     missing = [key for key in ("session_id", "cwd", "tool_name", "tool_input") if key not in payload]
@@ -1129,6 +1288,8 @@ def permission_ask(payload: Any, agent: str) -> str | None:
     the newest call with the same tool and input, leaving out the ones that already
     had a result when the hook started, which are older calls.
     """
+    from cockpit import permissions
+
     # The emergency page cannot show a dialog's card, so its turns leave every dialog to Claude Code (emergency.py).
     if os.environ.get("COCKPIT_EMERGENCY"):
         return None
@@ -1216,6 +1377,8 @@ def permission_list(state: dict[str, Any], session_id: str) -> str:
 
 def permission_withdraw(request_ids: list[int], every: bool, session_id: str, agent: str) -> str:
     """Take back the session's open calls: the ones named, or with `every` all of them."""
+    from cockpit import permissions
+
     if every == bool(request_ids):
         raise CockpitError("name the request ids, or give --all")
     body = {"session_id": session_id}
@@ -1227,7 +1390,7 @@ def permission_withdraw(request_ids: list[int], every: bool, session_id: str, ag
         return f"session {session_id} has no open calls"
     lines = []
     for entry in withdrawn:
-        summary = permissions.call_summary(entry["tool_name"], entry["tool_input"]).splitlines()[0][:160]
+        summary = (permissions.call_summary(entry["tool_name"], entry["tool_input"]).splitlines() or [""])[0][:160]
         if entry["state"] == "open":
             lines.append(
                 f"request {entry['id']} waits: {user_name()} is answering it on Cockpit. It is withdrawn once"
@@ -1317,7 +1480,8 @@ def main(argv: list[str] | None = None) -> int:
             step_action.add_argument(
                 "--note",
                 help=f"your reply to {help_user}'s message, shown first on the step under it. A finish step needs it"
-                " once everything the message asked is done. Cockpit then writes the step again from it, with its"
+                " once everything the message asked is done. If you rewrote the step since the hand-off, Cockpit keeps"
+                " that card and puts your note on top; otherwise Cockpit writes the step again from it, with its"
                 ' first sentence as the ask, such as "The Tasks CSV export now includes completed tasks. The export check passed."',
             )
     checked = step_commands.add_parser(
@@ -1331,12 +1495,12 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     image = commands.add_parser(
-        "image", help="add, save or remove an item's images; their ids are in the item's `images`"
+        "image", help="add, save or remove an item's images, or pick its picture; their ids are in the item's `images`"
     )
     image_commands = image.add_subparsers(dest="action", required=True)
     image_get = image_commands.add_parser("get", help="write an image to a file; prints its type and size")
     image_get.add_argument("image_id", type=int, metavar="ID")
-    image_get.add_argument("--out", required=True, type=Path, metavar="PATH", help="the file to write")
+    image_get.add_argument("--out", required=True, metavar="PATH", help=DOWNLOAD_HELP)
     image_add = image_commands.add_parser(
         "add", parents=[agent],
         help="attach a PNG, JPEG, GIF or WebP file to an item, e.g. a screenshot or a graph; prints the image's id",
@@ -1347,6 +1511,11 @@ def main(argv: list[str] | None = None) -> int:
         "remove", parents=[agent], help=f"remove an image you added ({help_user} can remove any)"
     )
     image_remove.add_argument("image_id", type=int, metavar="ID")
+    image_cover = image_commands.add_parser(
+        "cover", parents=[agent],
+        help="make an image the item's picture, the banner across the top of its cards, in place of the drawn one",
+    )
+    image_cover.add_argument("image_id", type=int, metavar="ID")
 
     page = commands.add_parser(
         "page",
@@ -1368,7 +1537,7 @@ def main(argv: list[str] | None = None) -> int:
     page_update.add_argument("--title", required=True, help="the page's name as the item lists it")
     page_get = page_commands.add_parser("get", help="write a page's HTML to a file")
     page_get.add_argument("page_id", type=int, metavar="ID")
-    page_get.add_argument("--out", required=True, type=Path, metavar="PATH", help="the file to write")
+    page_get.add_argument("--out", required=True, metavar="PATH", help=DOWNLOAD_HELP)
     page_remove = page_commands.add_parser(
         "remove", parents=[agent], help=f"remove a page you added ({help_user} can remove any)"
     )
@@ -1471,7 +1640,7 @@ def main(argv: list[str] | None = None) -> int:
     spec = commands.add_parser("spec", help="read or edit the spec (docs/SPEC.md); the server commits each edit")
     spec_commands = spec.add_subparsers(dest="action", required=True)
     spec_get = spec_commands.add_parser("get", help="write the spec to a file and print its version")
-    spec_get.add_argument("--out", required=True, metavar="PATH")
+    spec_get.add_argument("--out", required=True, metavar="PATH", help=DOWNLOAD_HELP)
     spec_edit = spec_commands.add_parser(
         "edit", parents=[agent], formatter_class=raw,
         help="replace one part: a heading, paragraph, list item or table row",
@@ -1537,6 +1706,13 @@ def main(argv: list[str] | None = None) -> int:
     writing_list.add_argument("--json", action="store_true")
     writing_get = writing_commands.add_parser("get", help="print one example's whole text")
     writing_get.add_argument("example_id", type=int)
+
+    secret = commands.add_parser("secret", help=f"the secrets {help_user} hands sessions, kept encrypted")
+    secret_commands = secret.add_subparsers(dest="action", required=True)
+    secret_get = secret_commands.add_parser(
+        "get", help='print a secret\'s value, inside the command that needs it: KEY="$(cockpit secret get NAME)" <command>',
+    )
+    secret_get.add_argument("name")
 
     project = commands.add_parser("project", help="the projects every task is in, each with its logo")
     project_commands = project.add_subparsers(dest="action", required=True)
@@ -1656,6 +1832,10 @@ def main(argv: list[str] | None = None) -> int:
         help="ask the sweeper to decide priorities again; Cockpit wakes it within minutes, or after a pause of sweeps",
     )
     sweep_request.add_argument("--reason", required=True, help="one line: what changed")
+    sweep_commands.add_parser(
+        "board", help="the queue, ready next, snoozed and handed steps and open permission requests, one line each,"
+        " with the counts a sweep checks first: a sweep's first read, much smaller than `cockpit get`",
+    )
     sweep_start = sweep_commands.add_parser("start", parents=[agent], help="claim the sweep; prints its id")
     sweep_start.add_argument("--reorder", action="store_true", help="a reorder: rescores only, and leaves the changes"
                              " since the last sweep for the next wake-up")
@@ -1681,7 +1861,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     permission_commands.add_parser(
         "ask", parents=[agent],
-        help=f"PermissionRequest hook: record the call and wait up to {permissions.ASK_WAIT_SECONDS} s for"
+        help=f"PermissionRequest hook: record the call and wait up to {ASK_WAIT_MINUTES} minutes for"
              f" {help_user}'s answer on Cockpit. Give the hook a longer timeout",
     )
     listed = permission_commands.add_parser(
@@ -1706,6 +1886,13 @@ def main(argv: list[str] | None = None) -> int:
     propose.add_argument("--session", required=True, metavar="UUID", help="your session's UUID")
     # An option, not a positional: argparse leaves a positional after `ID --session UUID` unparsed.
     propose.add_argument("--sentence", metavar="TEXT", help="the sentence, one line; left out, it is read from stdin")
+    switch = commands.add_parser(
+        "allow-model-switch",
+        help="PreModelSwitch hook Cockpit adds while it switches a session's model: allow that one switch without"
+             " Claude's confirmation. It reads the hook's JSON on stdin",
+    )
+    switch.add_argument("session_id", metavar="UUID", help="the session Cockpit switches")
+    switch.add_argument("model", help="the model Cockpit switches it to")
 
     args = parser.parse_args(argv)
     try:
@@ -1799,10 +1986,32 @@ def signin_start(args: argparse.Namespace) -> str:
     )
 
 
+def allow_model_switch(payload: dict[str, Any], session_id: str, model: str) -> str | None:
+    """The PreModelSwitch hook Cockpit adds while it switches a session's model (delivery.allowed_switch): it allows
+    the switch to `model` in `session_id` and leaves every other switch to Claude Code, which may ask to confirm it."""
+    if payload["session_id"] != session_id or payload["requested_model"] != model:
+        return None
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreModelSwitch", "permissionDecision": "allow"}})
+
+
+def secret_get(name: str) -> None:
+    """Write the secret's value to stdout as stored, for the command around it to take (SPEC MSG-15)."""
+    from cockpit import secret_files
+
+    try:
+        value = secret_files.read(config.SECRETS_DIR, config.SECRET_KEY_PATH, name)
+    except secret_files.Unreadable as exc:
+        raise CockpitError(str(exc)) from None
+    sys.stdout.buffer.write(value)
+    sys.stdout.flush()
+
+
 def run(args: argparse.Namespace) -> Any:
     if args.command == "get":
         state = call("GET", "/api/state", None, None)
         return lean(state) if args.json else summary(state)
+    if args.command == "secret":
+        return secret_get(args.name)
     if args.command == "item":
         if args.action == "get":
             return call("GET", "/api/items?" + urllib.parse.urlencode({"key": args.key}), None, None)
@@ -1931,6 +2140,8 @@ def run(args: argparse.Namespace) -> Any:
         return call("GET", "/api/inbox-settings/text", None, None)["text"]
     if args.command == "progress":
         if args.action == "put":
+            from cockpit import store
+
             entries = call("PUT", "/api/in-progress", {"entries": _stdin_json()}, args.agent)["entries"]
             return f"stored the list ({len(entries)} of at most {store.IN_PROGRESS_MAX}); the page shows it under Matters most, at the top of All work"
         state = call("GET", "/api/state", None, None)
@@ -1940,6 +2151,8 @@ def run(args: argparse.Namespace) -> Any:
         if args.action == "request":
             call("POST", "/api/sweeps/request", {"reason": args.reason}, args.agent)
             return "requested; Cockpit wakes the sweeper once changes have been quiet for a minute, and waits while sweeps are paused"
+        if args.action == "board":
+            return board_text(call("GET", "/api/sweeps/board", None, None))
         if args.action == "start":
             return call("POST", "/api/sweeps/start", {"reorder": args.reorder}, args.agent)["id"]
         body = {"sweep_id": args.sweep_id, "summary": args.summary or "", "error": args.error or ""}
@@ -1958,6 +2171,8 @@ def run(args: argparse.Namespace) -> Any:
             return permission_withdraw(args.request_ids, args.all, args.session, args.agent)
         sentence = sys.stdin.read() if args.sentence is None else args.sentence
         return permission_propose(args.request_id, args.session, sentence, args.agent)
+    if args.command == "allow-model-switch":
+        return allow_model_switch(_stdin_json(), args.session_id, args.model)
     raise CockpitError(f"unknown command {args.command}")
 
 
@@ -2055,6 +2270,8 @@ def activity_command(args: argparse.Namespace) -> Any:
 
 
 def project_command(args: argparse.Namespace) -> Any:
+    from cockpit import store
+
     if args.action == "put":
         return call("PUT", "/api/projects", _stdin_json(), args.agent)
     if args.action == "merge":
@@ -2094,6 +2311,8 @@ def briefing_command(args: argparse.Namespace) -> str:
 
 
 def attach_command(session_id: str) -> None:
+    from cockpit import attach, moves, removals, sessions
+
     if "codex" in config.setup().providers:
         state = call("GET", "/api/state", None, None)
         codex_session = next((s for s in state["sessions"] if s.get("provider") == "codex"

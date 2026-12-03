@@ -6,9 +6,10 @@ command runs one of the slow programs below in a checkout the setup's [offload] 
 only changes folder or reads its output, it goes to the offload host. Any other command runs here, with a line
 saying why.
 
-There, `cockpit-offload` copies the checkout to the same path on the offload host, which has the same user, home
-folder and tools, then runs the command with this shell's PATH and streams its output. It copies back the files the
-command wrote and ends with the command's exit code. When the host cannot be reached it says so, records a page
+There, `cockpit-offload` copies the checkout, without its git-ignored files other than installed packages, to the
+same path on the offload host, which has the same user, home folder and tools, then runs the command with this
+shell's PATH and streams its output. It copies back the files the command wrote and ends with the command's exit
+code. When the host cannot be reached it says so, records a page
 error for the sweep, and runs the command here.
 """
 
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import fcntl
 import hashlib
 import os
@@ -34,17 +36,23 @@ from typing import IO
 from cockpit import config, db, page_errors
 
 WRAPPER_NAME = "cockpit-offload"
-# The programs whose runs may go to the offload host: test runners, bun and Python scripts. A program that acts
-# outside the checkout's files, such as git, keeps the command here, since what it does there would be lost.
-HEAVY = frozenset({"pytest", "py.test", "bun", "python"})
-# bun's commands that may go: those that test or build the checkout. Others, such as `bun install` (whose packages
-# stay on the host) or `bun -e` (which runs code of its own), keep the command here.
-BUN_COMMANDS = frozenset({"test", "run", "build"})
+# The programs whose runs may go to the offload host: test runners, bun, npm, and node and Python scripts. A program
+# that acts outside the checkout's files, such as git, keeps the command here, since what it does there would be lost.
+HEAVY = frozenset({"pytest", "py.test", "bun", "npm", "node", "python"})
+# bun's and npm's commands that may go: those that test or build the checkout. Others, such as `bun install` or
+# `npm ci` (whose packages stay on the host) or `bun -e` (which runs code of its own), keep the command here.
+PACKAGE_COMMANDS = {"bun": frozenset({"test", "run", "build"}), "npm": frozenset({"test", "run"})}
 # What may sit beside a slow program in one command: changing folder, and reading or printing its output.
 BESIDE = frozenset({
     "cd", "echo", "printf", "true", "pwd", "date", "sleep", "tail", "head", "grep", "wc", "sort", "uniq", "cut", "tr",
     "tee", "cat", "ls", "export",
 })  # fmt: skip
+# A command may start with a `set` that only switches these shell options on, as `set -euo pipefail;` does: sessions
+# write it so a failed run still ends with an error when its output goes through `| tail`. It is matched on the
+# command's own text, before quotes are read away, so a quoted operator or a program named `set` cannot pass as it.
+SET_OPTIONS_ON = re.compile(
+    r"[ \t\n]*set(?:[ \t]+(?:-[eux]+|-[eux]*o[ \t]+(?:pipefail|errexit|nounset|xtrace)))+[ \t]*(?:;|&&|\n)"
+)
 # Programs that start the next word as the command: they are read past to the program they run. Each has the
 # options that take the next word as their value, and a pattern for the options that stand alone. Any other option
 # (such as env -S, which runs a command of its own) keeps the command here.
@@ -68,30 +76,53 @@ FORWARDED = (
     "NO_COLOR", "FORCE_COLOR", "COLUMNS",
 )  # fmt: skip
 # Folders the offload host holds as this machine does: its tool installs (scripts/offload-host.sh copies them).
-TOOLCHAINS = tuple(config.HOME / part for part in (".bun", ".local/bin", ".local/share/uv", ".cache/ms-playwright"))
+TOOLCHAINS = tuple(
+    config.HOME / part for part in (".bun", ".local/bin", ".local/share/uv", ".local/share/fnm", ".cache/ms-playwright")
+)
 SEPARATORS = frozenset({"&&", "||", ";", "|", "|&", "\n"})
 REDIRECTS = frozenset({">", ">>", ">|", "&>", "&>>", "<", ">&"})
 SHELL_PUNCTUATION = "();<>|&\n"
-# The one connection every copy and run reuses; it closes after ten idle minutes.
+# The lock files every run shares. Sandboxed Codex threads may write this folder (SPEC BG-29).
 CONTROL_DIR = config.HOME / ".cache" / "cockpit-offload"
-# A connection that stops answering ends after about a minute, so no copy or run waits on it, or keeps a checkout
-# locked, for longer.
-SSH_OPTIONS = (
-    "-o", f"ControlPath={CONTROL_DIR}/%C", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15",
-    "-o", "ServerAliveCountMax=4",
-)  # fmt: skip
+# The socket of the one connection every copy and run outside a sandbox reuses; it closes after ten idle minutes.
+# No sandboxed thread can write here, so none can put its own socket where such a run looks for the connection.
+SOCKET_DIR = config.HOME / ".cache" / "cockpit-offload-ssh"
 CONNECT_SECONDS = 15
 # Copies leave out caches; a main checkout's copy leaves out its worktrees, which are copied one by one as used.
-CACHES = ("--exclude=__pycache__", "--exclude=.pytest_cache")
+# The `p` lets a cache go with a folder the copy removes there. Without it the caches inside a `.venv` this checkout
+# lacks would hold that `.venv` there as an empty shell, which uv refuses to use.
+CACHES = ("--filter=-p __pycache__", "--filter=-p .pytest_cache")
 WORKTREES = "--exclude=/.claude/worktrees/"
+# The git-ignored folders a copy keeps: the installed packages the command runs with. Every other git-ignored file,
+# such as a secret, local data or media, stays here.
+KEPT_IGNORED = frozenset({"node_modules", ".venv"})
 # What never comes back: the repository, installed packages and caches are the host's own copies.
 NOT_COPIED_BACK = (".git", ".venv", "node_modules", "__pycache__", ".pytest_cache")
+# rsync's limit on a filter pattern's length in bytes (its MAXPATHLEN, 4096 on Linux).
+RULE_LIMIT = 4096
 TAG = "[cockpit offload]"
+# rsync's error lines for a source file or folder it may not read.
+UNREADABLE = re.compile(
+    r'rsync: \[sender\] (?:send_files failed to open "(?P<file>.+)"|opendir "(?P<folder>.+)" failed)'
+    r": Permission denied \(13\)"
+)
+# rsync writes a byte its locale cannot print, such as each byte of "é" under LC_ALL=C, as a backslash, "#" and three
+# octal digits.
+ESCAPED_BYTE = re.compile(rb"\\#([0-7]{3})")
 VANISHED_TRIES = 3
 
 
 class OffloadError(Exception):
     """The offload host could not take the command."""
+
+
+class RsyncError(OffloadError):
+    """An rsync copy failed, with its exit code and error output."""
+
+    def __init__(self, message: str, code: int, stderr: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.stderr = stderr
 
 
 @dataclass(frozen=True)
@@ -150,6 +181,43 @@ def _checkout(folder: Path) -> tuple[Path, Path] | None:
     top = Path(lines[0])
     common = Path(lines[1])
     return (top, common.parent) if common.name == ".git" else None
+
+
+def _in_repository(folder: Path) -> bool:
+    """Whether `folder` is in a git repository of any kind, such as a checkout, a submodule or a repository's own
+    folder; True when git cannot tell."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(folder), "rev-parse", "--git-dir"], capture_output=True, text=True, timeout=5, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return result.returncode == 0 or "not a git repository" not in result.stderr
+
+
+def _holds_repositories(root: Path, main: bool) -> bool:
+    """Whether checkout `root` holds a submodule or another repository that is not git-ignored, where git's listing
+    of ignored files stops; True when git cannot tell. A main checkout's worktrees do not count: its copy leaves them
+    out."""
+    try:
+        staged = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--stage"], capture_output=True, timeout=30, check=False
+        )
+        others = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--others", "--exclude-standard"],
+            capture_output=True, timeout=30, check=False,
+        )  # fmt: skip
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    if staged.returncode != 0 or others.returncode != 0:
+        return True
+    if any(entry.startswith(b"160000 ") for entry in staged.stdout.split(b"\0")):
+        return True  # a submodule, whether or not .gitmodules names it
+    # git lists another repository among the untracked files as its folder, ending in /.
+    return any(
+        name.endswith(b"/") and not (main and name.startswith(b".claude/worktrees/"))
+        for name in others.stdout.split(b"\0")
+    )
 
 
 def _expand(word: str, env: Mapping[str, str]) -> str:
@@ -211,7 +279,8 @@ def plan(command: str, cwd: Path, env: Mapping[str, str], offload: config.Offloa
     """What `command`, run in `cwd`, needs on the offload host; None when it runs here."""
     if any(mark in command for mark in ("$(", "`", "<(", ">(")):
         return None
-    tokens = _tokens(command)
+    options_on = SET_OPTIONS_ON.match(command)
+    tokens = _tokens(command[options_on.end() :] if options_on else command)
     segments = _segments(tokens) if tokens is not None else None
     if not segments:
         return None
@@ -244,7 +313,11 @@ def plan(command: str, cwd: Path, env: Mapping[str, str], offload: config.Offloa
         if found is None:
             return None
         name, args = found
-        if name == "bun" and (not args or args[0] not in BUN_COMMANDS):
+        if name in PACKAGE_COMMANDS and (not args or args[0] not in PACKAGE_COMMANDS[name]):
+            return None
+        if name == "node" and (not args or args[0].startswith("-") or args[0] == "inspect"):
+            # node runs a script; an option such as -e runs code of its own, --env-file reads secrets, and the
+            # debugger reads this keyboard.
             return None
         if name in HEAVY:
             heavy = True
@@ -280,6 +353,9 @@ def plan(command: str, cwd: Path, env: Mapping[str, str], offload: config.Offloa
             mains.append(main)
         if top not in ran_in:
             ran_in.append(top)
+    # A copy would take a nested repository's git-ignored files along.
+    if any(_holds_repositories(root, root in mains) for root in roots):
+        return None
     # A main checkout's copy leaves out its worktrees, so a word naming a worktree the command does not run in, such
     # as a script there, would read a stale copy or none.
     tops = [root for root in roots if root not in mains]
@@ -304,24 +380,54 @@ def plan(command: str, cwd: Path, env: Mapping[str, str], offload: config.Offloa
         anchor = next((parent for parent in (path, *path.parents) if parent.name == "node_modules"), path)
         if os.path.realpath(anchor) != str(anchor):
             return None  # it goes through a symlink, so copying it could reach a folder the command does not name
+        # Extras are copied whole, so one inside a repository would take its git-ignored files along. git looks up
+        # from the named path's folder, which covers node_modules above it, unless a link on the way leads elsewhere.
+        folder = next(parent for parent in (path, *path.parents) if os.path.isdir(parent))
+        if os.path.realpath(folder) != str(folder) or _in_repository(folder):
+            return None
         if anchor not in extras:
             extras.append(anchor)
     return Plan(host=offload.host, roots=tuple(roots), ran_in=tuple(ran_in), extras=tuple(extras), mains=tuple(mains))
 
 
+def _lock_file(name: str) -> IO[str]:
+    """Open the lock file `name`. Sandboxed Codex threads may write CONTROL_DIR (SPEC BG-29), so a link one of them
+    left there is refused and nothing is truncated: a run outside the sandbox would otherwise empty the link's target."""
+    CONTROL_DIR.mkdir(parents=True, exist_ok=True)
+    return os.fdopen(os.open(CONTROL_DIR / f"{name}.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w")
+
+
 @contextlib.contextmanager
 def _lock(name: str) -> Iterator[None]:
-    CONTROL_DIR.mkdir(parents=True, exist_ok=True)
-    with open(CONTROL_DIR / f"{name}.lock", "w") as handle:
+    with _lock_file(name) as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
+
+
+def _ssh_options() -> tuple[str, ...]:
+    """The options of every ssh call. A run outside a sandbox keeps its connection's socket in SOCKET_DIR. A run in
+    a Codex thread's sandbox is refused there and keeps its socket in CONTROL_DIR, the one folder it may write."""
+    try:
+        SOCKET_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=SOCKET_DIR):
+            sockets = SOCKET_DIR
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
+        sockets = CONTROL_DIR
+    # A connection that stops answering ends after about a minute, so no copy or run waits on it, or keeps a
+    # checkout locked, for longer.
+    return (
+        "-o", f"ControlPath={sockets}/%C", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=4",
+    )  # fmt: skip
 
 
 def _connect(host: str) -> None:
     """Open the shared connection to `host`, unless it is open already."""
     with _lock("connect"):
         check = subprocess.run(
-            ["ssh", *SSH_OPTIONS, "-O", "check", host], capture_output=True, timeout=CONNECT_SECONDS, check=False
+            ["ssh", *_ssh_options(), "-O", "check", host], capture_output=True, timeout=CONNECT_SECONDS, check=False
         )
         if check.returncode == 0:
             return
@@ -329,7 +435,7 @@ def _connect(host: str) -> None:
         with tempfile.TemporaryFile() as errors:
             try:
                 opened = subprocess.run(
-                    ["ssh", *SSH_OPTIONS, "-o", "ControlMaster=yes", "-o", "ControlPersist=600",
+                    ["ssh", *_ssh_options(), "-o", "ControlMaster=yes", "-o", "ControlPersist=600",
                      "-o", f"ConnectTimeout={CONNECT_SECONDS}", "-f", "-N", host],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors, timeout=CONNECT_SECONDS * 2, check=False,
                     start_new_session=True,
@@ -345,7 +451,7 @@ def _rsync(*args: str, retry_vanished: bool) -> None:
     """Copy with rsync. With `retry_vanished`, a copy that saw source files vanish runs again, up to three times."""
     for _ in range(VANISHED_TRIES if retry_vanished else 1):
         result = subprocess.run(
-            ["rsync", "-a", "--timeout=120", "-e", shlex.join(["ssh", *SSH_OPTIONS]), *args],
+            ["rsync", "-a", "--timeout=120", "-e", shlex.join(["ssh", *_ssh_options()]), *args],
             capture_output=True,
             text=True,
             check=False,
@@ -356,15 +462,46 @@ def _rsync(*args: str, retry_vanished: bool) -> None:
         # --delete removes it there.
         if result.returncode != 24 or not retry_vanished:
             break
-        print(f"{TAG} Copying again, as files vanished during the copy: {result.stderr.strip()}", file=sys.stderr, flush=True)
+        print(
+            f"{TAG} Copying again, as files vanished during the copy: {result.stderr.strip()}",
+            file=sys.stderr,
+            flush=True,
+        )
     if result.returncode != 0:
-        raise OffloadError(f"rsync {' '.join(args[-2:])} failed ({result.returncode}): {result.stderr.strip()}")
+        raise RsyncError(
+            f"rsync {' '.join(args[-2:])} failed ({result.returncode}): {result.stderr.strip()}",
+            result.returncode,
+            result.stderr,
+        )
+
+
+def _unreadable(error: RsyncError, folder: Path) -> list[str] | None:
+    """The files inside `folder` its copy left out because the sender could not read them, or None when anything else
+    went wrong, including `folder` itself being unreadable."""
+    if error.code != 23:
+        return None
+    lines = error.stderr.strip().splitlines()
+    if not lines or not lines[-1].startswith("rsync error: some files/attrs were not transferred"):
+        return None
+    matches = [UNREADABLE.fullmatch(line) for line in lines[:-1]]
+    if not matches or not all(matches):
+        return None
+    named = [match["file"] or match["folder"] for match in matches if match]
+    paths = [_rsync_path(text) for text in named]
+    if not all(path != folder and path.is_relative_to(folder) for path in paths):
+        return None
+    # As rsync wrote them, so a name with a newline or a terminal control character stays escaped in the notice.
+    return named
+
+
+def _rsync_path(text: str) -> Path:
+    """The path rsync named in an error line, with its escaped bytes restored."""
+    return Path(os.fsdecode(ESCAPED_BYTE.sub(lambda match: bytes([int(match[1], 8)]), os.fsencode(text))))
 
 
 def _hold(root: Path) -> IO[str]:
     """Lock `root` against other offloaded commands that copy it; closing the returned file unlocks it."""
-    CONTROL_DIR.mkdir(parents=True, exist_ok=True)
-    handle = open(CONTROL_DIR / f"root-{hashlib.sha1(str(root).encode()).hexdigest()[:16]}.lock", "w")  # noqa: SIM115
+    handle = _lock_file(f"root-{hashlib.sha1(str(root).encode()).hexdigest()[:16]}")
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -373,10 +510,65 @@ def _hold(root: Path) -> IO[str]:
     return handle
 
 
+def _left_here(root: Path) -> list[str]:
+    """The git-ignored files and folders in `root` a copy leaves out, relative to `root`; folders end in /."""
+    listed = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"],
+        capture_output=True, timeout=120, check=False,
+    )  # fmt: skip
+    if listed.returncode != 0:
+        raise OffloadError(f"listing the git-ignored files in {root} failed: {listed.stderr.decode(errors='replace')}")
+    names = [os.fsdecode(name) for name in listed.stdout.split(b"\0") if name]
+    return [name for name in names if not KEPT_IGNORED & set(Path(name).parts)]
+
+
+def _ignored(root: Path, names: list[str]) -> list[str]:
+    """The names among `names`, relative to `root`, that git ignores in `root`."""
+    checked = subprocess.run(
+        ["git", "-C", str(root), "check-ignore", "-z", "--stdin"],
+        input=b"\0".join(os.fsencode(name) for name in names), capture_output=True, timeout=120, check=False,
+    )  # fmt: skip
+    if checked.returncode not in (0, 1):
+        raise OffloadError(
+            f"checking the git-ignored files in {root} failed: {checked.stderr.decode(errors='replace')}"
+        )
+    return [os.fsdecode(name) for name in checked.stdout.split(b"\0") if name]
+
+
+def _hidden(names: list[str]) -> bytes:
+    """rsync rules, one per name, that keep each name out of the copy and remove an earlier copy of it there."""
+    # A rule matches its pattern's wildcards, so a name's wildcard characters are escaped to match only themselves.
+    # rsync reads a backslash as an escape only in a pattern that has a wildcard, so other names stay as they are.
+    escaped = (re.sub(r"([\\*?\[])", r"\\\1", name) if re.search(r"[*?\[]", name) else name for name in names)
+    patterns = [os.fsencode(f"/{name}") for name in escaped]
+    for pattern in patterns:
+        # rsync drops a longer pattern with only a warning, and would then copy the file.
+        if len(pattern) >= RULE_LIMIT:
+            raise OffloadError(f"the git-ignored path {pattern[:100]!r}… is too long for rsync to leave out")
+    return b"".join(b"-s " + pattern + b"\0" for pattern in patterns)
+
+
 def _push(work: Plan) -> None:
     for root in work.roots:
         skip = (WORKTREES,) if root in work.mains else ()
-        _rsync("--delete", "--mkpath", *CACHES, *skip, f"{root}/", f"{work.host}:{root}/", retry_vanished=True)
+        left = _left_here(root)
+        # A git-ignored file made between git's listing and rsync's scan is copied, so the listing runs again after
+        # the copy, and a copy with the new names removes such files there.
+        for _ in range(VANISHED_TRIES):
+            with tempfile.NamedTemporaryFile("wb") as rules:
+                rules.write(_hidden(left))
+                rules.flush()
+                # The rules hide the git-ignored files from the sending side only, so --delete removes them there.
+                _rsync(
+                    "--delete", "--mkpath", *CACHES, *skip, "--from0", f"--filter=merge {rules.name}", f"{root}/",
+                    f"{work.host}:{root}/", retry_vanished=True,
+                )  # fmt: skip
+            new = set(_left_here(root)) - set(left)
+            if not new:
+                break
+            left = [*left, *sorted(new)]
+        else:
+            raise OffloadError(f"git-ignored files kept appearing in {root} during the copy: {', '.join(sorted(new))}")
     for extra in work.extras:
         if extra.is_dir():
             _rsync("--delete", "--mkpath", f"{extra}/", f"{work.host}:{extra}/", retry_vanished=True)
@@ -393,7 +585,7 @@ def _changed_there(work: Plan, root: Path, marker: str) -> list[str]:
     # its source's modification time does.
     find = ["find", ".", *prune, "(", "-type", "f", "-o", "-type", "l", ")", "-cnewer", marker, "-print0"]
     listed = subprocess.run(
-        ["ssh", *SSH_OPTIONS, work.host, f"cd {shlex.quote(str(root))} && {shlex.join(find)}"],
+        ["ssh", *_ssh_options(), work.host, f"cd {shlex.quote(str(root))} && {shlex.join(find)}"],
         capture_output=True, timeout=120, check=False,
     )  # fmt: skip
     if listed.returncode != 0:
@@ -401,20 +593,39 @@ def _changed_there(work: Plan, root: Path, marker: str) -> list[str]:
     return [os.fsdecode(name) for name in listed.stdout.split(b"\0") if name]
 
 
-def _pull(work: Plan, marker: str, copied_at: int) -> None:
-    """Copy back the files the command changed there, keeping any that changed here meanwhile."""
+def _pull(work: Plan, marker: str, copied_at: int) -> bool:
+    """Copy back the files the command changed there, keeping any that changed here meanwhile, and any git-ignored
+    file that exists here: the copy there left it out, so the command saw it missing and its version is a new one.
+    Returns whether such a git-ignored file was kept."""
     try:
-        _pull_changed(work, marker, copied_at)
+        return _pull_changed(work, marker, copied_at)
     finally:
-        subprocess.run(
-            ["ssh", *SSH_OPTIONS, work.host, f"rm -f {shlex.quote(marker)}"],
+        # The files are back or the error is already on its way; a marker that stays there is an empty file.
+        _remove_marker(work, marker)
+
+
+def _remove_marker(work: Plan, marker: str) -> None:
+    try:
+        removed = subprocess.run(
+            ["ssh", *_ssh_options(), work.host, f"rm -f {shlex.quote(marker)}"],
             capture_output=True,
             timeout=60,
             check=False,
         )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        failure = str(exc)
+    else:
+        if removed.returncode == 0:
+            return
+        failure = f"exit {removed.returncode}: {removed.stderr.decode(errors='replace').strip()}"
+    print(
+        f"{TAG} The empty file {marker} stays on {work.host}: removing it failed ({failure}).",
+        file=sys.stderr, flush=True,
+    )  # fmt: skip
 
 
-def _pull_changed(work: Plan, marker: str, copied_at: int) -> None:
+def _pull_changed(work: Plan, marker: str, copied_at: int) -> bool:
+    kept_ignored = False
     for root in work.roots:
         changed = _changed_there(work, root, marker)
         kept = [
@@ -426,7 +637,36 @@ def _pull_changed(work: Plan, marker: str, copied_at: int) -> None:
                 f" {', '.join(kept)}",
                 file=sys.stderr, flush=True,
             )  # fmt: skip
-        wanted = [name for name in changed if name not in kept]
+        # A file the command wrote in a folder where this machine has a file or a link of that name would replace it.
+        blocked = [
+            name
+            for name in changed
+            if name not in kept
+            and any(
+                (root / parent).is_symlink() or ((root / parent).exists() and not (root / parent).is_dir())
+                for parent in Path(name).parents
+                if parent != Path(".")
+            )
+        ]
+        if blocked:
+            print(
+                f"{TAG} These files the command wrote there sit in a folder that is a file or a link here, so they stay"
+                f" there: {', '.join(blocked)}",
+                file=sys.stderr, flush=True,
+            )  # fmt: skip
+        staying = {*kept, *blocked}
+        present = [name for name in changed if name not in staying and os.path.lexists(root / name)]
+        ignored = set(_ignored(root, present)) if present else set()
+        if ignored:
+            kept_ignored = True
+            shown = sorted(ignored)
+            more = f" and {len(shown) - 5} more" if len(shown) > 5 else ""
+            print(
+                f"{TAG} These git-ignored files the command wrote there exist here already, so this machine's versions"
+                f" stay: {', '.join(shown[:5])}{more}. Run the command here to rewrite them.",
+                file=sys.stderr, flush=True,
+            )  # fmt: skip
+        wanted = [name for name in changed if name not in staying and name not in ignored]
         if wanted:
             with tempfile.NamedTemporaryFile("wb") as listing:
                 listing.write(b"\0".join(os.fsencode(name) for name in wanted))
@@ -439,7 +679,21 @@ def _pull_changed(work: Plan, marker: str, copied_at: int) -> None:
                 )  # fmt: skip
     for extra in work.extras:
         extra.parent.mkdir(parents=True, exist_ok=True)
-        _rsync("--update", "--ignore-missing-args", f"{work.host}:{extra}", f"{extra.parent}/", retry_vanished=False)
+        try:
+            _rsync(
+                "--update", "--ignore-missing-args", f"{work.host}:{extra}", f"{extra.parent}/", retry_vanished=False
+            )
+        except RsyncError as exc:
+            # Tests make files and folders unreadable on purpose in a temporary folder the command names, such as
+            # pytest's --basetemp. Those files stay there; everything else in it came back.
+            unreadable = _unreadable(exc, extra)
+            if unreadable is None:
+                raise
+            print(
+                f"{TAG} These files the command left unreadable there stay there: {', '.join(unreadable)}",
+                file=sys.stderr, flush=True,
+            )  # fmt: skip
+    return kept_ignored
 
 
 def _remote_script(command: str, cwd: Path, env: Mapping[str, str], work: Plan, marker: str) -> str:
@@ -489,14 +743,17 @@ def _here(command: str, cwd: Path) -> int:
 
 def _there(command: str, cwd: Path, env: Mapping[str, str], work: Plan) -> int | None:
     """Run `command` on the host and return its exit code; None when the checkout could not be copied there.
+    A command that ended with 0 there returns 1 when a git-ignored file it wrote stayed at this machine's version.
 
     The checkouts the command runs in stay locked until their files are back, so no other run copies over them
     meanwhile; the checkouts it only reads are locked while they are copied."""
-    held = {root: _hold(root) for root in sorted(work.roots)}
-    started = time.monotonic()
-    copied_at = time.time_ns()
+    held: dict[Path, IO[str]] = {}
     try:
         try:
+            for root in sorted(work.roots):
+                held[root] = _hold(root)
+            started = time.monotonic()
+            copied_at = time.time_ns()
             _connect(work.host)
             _push(work)
         except (OffloadError, OSError, subprocess.TimeoutExpired) as exc:
@@ -515,7 +772,7 @@ def _there(command: str, cwd: Path, env: Mapping[str, str], work: Plan) -> int |
         script = _remote_script(command, cwd, env, work, marker)
         # stdin stays open and empty: when this process ends, ssh's stdin closes and the host stops the command.
         with subprocess.Popen(
-            ["ssh", *SSH_OPTIONS, work.host, f"bash -c {shlex.quote(script)}"], stdin=subprocess.PIPE
+            ["ssh", *_ssh_options(), work.host, f"bash -c {shlex.quote(script)}"], stdin=subprocess.PIPE
         ) as ssh:
             code = ssh.wait()
         if code == 255:
@@ -523,9 +780,17 @@ def _there(command: str, cwd: Path, env: Mapping[str, str], work: Plan) -> int |
                 f"{TAG} ssh ended with 255: the connection to {work.host} may have broken.", file=sys.stderr, flush=True
             )
         try:
-            _pull(work, marker, copied_at)
+            kept_ignored = _pull(work, marker, copied_at)
         except (OffloadError, OSError, subprocess.TimeoutExpired) as exc:
             _record("copy back", f"The command ran on {work.host}, but its files did not all come back: {exc}")
+            return code or 1
+        if kept_ignored and code == 0:
+            print(
+                f"{TAG} The command ended with exit code 0 on {work.host}, but the git-ignored files named above are"
+                " still this machine's versions, not the ones the command wrote. cockpit-offload ends with exit code 1.",
+                file=sys.stderr, flush=True,
+            )  # fmt: skip
+            return 1
         return code
     finally:
         for handle in held.values():
@@ -557,7 +822,7 @@ def run(command: str, cwd: Path, env: Mapping[str, str]) -> int:
     work = plan(command, cwd, env, offload)
     if work is None:
         print(
-            f"{TAG} This runs here: it is not a test run, bun or Python script in {', '.join(map(str, offload.repos))}"
+            f"{TAG} This runs here: it is not a test run, bun, npm, node or Python script in {', '.join(map(str, offload.repos))}"
             " (or a worktree of one) whose every part this check can read.",
             file=sys.stderr, flush=True,
         )  # fmt: skip

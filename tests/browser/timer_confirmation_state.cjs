@@ -8,7 +8,7 @@ const extract = (name, prefix) => {
 };
 const ok = () => ({ status: 200, ok: true, json: async () => ({ input_count: 1 }) });
 const refusal = (status, detail, extra = {}) => ({ status, ok: false, json: async () => ({ detail, ...extra }) });
-let now = 0, connected = true;
+let now = 0, connected = true, awayFrom = Infinity;
 const requests = [], limits = [], retries = [];
 let replies = [];
 const context = vm.createContext({
@@ -27,7 +27,9 @@ const context = vm.createContext({
     assert.ok(replies.length, "Unexpected timer request");
     return replies.shift()();
   },
-  location: {},
+  location: {}, RESTARTING_WORDS: "Cockpit may be restarting",
+  metAwaySince: (at) => awayFrom !== Infinity && awayFrom >= at,
+  setTimer() {},
 });
 for (const [name, prefix] of [["apiStart", "async "], ["answer", ""], ["refused", ""], ["sendTimer", ""]]) {
   vm.runInContext(extract(name, prefix), context);
@@ -105,4 +107,19 @@ for (const [name, prefix] of [["apiStart", "async "], ["answer", ""], ["refused"
   });
   assert.equal(requests.length, 15);
   console.log("pass: a queued press that expires sends nothing and offers Start now");
+
+  // The press waited behind a pause that went on trying while Cockpit restarted (CODE-2).
+  context.ui.timerSent = new Promise((resolve) => { release = resolve; });
+  const away = context.sendTimer(621, true);
+  awayFrom = now + 1000;
+  now += 60000;
+  release(null);
+  await assert.rejects(away, (error) => {
+    assert.equal(error.message, "Timer not started: Cockpit was out of reach");
+    assert.equal(error.cockpitAway, true);
+    assert.equal(error.retry?.label, "Start now");
+    return true;
+  });
+  assert.equal(requests.length, 15);
+  console.log("pass: a queued press that expires while Cockpit was out of reach says so, for the restart filter");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

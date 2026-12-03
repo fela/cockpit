@@ -63,14 +63,15 @@ def message(provider: str, failed: int, total: int, now: datetime) -> str:
     name = PROVIDERS[provider]
     return (
         f"Cockpit started this investigation on its own; the user did not ask for it. At {now:%Y-%m-%d %H:%M} UTC its"
-        f" warning “{name} requests through the hub are failing” came up: {failed} of {total} {name} requests"
-        f" through the CLIProxyAPI hub failed in the last {FAILING_SECONDS // 60} minutes, so sessions using {name}"
-        " get refused. The warning is handed to this item and stays out of the user's Inbox while the item is open.\n\n"
+        f" warning “{name} requests through the hub are failing” came up. The CLIProxyAPI hub recorded {failed}"
+        f" failed attempts out of {total} across {name} accounts in the last {FAILING_SECONDS // 60} minutes."
+        " One client request can be tried on several accounts. The warning stays on this item while it is open.\n\n"
         "Find which session or program sends the failing requests and why the provider refuses them. Start with the"
         " hub's newest error logs (the request-error-logs of its management API, listed on Cockpit's Usage page), each"
-        f" {name} account's recent requests and holds in the hub's credentials, and the {name} processes on this"
-        " machine with their working folders and the sessions and items they belong to. When one session runs many"
-        " calls at once, tell that session's item through Cockpit to run fewer at a time. Fix what lies in Cockpit or"
+        f" {name} account's recent requests, model limits and holds in the hub's credentials, and the {name} processes"
+        " on this machine with their working folders and the sessions and items they belong to. Check whether the hub"
+        " retried the same request across accounts. When one session runs many calls at once, tell that session's"
+        " item through Cockpit to run fewer at a time. Fix what lies in Cockpit or"
         " its setup. Report on this item, in its first lines, that Cockpit started it on its own and what it saw, then"
         " what you found and what you changed."
     )
@@ -117,8 +118,8 @@ def investigate(conn: sqlite3.Connection, accounts: list[dict[str, Any]], read_a
             item = store.upsert_item(conn, {
                 "key": f"note:{key}-{read_at:%Y-%m-%d-%H%M}", "title": f"{PROVIDERS[provider]} hub requests failing",
                 "priority": "high",
-                "summary": f"Cockpit started this on its own: {failed} of {total} {PROVIDERS[provider]} requests through"
-                           f" the hub failed in the 20 minutes to {read_at:%H:%M} UTC",
+                "summary": f"Cockpit started this on its own after {failed} of {total} {PROVIDERS[provider]} account"
+                           f" attempts failed in the 20 minutes to {read_at:%H:%M} UTC",
             } | ({"project": project} if project else {}), ACTOR)
             runs_on = next((each for each in providers if each != provider), provider)
             sent.append(store.create_message(
@@ -129,6 +130,6 @@ def investigate(conn: sqlite3.Connection, accounts: list[dict[str, Any]], read_a
             db.kv_set(conn, STARTED_KEY, started | {provider: {"at": read_at.isoformat(), "item_id": item["id"],
                                                                "message_id": sent[-1]}})
             store.hand_warning(conn, key, item["id"])
-        log.warning("%d of %d %s requests through the hub failed; started Cockpit's investigation on item %s",
+        log.warning("%d of %d %s account attempts failed through the hub; Cockpit started an investigation on item %s",
                     failed, total, provider, item["id"])
     return sent

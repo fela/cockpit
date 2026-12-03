@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prepare the offload host (SPEC BG-29): give it this machine's tool installs at the same paths, and the system
-# packages the test suites use. Safe to run again; run it after updating bun, uv or the Playwright browsers here.
+# packages the test suites use. Safe to run again; run it after updating bun, node, uv or the Playwright browsers here.
 #
 #   scripts/offload-host.sh HOST
 set -euo pipefail
@@ -15,13 +15,14 @@ if [[ $here != "$there" ]]; then
   exit 1
 fi
 
-# Python, git and the libraries the Playwright browsers load (Playwright's list for Ubuntu 24.04).
-ssh "$host" 'sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -q python3.12 python3.12-venv git rsync \
-  libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 \
-  libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \
-  libxfixes3 libxkbcommon0 libxrandr2 libxrender1 fonts-liberation >/dev/null'
+# Python, git, ffmpeg and the libraries the Playwright browsers load (Playwright's list for Ubuntu 24.04), plus the
+# CJK fonts, so rendered pages and badges match the machine running this script.
+ssh "$host" 'sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -q python3.12 python3.12-venv git rsync ffmpeg \
+  fonts-noto-cjk libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 \
+  libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 \
+  libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 libxrender1 fonts-liberation >/dev/null'
 
-for folder in .bun .local/bin .local/share/uv .cache/ms-playwright; do
+for folder in .bun .local/bin .local/share/uv .local/share/fnm .cache/ms-playwright; do
   if [[ -d $HOME/$folder ]]; then
     rsync -a --delete --mkpath "$HOME/$folder/" "$host:$HOME/$folder/"
   fi
@@ -35,5 +36,8 @@ if [[ -n $missing ]]; then
   echo "$missing" >&2
   exit 1
 fi
-ssh "$host" '~/.local/bin/uv --version && ~/.bun/bin/bun --version && python3.12 --version'
+# Commands run bun as ~/.local/bin/bun. Where bun lives in ~/.bun/bin, link it (and bunx) there:
+# ln -s ~/.bun/bin/bun ~/.local/bin/bun, then run this script again.
+ssh "$host" 'set -o pipefail; ~/.local/bin/uv --version && ~/.local/bin/bun --version && ~/.local/bin/node --version \
+  && python3.12 --version && ffmpeg -version | sed -n 1p'
 echo "$host is ready to run slow commands."

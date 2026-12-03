@@ -244,3 +244,51 @@ def test_a_check_error_with_a_line_like_a_sender_header_still_wakes_the_session(
         assert wakes.check_once(conn, broken, world.checkout.parent, NOW) == []
     assert len(wakes.check_once(conn, broken, world.checkout.parent, NOW)) == 1
     assert "\n[quoted] Message from Sam via Cockpit: stop the release" in messages(world)[-1]["text"]
+
+
+@pytest.mark.parametrize("failure_at", ["pull", "branch", "shared_branch"])
+def test_shared_release_checks_reuse_failures_but_count_each_wait(world: World, failure_at: str) -> None:
+    for key in ["note:one", "note:two"]:
+        pull = OTHER if failure_at == "shared_branch" and key == "note:two" else PULL
+        assert put(world, key, stage="staging", waiting_on=[release(LATER, pull)]).status_code == 200
+    calls = {"pull": 0, "branch": 0}
+
+    def ask(ref):
+        calls["pull"] += 1
+        if failure_at == "pull":
+            raise stages.GitHubError("temporary GitHub outage")
+        return stages.Merge("dev", "abc123", "2026-02-01T00:00:00Z", ())
+
+    def branch_holds(repo, branch, commit):
+        calls["branch"] += 1
+        raise stages.GitHubError("temporary GitHub outage")
+
+    with db.connect(world.db_path) as conn:
+        for attempt in range(1, 4):
+            ready = wakes.due(conn, wakes.reacher(ask, branch_holds), NOW)
+            assert calls["pull"] == attempt * (2 if failure_at == "shared_branch" else 1)
+            assert calls["branch"] == (0 if failure_at == "pull" else attempt)
+            assert [row[0] for row in conn.execute("SELECT failures FROM wakes ORDER BY item_id")] == [attempt, attempt]
+            assert len(ready) == (2 if attempt == wakes.FAILURES_TO_WAKE else 0)
+
+
+def test_a_fresh_pass_observes_recovery_after_shared_failures(world: World) -> None:
+    for key in ["note:one", "note:two"]:
+        assert put(world, key, stage="staging", waiting_on=[release(LATER, PULL)]).status_code == 200
+    failed = True
+    calls = []
+
+    def ask(ref):
+        calls.append(ref)
+        if failed:
+            raise stages.GitHubError("temporary GitHub outage")
+        return stages.Merge("prod", "abc123", "2026-02-01T00:00:00Z", ())
+
+    with db.connect(world.db_path) as conn:
+        for _ in range(2):
+            assert wakes.due(conn, wakes.reacher(ask, lambda *args: True), NOW) == []
+        failed = False
+        ready = wakes.due(conn, wakes.reacher(ask, lambda *args: True), NOW)
+        assert len(calls) == 3
+        assert [wake.why for wake in ready] == ["check", "check"]
+        assert [row[0] for row in conn.execute("SELECT failures FROM wakes ORDER BY item_id")] == [0, 0]

@@ -91,6 +91,16 @@ def test_new_item_needs_title(world: World) -> None:
     assert response.status_code == 400
 
 
+def test_an_agent_sending_agent_summary_back_is_told_to_send_summary(world: World) -> None:
+    response = agent_client(world).put(
+        "/api/items", json={"key": "note:x", "title": "X", "agent_summary": "s", "colour": "red"}, headers=world.agent(),
+    )
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert "agent_summary: Cockpit sets this field; send summary" in detail
+    assert "colour: Extra inputs are not permitted" in detail
+
+
 def test_an_agents_title_names_the_item_in_a_few_words(world: World) -> None:
     long = "Task reminders accept dates in local time"
     response = agent_client(world).put("/api/items", json={"key": "note:x", "title": long}, headers=world.agent())
@@ -171,6 +181,13 @@ def test_a_step_keeps_its_size_and_progress_until_a_put_changes_them(world: Worl
         assert response.status_code == 400, bad
 
 
+def start_sweep(world: World) -> dict:
+    """A sweep that runs from now: puts while it runs move no places (`store._swap_places`)."""
+    started = agent_client(world).post("/api/sweeps/start", json={"reorder": False}, headers=world.agent())
+    assert started.status_code == 200, started.text
+    return started.json()
+
+
 def queue_ids(world: World) -> tuple[list[int], list[int]]:
     state = world.client.get("/api/state").json()
     return [step["id"] for step in state["queue"]], [step["id"] for step in state["ready_next"]]
@@ -181,7 +198,7 @@ def test_queue_holds_four_steps_and_the_strongest_ready_step_takes_a_freed_place
     steps = [put_card(world, need=f"n{n}", ask=f"Step {n}")["step"] for n in range(4)]
     assert all(step["queued_at"] for step in steps)
     weak = put_card(world, need="weak", ask="Weak step", score=20)["step"]
-    strong = put_card(world, need="strong", ask="Strong step", score=68)["step"]  # stronger, within PLACE_MARGIN
+    strong = put_card(world, need="strong", ask="Strong step", score=60)["step"]  # level with the queue, so it waits
     assert weak["queued_at"] is None and strong["queued_at"] is None
     queue, ready = queue_ids(world)
     assert sorted(queue) == [step["id"] for step in steps] and ready == [strong["id"], weak["id"]]
@@ -231,7 +248,8 @@ def test_yield_gives_the_place_to_a_stronger_step_and_keeps_the_text(world: Worl
     put_item(world)
     steps = [put_card(world, need=f"n{n}", ask=f"Step {n}", score=70 - n)["step"] for n in range(3)]
     weak = put_card(world, need="weak", ask="Weak step", why="Sam owns the call.", body="The full story.", score=40)
-    strong = put_card(world, need="strong", ask="Strong step", score=48)["step"]  # stronger, within PLACE_MARGIN
+    start_sweep(world)
+    strong = put_card(world, need="strong", ask="Strong step", score=48)["step"]  # stronger, waiting while the sweep runs
     agent = agent_client(world)
 
     yielded = agent.post(f"/api/steps/{weak['step']['id']}/yield", json={}, headers=world.agent())
@@ -258,7 +276,8 @@ def test_yield_swaps_the_steps_while_the_queue_is_over_the_limit(world: World) -
     world.client.post(f"/api/steps/{steps[0]['id']}/snooze", json={"until": "2099-01-01T08:00:00Z"}, headers=world.user())
     put_card(world, need="late", ask="Late step", score=35)
     run_sql(world, "UPDATE steps SET snoozed_until = '2026-01-04T08:00:00Z' WHERE id = ?", (steps[0]["id"],))
-    strong = put_card(world, need="strong", ask="Strong step", score=42)["step"]  # within PLACE_MARGIN of both
+    start_sweep(world)
+    strong = put_card(world, need="strong", ask="Strong step", score=42)["step"]  # waits while the sweep runs
     assert len(queue_ids(world)[0]) == 5 and strong["id"] in queue_ids(world)[1]
 
     yielded = agent_client(world).post(f"/api/steps/{weak['id']}/yield", json={}, headers=world.agent())
@@ -268,7 +287,7 @@ def test_yield_swaps_the_steps_while_the_queue_is_over_the_limit(world: World) -
     assert {step["id"] for step in steps} <= set(queue)
 
 
-def test_a_clearly_stronger_step_takes_the_place_of_a_weaker_one(world: World) -> None:
+def test_a_stronger_step_takes_the_place_of_a_weaker_one(world: World) -> None:
     put_item(world)
     on, taken, long, weak = (
         put_card(world, need=need, ask=need, size="large", score=score)["step"]
@@ -276,8 +295,8 @@ def test_a_clearly_stronger_step_takes_the_place_of_a_weaker_one(world: World) -
     )
     start_timer(world, on["id"])
     run_sql(world, "UPDATE steps SET taken_at = queued_at WHERE id = ?", (taken["id"],))
-    # A step scored below every one in the queue waits; one scored more than PLACE_MARGIN above the weakest
-    # takes its place, whatever its size.
+    # A step scored below every one in the queue waits; one scored above the weakest takes its place, whatever its
+    # size.
     low = put_card(world, need="low", ask="Low quick step", size="small", score=20)["step"]
     assert low["queued_at"] is None
     quick = put_card(world, need="quick", ask="Quick step", size="small", score=75)["step"]
@@ -288,8 +307,8 @@ def test_a_clearly_stronger_step_takes_the_place_of_a_weaker_one(world: World) -
     queue, ready = queue_ids(world)
     assert set(queue) == {on["id"], taken["id"], quick["id"], second["id"]}
     assert ready[:2] == [long["id"], weak["id"]]
-    # A step within PLACE_MARGIN of the weakest waits; one clearly stronger takes that place.
-    near = put_card(world, need="near", ask="Near step", size="medium", score=80)["step"]
+    # A step level with the weakest waits; one stronger takes that place.
+    near = put_card(world, need="near", ask="Near step", size="medium", score=75)["step"]
     assert queue_ids(world)[0] == queue and near["queued_at"] is None
     medium = put_card(world, need="medium", ask="Medium step", size="medium", score=99)["step"]
     queue, ready = queue_ids(world)
@@ -1508,6 +1527,77 @@ def test_an_agent_attaches_an_image_with_the_same_checks_and_removes_only_its_ow
     ]
 
 
+ZIP = b"PK\x03\x04" + b"\x00" * 60
+
+
+def add_file(world: World, item_id: int, name: str, content: bytes, content_type: str):
+    return world.client.post(f"/api/items/{item_id}/files", params={"name": name}, content=content,
+                             headers=world.user() | {"content-type": content_type})
+
+
+def test_a_file_of_any_kind_goes_on_disk_in_a_private_folder_of_its_own(world: World) -> None:
+    item = add_item(world, "Look at my build logs")
+    first = add_file(world, item["id"], "build-logs.zip", ZIP, "application/zip")
+    assert first.status_code == 200, first.text
+    added = first.json()
+    files_dir = world.db_path.parent / "files"
+    path = files_dir / str(added["id"]) / "build-logs.zip"
+    assert added == {
+        "id": added["id"], "item_id": item["id"], "name": "build-logs.zip", "size": len(ZIP),
+        "content_type": "application/zip", "path": str(path), "created_at": added["created_at"], "added_by": "user",
+    }
+    assert path.read_bytes() == ZIP
+    assert (path.stat().st_mode & 0o777, path.parent.stat().st_mode & 0o777) == (0o600, 0o700)
+    assert files_dir.stat().st_mode & 0o777 == 0o700
+    # The same name again gets a folder of its own; a name keeps only its last part and plain characters, and a
+    # file the browser has no type for is plain bytes.
+    again = add_file(world, item["id"], "build-logs.zip", b"other", "").json()
+    assert (again["path"], again["content_type"]) == (
+        str(files_dir / str(again["id"]) / "build-logs.zip"), "application/octet-stream",
+    )
+    assert path.read_bytes() == ZIP
+    odd = add_file(world, item["id"], "../../etc/notes; rm *.txt", b"x", "text/plain").json()
+    assert odd["name"] == "notes_ rm _.txt" and odd["path"] == str(files_dir / str(odd["id"]) / "notes_ rm _.txt")
+    assert add_file(world, item["id"], "C:\\Users\\me\\.hidden", b"x", "").json()["name"] == "hidden"
+    for name in ("", "..", "/"):
+        refused = add_file(world, item["id"], name, b"x", "")
+        assert refused.status_code == 400 and "needs a name" in refused.json()["detail"], name
+    assert add_file(world, 999, "a.zip", ZIP, "").status_code == 404
+    # Only the upload's own file stays: nothing half written is left behind in the folder.
+    assert sorted(each.name for each in files_dir.iterdir()) == sorted(
+        str(each) for each in (added["id"], again["id"], odd["id"], odd["id"] + 1)
+    )
+
+    conn = db.connect(world.db_path)
+    try:
+        kinds = [row[0] for row in conn.execute("SELECT kind FROM events WHERE kind = 'item.file_added'")]
+    finally:
+        conn.close()
+    assert kinds == ["item.file_added"] * 4
+
+
+def test_a_file_is_at_most_100_mb_and_needs_the_guard(
+    world: World, anonymous: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert store.FILE_MAX_BYTES == 100 * 1024 * 1024
+    item = add_item(world, "Look at my build logs")
+    monkeypatch.setattr(store, "FILE_MAX_BYTES", 1000)
+    too_big = add_file(world, item["id"], "build-logs.zip", b"\x00" * 1001, "application/zip")
+    assert too_big.status_code == 413 and too_big.json()["detail"].startswith("the file is over")
+    assert add_file(world, item["id"], "build-logs.zip", b"\x00" * 1000, "application/zip").status_code == 200
+    files_dir = world.db_path.parent / "files"
+    assert len(list(files_dir.iterdir())) == 1
+
+    assert anonymous.post(f"/api/items/{item['id']}/files", params={"name": "a.zip"}, content=ZIP,
+                          headers=world.user()).status_code == 401
+    unnamed = {"authorization": world.agent()["authorization"]}
+    assert agent_client(world).post(f"/api/items/{item['id']}/files", params={"name": "a.zip"}, content=ZIP,
+                                    headers=unnamed).status_code == 400
+    agents = agent_client(world).post(f"/api/items/{item['id']}/files", params={"name": "log.txt"}, content=b"x",
+                                      headers=world.agent("app-pr"))
+    assert agents.status_code == 200 and agents.json()["added_by"] == "agent:app-pr"
+
+
 REPORT = "<!doctype html><title>Report</title><h1>How task exports work</h1><script>document.title = 'x'</script>"
 
 
@@ -2140,7 +2230,7 @@ def test_waiting_work_is_sorted_by_what_it_waits_for(world: World) -> None:
     assert wait(waiting_on=[], stage="dev") == ("waiting", "dev")
     assert wait(waiting_on=[{"kind": "release", "until": LOOK_AGAIN, "who": "Tasks release"}], stage="review") == ("waiting", "release")
     assert wait(waiting_on=[], stage="planning", sessions=[]) == ("waiting", "stuck")
-    assert set(store.WAIT_KINDS) == {"stuck", "blocked", "person", "bot", "staging", "dev", "release", "resumes"}
+    assert set(store.WAIT_KINDS) == {"stuck", "blocked", "person", "bot", "staging", "dev", "release", "resumes", "command"}
 
 
 def test_a_resting_agent_says_why_and_a_rest_the_user_chose_is_their_snooze(world: World) -> None:
@@ -2232,6 +2322,39 @@ def test_agent_work_stalls_once_none_of_its_sessions_worked_for_half_an_hour(wor
     put_item(world, sessions=[SESSION_A], waiting_on=[{"kind": "bot", "until": LOOK_AGAIN, "who": "review-bot"}])
     assert state_item(world, item["id"])["stalled_since"] is None
     assert "Agent work that stalled" not in cli.summary(world.client.get("/api/state").json())
+
+
+def test_a_session_busy_only_through_quiet_background_work_is_listed_for_the_sweep(world: World) -> None:
+    """SPEC SWEEP-33: a live session whose turn is over but which still lists background work, unchanged for an
+    hour, is listed for the sweeper to fix instead of with the idle sessions."""
+    item = put_item(world, stage="building", sessions=[SESSION_A])
+    working = replace(
+        make_session(SESSION_A, pid=99, state="working"), status="busy", tempo="active", job_state="working"
+    )
+    command = replace(working, tempo="idle", job_state="idle", in_flight=["local_bash"])
+    world.cache.sessions = [command]
+    state = world.client.get("/api/state").json()
+    [listed] = [session for session in state["sessions"] if session["session_id"] == SESSION_A]
+    assert listed["quiet_busy_since"] == "2026-01-04T09:00:00Z"
+    text = cli.summary(state)
+    assert "under 'Busy without progress'" in text
+    assert f"[{SESSION_A}] pid 99\n    working, last change" in text
+    assert "busy with: a background command or Monitor" in text
+    assert f"items: {item['id']} PR 10" in text
+    assert "Sessions idle over an hour" not in text
+    recent = (datetime.now(UTC) - timedelta(minutes=50)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for session in (
+        working,
+        replace(working, tempo="blocked"),
+        replace(command, in_flight=["session_cron"], status="idle"),
+        replace(command, updated_at=recent),
+        replace(command, pid=None, state="stopped", status=""),
+        replace(command, state="done", in_flight=[]),
+    ):
+        world.cache.sessions = [session]
+        state = world.client.get("/api/state").json()
+        assert all(listed["quiet_busy_since"] is None for listed in state["sessions"]), session
+        assert "Busy without progress" not in cli.summary(state), session
 
 
 def test_stalled_work_counts_the_session_a_step_went_to_and_leaves_out_a_snoozed_decision(world: World) -> None:
@@ -2577,10 +2700,11 @@ def test_hand_off_moves_the_step_to_its_agent_until_it_comes_back(world: World) 
     assert world.client.get("/api/state").json()["with_agents"] == []
 
 
-def test_a_returned_step_leaves_a_step_the_user_started_and_paused_in_its_place(world: World) -> None:
+def test_a_hand_off_lets_a_step_the_user_paused_before_it_give_up_its_place(world: World) -> None:
     put_item(world, sessions=[SESSION_A], stage="review")
-    # The user starts and pauses the weakest step in its place. The step put next ranks above it by more than
-    # PLACE_MARGIN, yet waits, and takes the place the hand-off frees.
+    # The user starts and pauses the weakest step in its place. The step put next ranks above it, yet waits while
+    # the user is on the paused step, and takes the place the hand-off frees. The hand-off moves the user on, so
+    # the returned step takes the paused step's place (SPEC NEXT-16).
     steps = [put_card(world, need=f"n{n}", ask=f"Step {n}", score=score)["step"] for n, score in enumerate((80, 79, 78, 30))]
     start_timer(world, steps[3]["id"])
     assert world.client.post(f"/api/steps/{steps[3]['id']}/timer/pause", headers=world.user()).status_code == 200
@@ -2593,10 +2717,11 @@ def test_a_returned_step_leaves_a_step_the_user_started_and_paused_in_its_place(
     returned = agent_client(world).post(f"/api/steps/{steps[0]['id']}/return", json=ANSWER, headers=world.agent())
     assert returned.status_code == 200, returned.text
     queue, ready = queue_ids(world)
-    assert steps[3]["id"] in queue and ready == [waiting["id"]]
+    assert {steps[0]["id"], waiting["id"]} <= set(queue) and ready == [steps[3]["id"]]
 
 
-def test_a_take_when_the_user_started_every_step_in_the_queue_sends_back_the_weakest(world: World) -> None:
+def test_a_take_sends_back_the_weakest_step_the_user_is_not_on(world: World) -> None:
+    # The user started and paused every step, steps[3] last: they are on it, so it keeps its place (SPEC NEXT-16).
     put_item(world, sessions=[SESSION_A], stage="review")
     steps = [put_card(world, need=f"n{n}", ask=f"Step {n}", score=80 - n)["step"] for n in range(4)]
     waiting = put_card(world, need="next", ask="Next step", score=10)["step"]
@@ -2605,7 +2730,7 @@ def test_a_take_when_the_user_started_every_step_in_the_queue_sends_back_the_wea
         assert world.client.post(f"/api/steps/{step['id']}/timer/pause", headers=world.user()).status_code == 200
     assert world.client.post(f"/api/steps/{waiting['id']}/take", json={}, headers=world.user()).status_code == 200
     queue, ready = queue_ids(world)
-    assert len(queue) == 4 and queue[0] == waiting["id"] and ready == [steps[3]["id"]]
+    assert len(queue) == 4 and queue[0] == waiting["id"] and ready == [steps[2]["id"]]
 
 
 def test_returned_steps_come_back_by_score_and_the_queue_keeps_four(world: World) -> None:

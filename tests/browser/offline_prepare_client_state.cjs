@@ -1,7 +1,7 @@
 "use strict";
 const assert = require("node:assert/strict"), fs = require("node:fs"), path = require("node:path"), vm = require("node:vm");
 const owner = "a".repeat(64), until = Math.floor(Date.now() / 1000) + 3600;
-const listeners = {}, timers = new Map(), messages = [], errors = [], storage = new Map();
+const listeners = {}, timers = new Map(), messages = [], errors = [], warnings = [], storage = new Map();
 let now = 0, timerId = 0, registered = 0, outdated = false, runningVersion = "page-build", sessionLookupFails = false;
 let proxyRefusals = 0;
 const request = (result) => {
@@ -27,7 +27,8 @@ const context = vm.createContext({
   addEventListener(name, fn) { listeners[name] = fn; }, dispatchEvent() {},
   setTimeout(fn, ms) { const id = ++timerId; timers.set(id, { fn, at: now + ms }); return id; }, clearTimeout(id) { timers.delete(id); }, setInterval() {},
   MessageChannel: class { constructor() { const port = this.port1 = { closed: false, close() { this.closed = true; } }; this.port2 = { postMessage(data) { if (!port.closed) port.onmessage?.({ data }); }, owner: port }; } },
-  AbortController, AbortSignal, CustomEvent, Request, Response, URL, Headers, structuredClone, crypto: require("node:crypto").webcrypto, console,
+  AbortController, AbortSignal, CustomEvent, Request, Response, URL, Headers, structuredClone, crypto: require("node:crypto").webcrypto,
+  console: { warn(message, error) { warnings.push({ message, error: error.message }); } },
   pageOutdated: () => outdated,
   logError(place, error) { errors.push({ place, message: error.message }); },
 });
@@ -57,6 +58,7 @@ function advance(ms) {
     messages.shift().port.postMessage({ error: "Could not download the offline page: Failed to fetch", download }); await tick();
     assert.equal(errors.length, 0, "A deploy during the download skips the report even with an older worker");
   }
+  assert.equal(warnings.length, 0);
   runningVersion = "page-build";
   listeners.online(); await tick();
   runningVersion = "new-build";
@@ -94,9 +96,76 @@ function advance(ms) {
   assert.equal(errors.length, 1); assert.match(errors[0].message, /did not finish saving/);
   assert.equal(messages[1].port.owner.closed, true);
   console.log("pass: 30s without progress reports an error and closes the reply port");
+  messages.length = 0;
+  errors.length = 0;
+  const connectionError = "Could not download the offline page: Failed to fetch";
+  const timeoutError = "Could not download the offline page: signal timed out";
+  for (const reply of [
+    { error: connectionError, download: true, version: "page-build" },
+    { error: connectionError, download: true, version: "previous-build" },
+    { error: connectionError },
+  ]) {
+    listeners.online(); await tick();
+    const reported = context.CockpitOffline.status().error;
+    messages.shift().port.postMessage(reply); await tick();
+    assert.match(warnings.shift()?.error ?? "", /Failed to fetch/, "A quiet retry logs the connection failure");
+    assert.equal(errors.length, 0, "The first failed reply does not reach the page error log");
+    assert.equal(context.CockpitOffline.status().error, reported);
+    listeners.online(); await tick();
+    advance(4999); await tick();
+    assert.equal(messages.length, 0, "Online events share the pending retry and the retry waits for the connection");
+    advance(1); await tick();
+    assert.equal(messages.length, 1);
+    messages.shift().port.postMessage({ ok: true }); await tick();
+    assert.equal(warnings.length, 0);
+    assert.equal(timers.size, 0);
+    assert.equal(errors.length, 0);
+  }
+  listeners.online(); await tick();
+  messages.shift().port.postMessage({ error: connectionError, download: true }); await tick();
+  context.navigator.onLine = false;
+  listeners.offline(); await tick();
+  assert.equal(timers.size, 0, "Going offline cancels the wait");
+  advance(5000); await tick();
+  assert.equal(messages.length, 0, "The delayed retry skips a page that went offline");
+  context.navigator.onLine = true;
+  errors.length = 0;
+  warnings.length = 0;
+  const timeoutReply = { error: timeoutError, download: true, connectionFailure: true };
+  listeners.online(); await tick();
+  const reported = context.CockpitOffline.status().error;
+  for (const delay of [5000, 10000, 20000, 40000, 60000, 60000]) {
+    messages.shift().port.postMessage(timeoutReply); await tick();
+    assert.equal(warnings.length, 1, "The console records the outage once");
+    assert.equal(warnings[0].error, timeoutError, "The worker can identify a transport failure by type");
+    assert.equal(errors.length, 0, "Transport failures keep retrying without a page error");
+    assert.equal(context.CockpitOffline.status().error, reported);
+    advance(delay - 1); await tick();
+    assert.equal(messages.length, 0);
+    advance(1); await tick();
+    assert.equal(messages.length, 1);
+  }
+  messages.shift().port.postMessage({ ok: true }); await tick();
+  assert.equal(timers.size, 0, "Success ends the retry loop");
+  warnings.length = 0;
+  listeners.online(); await tick();
+  messages.shift().port.postMessage(timeoutReply); await tick();
+  assert.equal(warnings.shift()?.error, timeoutError);
+  runningVersion = "new-build";
+  advance(5000); await tick();
+  assert.equal(messages.length, 0, "A deploy during the wait stops the retry before the page learns it is stale");
+  assert.equal(errors.length, 0);
+  runningVersion = "page-build";
+  listeners.online(); await tick();
+  const serverError = "Could not download the offline page: HTTP 503";
+  messages.shift().port.postMessage({ error: serverError, download: true, connectionFailure: false }); await tick();
+  assert.equal(errors[0]?.message, serverError, "An HTTP failure has already used its worker retry");
+  assert.equal(warnings.length, 0);
+  assert.equal(timers.size, 0);
+  console.log("pass: transport failures retry with capped backoff, pause offline, and stop on recovery or a deploy");
   listeners.online(); await tick();
   await context.CockpitOffline.forget();
-  messages[2].port.postMessage({ ok: true }); await tick();
+  messages.shift().port.postMessage({ ok: true }); await tick();
   assert.equal(context.CockpitOffline.status().shellReady, false);
   assert.equal(context.CockpitOffline.status().stopped, true);
   assert.equal(timers.size, 0);

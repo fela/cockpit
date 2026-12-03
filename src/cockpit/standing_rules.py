@@ -25,20 +25,22 @@ from typing import Any
 from cockpit import config, permissions
 from cockpit.attribution import SLACK_POSTS
 
-# The cockpit commands sessions use, none of which takes a file path.
+# The cockpit commands sessions use, none of which takes a file path. `secret get` prints a secret the user handed
+# a session, by name, for the command that needs it: Cockpit's sessions use them without asking (SPEC MSG-15).
 COCKPIT_COMMANDS = [
     "get", "item", "step", "send", "sweep", "feedback", "goals", "patterns", "message", "permission", "errors",
     "briefing", "writing", "progress", "flashes", "project", "inbox-settings", "ui-usage", "schedule",
-    "signin",
+    "signin", "secret",
 ]  # fmt: skip
 # `spec`, `image` and `page` read or write any path they are given, and `spec put` and `spec edit` commit the
 # file they read to Cockpit's GitHub repository. `attach` opens a tmux window for the page's link. `session close`
 # stops another session's process.
 # `logs`, `presses` and `requests` are not yet checked for the file paths they take. `activity` reads the user's Mac
 # activity, which stays behind a prompt until the user allows it. A command a part adds (cockpit.parts) gets no rule
-# here, so it is left to auto mode as well.
+# here, so it is left to auto mode as well. `allow-model-switch` is a hook Claude Code runs, which no agent needs.
 COCKPIT_COMMANDS_LEFT_TO_AUTO_MODE = [
     "spec", "image", "page", "attach", "session", "top", "time", "logs", "presses", "requests", "activity",
+    "allow-model-switch",
 ]  # fmt: skip
 # Linear's tools come from the claude.ai connector, which only sessions signed in to that Claude account have, or from
 # Linear's MCP server added to the machine as `linear`, which every account on the machine shares.
@@ -74,8 +76,9 @@ HOOKED_BASH = [
 ARTIFACT = "Artifact"
 
 
+# The hook gets a generous timeout, because a timeout blocks the call it checks.
 def _handler(hook: Path, condition: str | None) -> dict[str, Any]:
-    entry: dict[str, Any] = {"type": "command", "command": str(hook), "timeout": 10, "onFailure": "block"}
+    entry: dict[str, Any] = {"type": "command", "command": str(hook), "timeout": 30, "onFailure": "block"}
     if condition:
         entry["if"] = condition
     return entry

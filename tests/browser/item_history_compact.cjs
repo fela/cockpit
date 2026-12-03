@@ -65,8 +65,9 @@ async function main() {
       const back = page.locator(".phone-back:visible");
       if (await back.count()) await back.click();
       const listed = page.locator(`#sidebar li[data-item="${pick.item.id}"] > .side-row`);
-      // The item's group can be folded; showInSidebar opens it, as search and the keys do.
-      await page.waitForFunction((id) => typeof window.showInSidebar === "function" && document.querySelector(`#sidebar li[data-item="${id}"]`), pick.item.id);
+      // The item's group can be folded, with its rows not drawn yet; showInSidebar opens it, as search and the keys do.
+      await page.waitForFunction((id) => typeof window.showInSidebar === "function"
+        && (document.querySelector(`#sidebar li[data-item="${id}"]`) || window.foldedListOf(id)), pick.item.id);
       if (!(await listed.isVisible())) await page.evaluate((id) => window.showInSidebar(id), pick.item.id);
       await listed.click();
       const card = page.locator("#next .card").filter({ has: page.locator(`section.history[data-item="${pick.item.id}"]`) }).first();

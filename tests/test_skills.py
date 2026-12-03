@@ -48,6 +48,11 @@ FINISHING_REFERENCE = """# Finishing
 
 Close the item.
 """
+# A file in a folder below the references/ folder, with links relative to its own folder.
+GUIDE_REFERENCE = """# Pipelines
+
+See [Sweeps](../sweep.md#sweeps), the [skill](../../SKILL.md), [Batches](batches.md) and [Away](../../../example-skill/SKILL.md).
+"""
 
 
 def git(repo: Path, *command: str) -> str:
@@ -77,8 +82,11 @@ def remote(world: World, tmp_path: Path) -> Path:
     references.mkdir()
     (references / "sweep.md").write_text(SWEEP_REFERENCE)
     (references / "finishing.md").write_text(FINISHING_REFERENCE)
+    (references / "pipelines").mkdir()
+    (references / "pipelines" / "README.md").write_text(GUIDE_REFERENCE)
+    (references / "pipelines" / "batches.md").write_text("# Batches\n")
     # Neither is a reference the page shows: a name outside the pattern, and a file that is not Markdown.
-    (references / "Notes.md").write_text("# Notes\n")
+    (references / "my notes.md").write_text("# Notes\n")
     (references / "data.json").write_text("{}\n")
     git(seed, "add", ".")
     git(seed, "commit", "-q", "-m", "skills")
@@ -214,7 +222,12 @@ def test_a_skill_lists_its_references_and_each_opens_with_comments_of_its_own(wo
     comment(world, "skill:cockpit:Cockpit:Sessions post steps.")
     comment(world, "skill:cockpit/references/sweep.md:Sweeps:Sessions post steps.")
     skill = world.client.get("/api/skills/cockpit").json()
-    assert skill["references"] == [{"file": "finishing.md", "unread_comments": 0}, {"file": "sweep.md", "unread_comments": 1}]
+    assert skill["references"] == [
+        {"file": "finishing.md", "unread_comments": 0},
+        {"file": "pipelines/README.md", "unread_comments": 0},
+        {"file": "pipelines/batches.md", "unread_comments": 0},
+        {"file": "sweep.md", "unread_comments": 1},
+    ]
     assert [entry["text"] for block in skill["blocks"] for entry in block["comments"]] == ["Too long"]
     assert skill["unplaced_comments"] == []
 
@@ -238,6 +251,50 @@ def test_skill_links_open_the_reference_pages(world: World, remote: Path, tmp_pa
     (checkout / "SKILL.md").write_text(COCKPIT_SKILL + "\nSee [Sweeps](references/sweep.md#sweeps) and [up](../cockpit/SKILL.md).\n")
     html = world.client.get("/api/skills/cockpit").json()["blocks"][-1]["html"]
     assert html == '<p>See <a href="/skills/cockpit/references/sweep.md#sweeps">Sweeps</a> and up.</p>\n'
+
+
+def test_a_reference_in_a_folder_below_references_opens_with_links_relative_to_it(world: World, remote: Path, tmp_path: Path) -> None:
+    checkout = tmp_path / "skills-repo" / "skills" / "cockpit"
+    (checkout / "SKILL.md").write_text(COCKPIT_SKILL + "\nSee the [Pipelines guide](references/pipelines/README.md).\n")
+    html = world.client.get("/api/skills/cockpit").json()["blocks"][-1]["html"]
+    assert html == '<p>See the <a href="/skills/cockpit/references/pipelines/README.md">Pipelines guide</a>.</p>\n'
+
+    comment(world, "skill:cockpit/references/pipelines/README.md:Pipelines:Sessions post steps.")
+    page = world.client.get("/api/skills/cockpit/references/pipelines/README.md").json()
+    assert page["text"] == GUIDE_REFERENCE
+    assert page["blocks"][0]["key"] == "skill:cockpit/references/pipelines/README.md:#Pipelines"
+    assert {"file": "pipelines/README.md", "unread_comments": 1} in page["references"]
+    links = page["blocks"][1]["html"]
+    assert '<a href="/skills/cockpit/references/sweep.md#sweeps">Sweeps</a>' in links
+    assert '<a href="/skills/cockpit">skill</a>' in links
+    assert '<a href="/skills/cockpit/references/pipelines/batches.md">Batches</a>' in links
+    # A link that climbs out of the skill's folder keeps its words, even to another skill's file.
+    assert "and Away." in links and "example-skill" not in links
+    assert world.client.get("/skills/cockpit/references/pipelines/README.md").status_code == 200
+
+    edit = {"old": "# Pipelines", "new": "# Pipelines guide"}
+    response = world.client.post("/api/skills/cockpit/references/pipelines/README.md/part", json=edit, headers=world.user())
+    assert response.status_code == 200 and response.json()["committed"] is True, response.json()
+    assert (checkout / "references" / "pipelines" / "README.md").read_text().startswith("# Pipelines guide\n")
+
+
+def test_a_reference_that_links_out_of_the_references_folder_is_not_shown(world: World, remote: Path, tmp_path: Path) -> None:
+    references = tmp_path / "skills-repo" / "skills" / "cockpit" / "references"
+    (references / "elsewhere.md").symlink_to(tmp_path / "skills-repo" / "skills" / "example-skill" / "SKILL.md")
+    (references / "outside").symlink_to(tmp_path / "skills-repo" / "skills" / "example-skill", target_is_directory=True)
+    files = [entry["file"] for entry in world.client.get("/api/skills/cockpit").json()["references"]]
+    assert not any(file.startswith(("elsewhere", "outside")) for file in files), files
+    assert world.client.get("/api/skills/cockpit/references/elsewhere.md").status_code == 404
+    assert world.client.get("/api/skills/cockpit/references/outside/SKILL.md").status_code == 404
+
+
+def test_a_references_folder_that_is_a_link_shows_no_references(world: World, remote: Path, tmp_path: Path) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "notes.md").write_text("# Notes\n")
+    (tmp_path / "skills-repo" / "skills" / "example-skill" / "references").symlink_to(elsewhere, target_is_directory=True)
+    assert world.client.get("/api/skills/example-skill").json()["references"] == []
+    assert world.client.get("/api/skills/example-skill/references/notes.md").status_code == 404
 
 
 def test_user_edit_of_a_reference_is_committed_and_pushed(world: World, remote: Path, tmp_path: Path) -> None:
@@ -264,7 +321,12 @@ def test_user_edit_of_a_reference_is_committed_and_pushed(world: World, remote: 
     "path",
     [
         "/api/skills/cockpit/references/missing.md",
-        "/api/skills/cockpit/references/Notes.md",
+        "/api/skills/cockpit/references/my%20notes.md",
+        "/api/skills/cockpit/references/pipelines",
+        "/api/skills/cockpit/references/pipelines/missing.md",
+        "/api/skills/cockpit/references/pipelines/..%2F..%2FSKILL.md",
+        "/api/skills/cockpit/references/pipelines%2F..%2F..%2F..%2Fexample-skill%2FSKILL.md",
+        "/api/skills/cockpit/references/%2Fetc%2Fpasswd.md",
         "/api/skills/cockpit/references/data.json",
         "/api/skills/cockpit/references/sweep",
         "/api/skills/cockpit/references/..%2FSKILL.md",
@@ -283,7 +345,11 @@ def test_a_skill_file_outside_the_pattern_is_refused(tmp_path: Path) -> None:
     (tmp_path / "skills" / "cockpit" / "references").mkdir(parents=True)
     (tmp_path / "skills" / "cockpit" / "SKILL.md").write_text("# Cockpit\n")
     (tmp_path / "skills" / "secret.md").write_text("# Secret\n")
-    for file in ("../secret.md", "references/../../secret.md", "/etc/passwd", "references/", "SKILL.md/"):
+    (tmp_path / "skills" / "cockpit" / "references" / "deep").mkdir()
+    for file in (
+        "../secret.md", "references/../../secret.md", "references/deep/../../../secret.md", "references/./deep/x.md",
+        "references//x.md", "/etc/passwd", "references/", "references/deep/", "SKILL.md/",
+    ):
         with pytest.raises(store.NotFound):
             spec.skill_doc(tmp_path, "skills", "skills", "cockpit", file)
     assert spec.skill_doc(tmp_path, "skills", "skills", "cockpit", "SKILL.md").key_prefix == "skill:cockpit:"

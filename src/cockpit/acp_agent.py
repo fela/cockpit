@@ -13,8 +13,8 @@ Codex one (CodexAgent.requests), showing the command, paths and diffs the reques
 own login and settings (agent_env), and ask before the tool calls those settings leave to the user.
 
 The processes are the web server's children, unlike Codex threads, which an independent worker keeps through web
-restarts: a restart ends their turns (mark_interrupted fails them), and the session's next message loads it again with
-`session/load` where the agent offers it.
+restarts: a restart ends their turns, and the next server's start (mark_interrupted) sends each such session a message
+to continue. A session's next message loads it again with `session/load` where the agent offers it.
 """
 
 from __future__ import annotations
@@ -39,7 +39,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from cockpit import config, db, patterns, safe_shell
+from cockpit import config, db, handovers, patterns, safe_shell, store
+from cockpit.agent_stderr import Stderr
 from cockpit.codex_agent import CONTROL_PLANE, CodexError
 from cockpit.sessions import SESSION_LOG_PARTS, SESSION_LOG_TEXT_MAX, Session, instruction
 
@@ -54,6 +55,10 @@ REQUEST_SECONDS = 60
 STATUS_LABELS = {"pending": "pending", "in_progress": "running", "completed": "done", "failed": "failed"}
 # The most of one diff a permission card shows; a longer one says how much is left out.
 DIFF_MAX = 20000
+# What a restart's message to continue begins with (AcpAgent.mark_interrupted). A turn that began with such a message
+# twice in a row and was cut off again is left failed, so a session whose own work restarts Cockpit does not loop.
+RESTART_CONTINUE = "Cockpit restarted while your turn ran, which ended it."
+RESTART_CONTINUES_IN_A_ROW = 2
 # The largest file a diff reads whole (_whole), in bytes.
 FILE_MAX = 1_000_000
 # The method a permission request carries on the page: the request card offers Allow once and Deny for it.
@@ -86,11 +91,13 @@ class AcpError(CodexError):
 
 
 def _refusal(name: str, error: Any) -> str:
-    """What an agent's error answer says, in words: a sign-in it lacks as what to do about it."""
+    """What an agent's error answer says, in words: a sign-in it lacks as what to do about it, with anything more the
+    agent said. An error Cockpit made up when the agent ended has no code and keeps its words: the turn may have run."""
     message = str(error.get("message", error) if isinstance(error, dict) else error)
-    if isinstance(error, dict) and (error.get("code") == AUTH_REQUIRED or "authentication required" in message.lower()):
-        return (f"{name} is not signed in on this machine, so it ran nothing: sign its CLI in on the machine Cockpit"
-                " runs on, then send this again")
+    if isinstance(error, dict) and "code" in error and (error["code"] == AUTH_REQUIRED or "authentication required" in message.lower()):
+        advice = (f"{name} is not signed in on this machine, so it ran nothing: sign its CLI in on the machine Cockpit"
+                  " runs on, then send this again")
+        return advice if message.strip().lower() in ("", "authentication required") else f"{advice}. {name} said: {message}"
     return message
 
 
@@ -131,8 +138,10 @@ AGY_DROPPED_ENV = frozenset({
 def agent_env(provider: str, environ: dict[str, str]) -> dict[str, str]:
     """The environment `provider`'s agent starts with: the service's, with Cockpit's Python first on PATH. Antigravity
     also gets T3 Code's launch settings. Without a keyring it keeps its Google sign-in in ~/.gemini, which the 1.5 CLI
-    does only when it believes it runs over SSH, hence SSH_CONNECTION; it stays at its installed version."""
-    env = {**environ, "PATH": str(Path(sys.executable).parent) + os.pathsep + environ.get("PATH", "")}
+    does only when it believes it runs over SSH, hence SSH_CONNECTION; it stays at its installed version. CDPATH is
+    dropped, since safe_shell follows a relative `cd` from the folder it runs in alone."""
+    env = {key: value for key, value in environ.items() if key != "CDPATH"}
+    env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + environ.get("PATH", "")
     if provider != "gemini":
         return env
     env = {key: value for key, value in env.items() if key.upper() not in AGY_DROPPED_ENV}
@@ -155,6 +164,7 @@ class Connection:
         self._next_id = 0
         self._waiting: dict[int, Callable[[dict[str, Any]], None]] = {}
         self.process: subprocess.Popen | None = None
+        self.stderr: Stderr | None = None
         self.capabilities: dict[str, Any] = {}
         # Set once the agent's stdout ends: a process that closed it but lives on answers nothing more.
         self.closed = False
@@ -162,13 +172,15 @@ class Connection:
     def start(self) -> None:
         try:
             self.process = subprocess.Popen(
-                self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 bufsize=1, cwd=str(self.cwd), start_new_session=True,
                 env=self.env,
             )
         except OSError as exc:
             raise AcpError(f"cannot start {self.name}: {exc}; check that it is installed and signed in") from exc
-        threading.Thread(target=self._read, args=(self.process,), name=f"acp-{self.name}", daemon=True).start()
+        assert self.process.stderr is not None
+        self.stderr = Stderr(self.process.stderr, self.name)
+        threading.Thread(target=self._read, args=(self.process, self.stderr), name=f"acp-{self.name}", daemon=True).start()
         answer = self.request("initialize", {
             "protocolVersion": PROTOCOL_VERSION,
             "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
@@ -182,13 +194,16 @@ class Connection:
     def write(self, message: dict[str, Any]) -> None:
         process = self.process
         if process is None or process.poll() is not None or process.stdin is None or self.closed:
-            raise AcpError(f"{self.name} has ended; nothing was sent")
+            raise AcpError(f"{self.name} has ended{self.said(ended=True)}; nothing was sent")
         with self._write_lock:
             try:
                 process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
                 process.stdin.flush()
             except OSError as exc:
-                raise AcpError(f"Delivery uncertain: the connection to {self.name} broke") from exc
+                raise AcpError(f"Delivery uncertain: the connection to {self.name} broke{self.said(ended=True)}") from exc
+
+    def said(self, ended: bool) -> str:
+        return self.stderr.reason(ended=ended) if self.stderr is not None else ""
 
     def send(self, method: str, params: dict[str, Any], on_answer: Callable[[dict[str, Any]], None]) -> None:
         """Send a request without waiting: `on_answer` gets its answer, or an error once the agent ends."""
@@ -209,7 +224,7 @@ class Connection:
         try:
             answer = answers.get(timeout=timeout)
         except queue.Empty as exc:
-            raise AcpError(f"Delivery uncertain: {self.name} did not answer {method} in time") from exc
+            raise AcpError(f"Delivery uncertain: {self.name} did not answer {method} in time{self.said(ended=False)}") from exc
         if "error" in answer:
             raise AcpError(f"{self.name} refused {method}: {_refusal(self.name, answer['error'])}")
         return answer.get("result") or {}
@@ -217,7 +232,7 @@ class Connection:
     def notify(self, method: str, params: dict[str, Any]) -> None:
         self.write({"method": method, "params": params})
 
-    def _read(self, process: subprocess.Popen) -> None:
+    def _read(self, process: subprocess.Popen, stderr: Stderr) -> None:
         try:
             assert process.stdout is not None
             for line in process.stdout:
@@ -238,12 +253,13 @@ class Connection:
                     if waiting is not None:
                         waiting(message)
         finally:
+            said = stderr.reason(ended=True)
             with self._lock:
                 self.closed = True
                 waiting, self._waiting = list(self._waiting.values()), {}
             for each in waiting:
-                each({"error": {"message": f"Delivery uncertain: {self.name} ended"}})
-            self.on_message(self, {"method": "cockpit/disconnected", "params": {}})
+                each({"error": {"message": f"Delivery uncertain: {self.name} ended{said}"}})
+            self.on_message(self, {"method": "cockpit/disconnected", "params": {"reason": said}})
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -343,6 +359,17 @@ def _paths(call: dict[str, Any], diffs: list[dict[str, str]]) -> list[str]:
     return list(dict.fromkeys(path for path in [*named, *(each["path"] for each in diffs)] if isinstance(path, str)))
 
 
+# The kinds of call ACP names, and Grok's "Write"; any other word an agent sends is "other" in Cockpit's events, which
+# keep no text of the call.
+TOOL_KINDS = frozenset({"read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other",
+                        "write"})
+
+
+def _event_tool(call: dict[str, Any]) -> str:
+    name = _tool_name(call)
+    return name if name in TOOL_KINDS else "other"
+
+
 def _tool_name(call: dict[str, Any]) -> str:
     """What kind of call it is, as the session view groups calls: its ACP kind, else the first word of its title, as an
     agent that sends no kind (Grok) titles its calls "Execute `…`" or "Write `…`"."""
@@ -393,10 +420,27 @@ def _outside_sandbox(call: dict[str, Any]) -> bool:
     return isinstance(parsed.get("CommandLine"), str) and parsed.get("BypassSandbox") is True
 
 
-def _shown_by_diff(call: dict[str, Any]) -> bool:
-    """Whether a call is Antigravity's file edit or write and its diff shows all of its input: the file (Path), the text
-    the edit replaces (Target) and the text that takes its place (Replacement, or a write's Content). The card then
-    shows the diff alone. A call with any other field keeps its whole input on the card, as with _NESTED_KEYS."""
+def _shown_by_diff(call: dict[str, Any], folder: str) -> bool:
+    """Whether a call is Antigravity's file edit or write and its diff shows all of its input (_diff_holds_input), in a
+    form the card shows in full (_diff_hides). The card then shows the diff alone."""
+    return _diff_holds_input(call) and not _diff_hides(call["rawInput"], folder)
+
+
+def _diff_hides(raw: dict[str, Any], folder: str) -> bool:
+    """Whether an edit's or write's diff may look like that of another change or show nothing: a "\\r" does not show on
+    the card, in the call's texts or the file's; a diff of an edit's texts alone (_whole is None) shows each line on its
+    own, so not whether a text ends in "\\n"; and an empty write or edit has no lines to show."""
+    old, new = raw.get("Target"), raw["Replacement"] if "Target" in raw else raw["Content"]
+    whole = _whole(raw["Path"], old, new, folder)
+    if "\r" in (old or "") + new + (whole[0] if whole else "") or not (old or new):
+        return True
+    return old is not None and whole is None and not (old.endswith("\n") and new.endswith("\n"))
+
+
+def _diff_holds_input(call: dict[str, Any]) -> bool:
+    """Whether a call is Antigravity's file edit or write and its diff holds all of its input: the file (Path), the text
+    the edit replaces (Target) and the text that takes its place (Replacement, or a write's Content). A call with any
+    other field keeps its whole input on the card, as with _NESTED_KEYS."""
     raw = call.get("rawInput")
     if not (isinstance(raw, dict) and isinstance(raw.get("Path"), str)):
         return False
@@ -420,13 +464,13 @@ def _cwd(call: dict[str, Any], session_cwd: str) -> str:
     return cwd if isinstance(nested.get("CommandLine"), str) and isinstance(cwd, str) and cwd else session_cwd
 
 
-def _command(call: dict[str, Any]) -> str:
+def _command(call: dict[str, Any], folder: str) -> str:
     """What a tool call does, in its own words: the command it runs, else its input as JSON. The Gemini CLI sends a
     shell call with no input, kind `execute` and the command as its title (its ShellToolInvocation.getDisplayTitle);
     Antigravity nests its command line in JSON (_nested). Empty for a file edit or write its diff shows whole
     (_shown_by_diff)."""
     raw = call.get("rawInput")
-    if _shown_by_diff(call):
+    if _shown_by_diff(call, folder):
         return ""
     if nested := _nested(call):
         return nested["CommandLine"]
@@ -442,7 +486,7 @@ def _reason(call: dict[str, Any], command: str) -> str:
     """What the card says the call is for: Antigravity's summary of a shell call, else the call's title, unless the
     title is only the command again, as Antigravity's and the Gemini CLI's shell calls title it. Antigravity titles a
     file edit or write "File notes.txt", so the card names what it does to the file: "Edit notes.txt", "Write notes.txt"."""
-    if _shown_by_diff(call):
+    if _diff_holds_input(call):
         return f"{'Edit' if 'Target' in call['rawInput'] else 'Write'} {Path(call['rawInput']['Path']).name}"
     nested = _nested(call)
     for summary in (nested.get("toolSummary"), nested.get("explanation")):
@@ -485,6 +529,9 @@ class AcpAgent:
         # The connection each session is loaded on, and the sessions whose turn runs, with its start.
         self._loaded: dict[str, Connection] = {}
         self._active: dict[str, str] = {}
+        # Per session, the prompt whose answer ends its turn. A prompt the agent ended on can be answered after its turn
+        # failed and a retry began; its answer ends only its own turn.
+        self._prompts: dict[str, object] = {}
         # Per session in a turn: its words so far, those not yet kept as a part, and its tool calls' acp_log rows.
         self._reply: dict[str, list[str]] = {}
         self._unsaid: dict[str, list[str]] = {}
@@ -552,19 +599,55 @@ class AcpAgent:
         every start, which T3 Code also keeps apart per process."""
         return self.db_path.parent / "agy-tmp"
 
-    def mark_interrupted(self) -> None:
-        """At server start, fail the turns the previous server's agents were running: they ended with it. Their
-        temporary folders go too."""
+    def mark_interrupted(self, checkouts_dir: Path) -> list[int]:
+        """At server start, end the turns the previous server's agents were running: they ended with it. Each such
+        session gets a message to continue, as Codex and Claude sessions keep working through a restart; returns
+        their ids, for the caller to deliver. A session the user archived or handed to another agent, or one cut off
+        right after RESTART_CONTINUES_IN_A_ROW such messages, is only marked failed. Their temporary folders go too."""
         if self.provider == "gemini" and self._temp_root().is_dir():
             for each in self._temp_root().iterdir():
                 shutil.rmtree(each, ignore_errors=True)
         conn = self._db()
+        message_ids = []
         try:
-            conn.execute("UPDATE acp_sessions SET state = 'failed', detail = ?, updated_at = ?"
-                         " WHERE provider = ? AND state = 'working'",
-                         ("Cockpit restarted during this turn; check before continuing", db.now_iso_ms(), self.provider))
+            with db.transaction(conn):
+                for (session_id,) in conn.execute(
+                    "SELECT session_id FROM acp_sessions WHERE provider = ? AND state = 'working'", (self.provider,)
+                ).fetchall():
+                    if self._continues(conn, session_id):
+                        detail = "Cockpit restarted during this turn and queued a message to continue it"
+                        message_ids.append(store.create_message(
+                            conn, "cockpit", f"{RESTART_CONTINUE} Continue the task you were on from where it stopped."
+                            " Check what your last commands did before you run them again.",
+                            {"session_id": session_id}, checkouts_dir,
+                        )["id"])
+                    else:
+                        detail = "Cockpit restarted during this turn; check before continuing"
+                    conn.execute("UPDATE acp_sessions SET state = 'failed', detail = ?, updated_at = ? WHERE session_id = ?",
+                                 (detail, db.now_iso_ms(), session_id))
         finally:
             conn.close()
+        return message_ids
+
+    def _continues(self, conn, session_id: str) -> bool:
+        """Whether a restart's message continues the session's turn it cut off (mark_interrupted)."""
+        if handovers.held(conn, session_id) or conn.execute(
+            "SELECT 1 FROM session_archives WHERE session_id = ? AND cancelled_at IS NULL AND revived_at IS NULL"
+            " AND failure = ''",
+            (session_id,),
+        ).fetchone():
+            return False
+        latest = conn.execute(
+            "SELECT author, text FROM messages WHERE session_id = ? AND state = 'sent' ORDER BY sent_at DESC, id DESC"
+            " LIMIT ?", (session_id, RESTART_CONTINUES_IN_A_ROW),
+        ).fetchall()
+        if len(latest) == RESTART_CONTINUES_IN_A_ROW and all(
+            author == "cockpit" and text.startswith(RESTART_CONTINUE) for author, text in latest
+        ):
+            log.error("%s session %s was cut off by %d restarts in a row; it stays failed, not continued again",
+                      self.label, session_id, RESTART_CONTINUES_IN_A_ROW + 1)
+            return False
+        return True
 
     def sessions(self) -> list[Session]:
         conn = self._db()
@@ -588,7 +671,7 @@ class AcpAgent:
                     status="busy" if working else "idle", tempo="blocked" if blocked else "active",
                     job_state="working" if working else ("blocked" if r["state"] == "blocked" else ""), in_flight=[],
                     cwd=r["cwd"], detail=r["detail"],
-                    needs=f"Answer the {self.label} request on Cockpit" if blocked else "", intent="",
+                    needs=f"Answer the {self.label} request on Cockpit" if blocked else "",
                     updated_at=r["updated_at"], links=[], effort="", version="", account="", provider=self.provider,
                 ))
             return listed
@@ -660,9 +743,11 @@ class AcpAgent:
             conn.close()
         try:
             with self._lock:
-                if not connection.alive():
-                    raise AcpError(f"{self.label} ended; no prompt was sent")
-                self._loaded[session_id] = connection
+                alive = connection.alive()
+                if alive:
+                    self._loaded[session_id] = connection
+            if not alive:
+                raise AcpError(f"{self.label} ended{connection.said(ended=True)}; no prompt was sent")
             self.send(session_id, text, restart=False)
         except Exception as exc:
             self._save(session_id, state="failed", detail=str(exc))
@@ -750,6 +835,7 @@ class AcpAgent:
                 raise AcpError(f"{self.label} is still working; wait for the current turn or use Send now")
             self._active[session_id] = db.now_iso()
             self._reply[session_id], self._unsaid[session_id] = [], []
+            self._prompts[session_id] = prompt_turn = object()
         said = instruction(text, at, False)
         if said is not None:
             self._add_part(session_id, {**said, "kind": "instruction"})
@@ -758,10 +844,11 @@ class AcpAgent:
         try:
             self._save(session_id, state="working")
             connection.send("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]},
-                            lambda answer: self._turn_ended(session_id, answer))
+                            lambda answer: self._prompt_answered(session_id, prompt_turn, answer))
         except Exception as exc:
             with self._lock:
                 self._active.pop(session_id, None)
+                self._prompts.pop(session_id, None)
             self._save(session_id, state="failed", detail=str(exc))
             raise
 
@@ -778,6 +865,17 @@ class AcpAgent:
         turn counts as over, so whoever waits for its end (interrupt) reads the state it ended in. Holds _turn_lock, so
         no update lands between the turn's words being kept and the turn ending."""
         with self._turn_lock:
+            self._end_turn(session_id, answer)
+
+    def _prompt_answered(self, session_id: str, prompt_turn: object, answer: dict[str, Any]) -> None:
+        """The answer to the prompt that began `prompt_turn`, which ends that turn only."""
+        with self._turn_lock:
+            with self._lock:
+                ours = self._prompts.get(session_id) is prompt_turn
+            if not ours:
+                log.warning("%s answered a prompt of %s after its turn ended; the answer is dropped: %.500s",
+                            self.label, session_id, answer)
+                return
             self._end_turn(session_id, answer)
 
     def _end_turn(self, session_id: str, answer: dict[str, Any]) -> None:
@@ -806,6 +904,7 @@ class AcpAgent:
                 conn.close()
         with self._ended:
             self._active.pop(session_id, None)
+            self._prompts.pop(session_id, None)
             self._reply.pop(session_id, None)
             self._unsaid.pop(session_id, None)
             self._cancelling.discard(session_id)
@@ -1023,7 +1122,7 @@ class AcpAgent:
     def _message(self, connection: Connection, message: dict[str, Any]) -> None:
         method, params = message["method"], message.get("params") or {}
         if method == "cockpit/disconnected":
-            self._disconnected(connection)
+            self._disconnected(connection, params["reason"])
         elif "id" in message:
             if method == PERMISSION_METHOD:
                 self._permission(connection, message["id"], params)
@@ -1034,18 +1133,18 @@ class AcpAgent:
         elif method == "session/update":
             self._update(connection, params.get("sessionId"), params.get("update") or {})
 
-    def _disconnected(self, connection: Connection) -> None:
+    def _disconnected(self, connection: Connection, reason: str) -> None:
         """The agent ended: its turns failed, saved so before they count as over, and its sessions load again on their
         next message. Under _turn_lock, so a turn the quiet watch is ending ends first."""
         with self._turn_lock:
-            self._lose(connection)
+            self._lose(connection, reason)
 
-    def _lose(self, connection: Connection) -> None:
+    def _lose(self, connection: Connection, reason: str) -> None:
         with self._lock:
             lost = [sid for sid, each in self._loaded.items() if each is connection]
             ended = [sid for sid in lost if sid in self._active]
         for sid in ended:
-            self._save(sid, state="failed", detail=f"{self.label} ended during this turn; check before continuing")
+            self._save(sid, state="failed", detail=f"{self.label} ended during this turn{reason}; check before continuing")
         with self._ended:
             for sid in lost:
                 if self._loaded.get(sid) is connection:
@@ -1053,6 +1152,7 @@ class AcpAgent:
             self._calls = {key: row for key, row in self._calls.items() if key[0] not in lost}
             for sid in ended:
                 self._active.pop(sid, None)
+                self._prompts.pop(sid, None)
                 self._reply.pop(sid, None)
                 self._unsaid.pop(sid, None)
                 self._cancelling.discard(sid)
@@ -1088,8 +1188,8 @@ class AcpAgent:
                 return
         else:
             kinds = {each.get("kind") for each in options}
-            command, diffs = _command(call), _diffs(call, row["cwd"])
-            if _shown_by_diff(call) and any(len(each["diff"]) > DIFF_MAX for each in diffs):
+            command, diffs = _command(call, row["cwd"]), _diffs(call, row["cwd"])
+            if _shown_by_diff(call, row["cwd"]) and any(len(each["diff"]) > DIFF_MAX for each in diffs):
                 # A diff cut at DIFF_MAX no longer shows all the call does, so the card shows its input whole.
                 command = json.dumps(call["rawInput"], ensure_ascii=False)
             paths = _paths(call, diffs)
@@ -1098,7 +1198,7 @@ class AcpAgent:
                     and safe_shell.safe(command, cwd, str(config.HOME))):
                 self._auto_allow(connection, request_id, session_id, call, options)
                 return
-            offered =[*(["accept"] if "allow_once" in kinds and (command or paths) else []),
+            offered = [*(["accept"] if "allow_once" in kinds and (command or paths) else []),
                        *(["decline"] if "reject_once" in kinds else []), "cancel"]
             pending = {
                 "id": key, "request_id": request_id, "method": PERMISSION_METHOD, "provider": self.provider,
@@ -1120,7 +1220,7 @@ class AcpAgent:
             connection.write({"id": request_id, "result": {"outcome": {"outcome": "cancelled"}}})
             return
         self._record(f"{self.provider}.requested", self.provider, {
-            "request": key, "session_id": session_id, "method": pending["method"], "tool": _tool_name(call)})
+            "request": key, "session_id": session_id, "method": pending["method"], "tool": _event_tool(call)})
 
     def _auto_allow(self, connection: Connection, request_id: Any, session_id: Any, call: dict[str, Any],
                     options: list[dict[str, Any]]) -> None:
@@ -1145,7 +1245,7 @@ class AcpAgent:
             connection.write({"id": request_id, "result": {"outcome": {"outcome": "cancelled"}}})
             return
         self._record(f"{self.provider}.auto_allowed", self.provider, {"session_id": session_id,
-                                                                      "tool": _tool_name(call)})
+                                                                      "tool": _event_tool(call)})
 
     def _question(self, key: str, request_id: Any, session_id: Any, row: dict[str, Any], call_id: str,
                   call: dict[str, Any], options: list[dict[str, Any]]) -> dict[str, Any] | None:

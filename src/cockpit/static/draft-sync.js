@@ -261,7 +261,8 @@
       if (!record.unanswered.some((other) => other.id === sent.id)) return;
       const failed = new Error(`Cockpit did not keep the drafts: it answered ${response.status} ${JSON.stringify(data.detail || "")}`);
       // Cockpit or a proxy failing may have kept the words, so the request goes again as it is after the next state.
-      if (response.status >= 500) throw failed;
+      // The status lets the server take a 502, 503 or 504 that a restart explains for the restart's (CODE-2).
+      if (response.status >= 500) throw Object.assign(failed, { status: response.status });
       record.unanswered = record.unanswered.filter((other) => other.id !== sent.id);
       // A refusal here is a fault in the page or Cockpit, so it is reported (logError leaves out refusals with a
       // status), and the request goes no more: its entries go again in a new one.

@@ -226,6 +226,32 @@ check("F9: a session view opened before the first state draws its box once the s
   assert.deepEqual(box.children.map((made) => made.session), ["S1"], "the first state leaves the box empty");
 });
 
+check("F11: opening another step lets the one opened before give way, unless it holds a draft or a timer (NEXT-16)", () => {
+  const step = (id, extra = {}) => ({ id, queued_at: "2026-12-01T08:00:00Z", ...extra });
+  const [a, b, c, d] = [1, 2, 3, 4];
+  const run = (aExtra, drafts) => {
+    const ui = { state: null, order: [a, b, c, d], placed: new Map(), held: new Map(), drafts };
+    const w = world({ ui, drawn: (state) => state, askHold: noop });
+    w.run("const STEP_LISTS = [\"queue\", \"ready_next\", \"snoozed\", \"with_agents\"];");
+    w.run(part("app.js", "function holdPlace(stepId)", "// The server's hold for a step the page placed."));
+    w.run(part("app.js", "function timerRuns(step)", "// The words of a step that the user reads."));
+    w.run(part("app.js", "function hasDraft(stepId)", "// A step that holds words the user wrote"));
+    w.run(part("app.js", "function shownOrder(queue)", "// A queue step whose timer runs"));
+    w.run(part("app.js", "function releasePlaces(state", "\n}\n") + "\n}\n");
+    ui.state = { queue: [step(a, aExtra), step(b), step(c), step(d)], ready_next: [], snoozed: [], with_agents: [] };
+    w.run(`holdPlace(${a}); holdPlace(${b})`);
+    // A re-rank puts C above A.
+    ui.state = { ...ui.state, queue: [step(c), step(a, aExtra), step(b), step(d)] };
+    return w.run("shownOrder(ui.state.queue)");
+  };
+  const left = run({}, new Map());
+  assert.equal(left[0], c, `Next up keeps the step the user left: ${left}`);
+  assert.ok(left.indexOf(c) < left.indexOf(a), `the cards show A above C: ${left}`);
+  assert.equal(left.indexOf(b), 1, `the step the user is on loses its place: ${left}`);
+  assert.equal(run({}, new Map([[`msg:step:${a}`, "Half a reply"]]))[0], a, "a step holding a draft gives way");
+  assert.equal(run({ timer: { started_at: "2026-12-01T08:00:00Z" } }, new Map())[0], a, "a step whose timer runs gives way");
+});
+
 // The card's choice of a picked task the page does not hold, as renderSelected makes it: the task it keeps, or null
 // once it dropped the selection for the queue's first step.
 function unarchiveWorld(answer, toast = noop) {

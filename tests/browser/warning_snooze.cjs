@@ -160,6 +160,9 @@ async function main() {
 
       // Waiting lists it under Snoozed by you, with a clock; it opens the card, whose menu holds Unsnooze.
       const waiting = await page.evaluate(() => {
+        // Waiting starts folded and draws its rows as it opens.
+        const list = document.querySelector("#sidebar details.sidebar-group.waiting > .sidebar-list");
+        if (list) { list.parentElement.open = true; drawFolded(list); }
         const row = document.querySelector('#sidebar li.warn-snoozed[data-warning="claude:personal"]');
         if (!row) return null;
         for (let group = row.closest("details"); group; group = group.parentElement.closest("details")) group.open = true;

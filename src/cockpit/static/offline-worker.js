@@ -41,9 +41,11 @@ async function saveWithRetry(what, progress, retrySpacing, save) {
     try { return await save(); }
     catch (error) {
       const unavailable = [502, 503, 504].includes(error.status);
-      const transient = unavailable || ["TypeError", "TimeoutError", "AbortError", "NetworkError"].includes(error.name);
-      if (attempt || !transient) {
-        throw Object.assign(new Error(`${what}: ${error.message}`, { cause: error }), { download: error.download });
+      const retryableError = ["TypeError", "TimeoutError", "AbortError", "NetworkError"].includes(error.name);
+      if (attempt || (!unavailable && !retryableError)) {
+        throw Object.assign(new Error(`${what}: ${error.message}`, { cause: error }), {
+          download: error.download, connectionFailure: error.download === true && retryableError,
+        });
       }
       progress();
       const wait = unavailable ? DOWNLOAD_RETRY_MS : retrySpacing - (performance.now() - startedAt);
@@ -121,7 +123,8 @@ self.addEventListener("message", (event) => {
   // Older pages treat every reply as final; each port explicitly opts in to progress.
   if (port) job.ports.set(port, { supportsProgress: data.supportsProgress === true, version: data.version });
   event.waitUntil(job.promise.then((result) => port?.postMessage(result),
-    (error) => port?.postMessage({ error: error.message, download: error.download === true, version: job.version }))
+    (error) => port?.postMessage({ error: error.message, download: error.download === true,
+      connectionFailure: error.connectionFailure === true, version: job.version }))
     .finally(() => job.ports.delete(port)));
 });
 
@@ -198,7 +201,9 @@ async function prepare(data, started, progress, requested) {
       progress();
     }))));
     const failures = results.filter((result) => result.status === "rejected").map((result) => result.reason);
-    if (failures.length) throw failures.find((error) => !error.download) ?? failures[0];
+    if (failures.length) {
+      throw failures.find((error) => !error.download) ?? failures.find((error) => !error.connectionFailure) ?? failures[0];
+    }
   }
   await changeSavedCache(async () => {
     const stillSignedIn = () => {

@@ -1511,11 +1511,12 @@
   // fades (motion.css). Next up is left out: nothing in it moves or flashes while the user reads it (UI-16), and its "Updated" mark
   // says what an agent changed. Times ("just now", "3 min ago", "08:15"), a running timer's
   // clock ("1:02:09"), the rank and the fields leave the comparison, so a clock ticking, a rank
-  // drifting or the user's own typing tints nothing. It moves nothing, so it also runs with reduced
-  // motion.
-  const UNCOMPARED = "input, textarea, select, .prompt-field, [data-time], [data-timer-start], .rank";
+  // drifting or the user's own typing tints nothing. Words that say work runs (`.live-words`) change also when the
+  // server stops answering, which is no change to the task, so they leave it too. It moves nothing, so it also runs
+  // with reduced motion.
+  const UNCOMPARED = "input, textarea, select, .prompt-field, [data-time], [data-timer-start], .rank, .live-words";
   const COMPARED_MARKS = ".dot, .state-dot";
-  const TIMES = /\bjust now\b|\b\d+\s?(?:s|sec|min|m|h|d|w)\b(?:\s?ago)?|\b\d{1,2}:\d{2}(?:\s?[ap]\.?m\.?)?/gi;
+  const TIMES = /\b(?:just )?now\b|\b\d+\s?(?:s|sec|min|m|h|d|w)\b(?:\s?ago)?|\b\d{1,2}:\d{2}(?:\s?[ap]\.?m\.?)?/gi;
 
   function wordsOf(el) {
     const parts = [];
@@ -1529,7 +1530,8 @@
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       parts.push(node.nodeType === Node.TEXT_NODE ? node.data : ` [${node.getAttribute("class")}] `);
     }
-    return parts.join("").replace(TIMES, "#").replace(/\s+/g, " ").trim();
+    // Spaced, so an age beside a title ("reminders" then "1m") still reads as a time.
+    return parts.join(" ").replace(TIMES, "#").replace(/\s+/g, " ").trim();
   }
 
   // Each keyed element's words, by key; a key drawn twice is left out.
@@ -1675,8 +1677,8 @@
   // included: a fixed layer on the body (.arrive-shade in motion.css) under the leaving card's copies. It
   // holds while the leaving card covers most of the step, starts to lift ARRIVE_LEAD_MS before the card is out of
   // sight and is gone ARRIVE_TAIL_MS after. The card is taken to be out of sight ARRIVE_GONE_MS after the press (a
-  // Send, the GPU closes), unless the close says how to measure it (arrive): then every frame until the shade starts
-  // to lift, since some closes build their pieces a frame or more later. The shade lifts at once when Next up shows
+  // Send, Snap), unless the close says how to measure it (arrive, which the fade uses): then every frame until the
+  // shade starts to lift. The shade lifts at once when Next up shows
   // no card (the Inbox is empty) or the user presses anything (Undo, another item, the next step itself), since Next
   // up may then show another thing.
   const ARRIVE_GONE_MS = 600;

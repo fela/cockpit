@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from cockpit import config, db, patterns
+from cockpit import codex_agent, config, db, patterns
 
 log = logging.getLogger(__name__)
 
@@ -25,17 +25,16 @@ CLAUDE_BIN = Path.home() / ".local" / "bin" / "claude"
 CLAUDE_CHANNEL_URL = "https://downloads.claude.ai/claude-code-releases"
 CLAUDE_SETTINGS = config.CLAUDE_SETTINGS
 GRACE = timedelta(days=1)
-PACKAGE_JSON = Path.home() / ".local" / "lib" / "node_modules" / "@openai" / "codex" / "package.json"
 MIN_AGE = timedelta(days=3)
-NPM_TIMEOUT_SECONDS = 600
+COMMAND_TIMEOUT_SECONDS = 600
 # A release, not a prerelease such as 0.164.0-alpha.1.
 RELEASE = re.compile(r"^\d+\.\d+\.\d+$")
 
 Runner = Callable[[list[str]], subprocess.CompletedProcess[str]]
 
 
-def run_npm(args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(args, capture_output=True, text=True, timeout=NPM_TIMEOUT_SECONDS, check=False)
+def run_command(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, capture_output=True, text=True, timeout=COMMAND_TIMEOUT_SECONDS, check=False)
 
 
 def newest_ready(published: dict[str, str], now: datetime) -> str | None:
@@ -47,15 +46,20 @@ def newest_ready(published: dict[str, str], now: datetime) -> str | None:
     return max(ready)[1] if ready else None
 
 
-def installed_version(package_json: Path) -> str:
-    return json.loads(package_json.read_text(encoding="utf-8"))["version"]
-
-
-def _npm(run: Runner, args: list[str]) -> str:
-    result = run(["npm", *args])
+def _output(run: Runner, args: list[str]) -> str:
+    result = run(args)
     if result.returncode != 0:
-        raise RuntimeError(f"`npm {' '.join(args)}` exited {result.returncode}: {result.stderr.strip()[-500:]}")
+        raise RuntimeError(f"`{' '.join(args)}` exited {result.returncode}: {result.stderr.strip()[-500:]}")
     return result.stdout
+
+
+def codex_version(run: Runner, codex_command: str) -> str:
+    """The version `codex --version` reports, which holds whichever package manager installed it."""
+    output = _output(run, [codex_command, "--version"]).strip()
+    match = codex_agent.VERSION_LINE.fullmatch(output)
+    if match is None:
+        raise RuntimeError(f"`{codex_command} --version` printed {output[:80]!r}, not a Codex CLI version")
+    return match.group(1)
 
 
 def fetch_text(url: str) -> str:
@@ -98,14 +102,12 @@ def claude_behind(fetch: Callable[[str], str], claude_bin: Path, settings: Path)
     )
 
 
-def codex_behind(run: Runner, package_json: Path, now: datetime) -> tuple[str, str] | None:
-    """(installed version, sentence) when Codex's CLI is older than the newest release out for MIN_AGE;
-    None when it is current or was not installed with npm here."""
-    if not package_json.is_file():
-        return None
-    published = json.loads(_npm(run, ["view", PACKAGE, "time", "--json"]))
+def codex_behind(run: Runner, codex_command: str, now: datetime) -> tuple[str, str] | None:
+    """(installed version, sentence) when Codex's CLI is older than the newest release out for MIN_AGE; None when it
+    is current."""
+    installed = codex_version(run, codex_command)
+    published = json.loads(_output(run, ["npm", "view", PACKAGE, "time", "--json"]))
     target = newest_ready(published, now)
-    installed = installed_version(package_json)
     if target is None or installed not in published:
         raise RuntimeError(f"npm lists no release of {PACKAGE} out for {MIN_AGE.days} days, or not the installed {installed}")
     if installed == target or published[installed] >= published[target]:
@@ -114,12 +116,13 @@ def codex_behind(run: Runner, package_json: Path, now: datetime) -> tuple[str, s
         installed,
         (f"Codex's CLI on this machine is {installed}, but {target} has been out since {published[target][:10]}"
          f". If `codex --version` still says {installed},"
-         f" run `npm install --global {PACKAGE}@{target}`."),
+         f" update it with the package manager that installed it, such as `npm install --global {PACKAGE}@{target}`"
+         f" or `bun add --global {PACKAGE}@{target}`."),
     )
 
 
 def behind(
-    run: Runner, fetch: Callable[[str], str], claude_bin: Path, settings: Path, package_json: Path, now: datetime,
+    run: Runner, fetch: Callable[[str], str], claude_bin: Path, settings: Path, codex_command: str, now: datetime,
     providers: tuple[str, ...],
 ) -> list[tuple[str, str | None, str]]:
     """(tool, installed version, sentence) for each tool that is behind or could not be checked, so a check that
@@ -128,7 +131,7 @@ def behind(
     for key, tool, check, by_hand in (
         ("claude", "Claude Code", lambda: claude_behind(fetch, claude_bin, settings),
          "`claude update` installs a newer release if its channel has one"),
-        ("codex", "Codex's CLI", lambda: codex_behind(run, package_json, now),
+        ("codex", "Codex's CLI", lambda: codex_behind(run, codex_command, now),
          f"compare `codex --version` with `npm view {PACKAGE} version`"),
     ):
         if key not in providers:

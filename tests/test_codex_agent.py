@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import dataclasses
+import io
 import json
 import queue
+import re
+import sqlite3
 import sys
+import threading
+import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 
-from cockpit import config, db, delivery, parts, sweeper
+from cockpit import codex_agent, config, db, delivery, offload, parts, sweeper
 from cockpit.codex_agent import AppServer, CodexAgent, CodexError, ProviderSessions
 from tests.conftest import SESSION_B
 
@@ -45,7 +50,7 @@ class FakeRpc:
         self.closed += 1
         self.updated = False
         self.connected = False
-        self.agent.event({"method": "cockpit/disconnected", "params": {}})
+        self.agent.event({"method": "cockpit/disconnected", "params": {"reason": ""}})
 
     def request(self, method, params):
         self.calls.append((method, params))
@@ -173,9 +178,41 @@ def test_a_new_codex_session_runs_on_the_model_and_effort_the_user_picked(world,
     restarted.send(SESSION_B, "continue")
     method, resumed = restarted.rpc.calls[0]
     assert method == "thread/resume" and resumed["model"] == "gpt-6-luna"
+    # SPEC SESSION-35: the resume asks for no history, whose size would otherwise grow with the thread.
+    assert resumed["excludeTurns"] is True
     assert resumed["config"] == {"sandbox_workspace_write": {"network_access": True}, "model_reasoning_effort": "low"}
     assert resumed["sandbox"] == "workspace-write" and resumed["approvalPolicy"] == "on-request"
     assert started["approvalsReviewer"] == resumed["approvalsReviewer"] == "auto_review"
+
+
+def test_a_codex_thread_may_write_the_offload_tools_folder_when_the_setup_names_a_host(world, agent, monkeypatch, tmp_path):
+    # SPEC BG-29: `cockpit-offload` keeps its locks and SSH connection outside the thread's folder.
+    setup = config.setup()
+    monkeypatch.setattr(config, "setup", lambda: dataclasses.replace(setup, offload=config.Offload(host="box", repos=())))
+    monkeypatch.setattr(offload, "CONTROL_DIR", tmp_path / "cache" / "cockpit-offload")
+    agent.start(world.checkout, "Tests", "hello", "gpt-6.2-sol", "low", "standard")
+    finish(agent)
+    restarted = CodexAgent(world.db_path)
+    restarted.rpc = FakeRpc(restarted)
+    restarted.send(SESSION_B, "continue")
+    sent = [params for method, params in agent.rpc.calls + restarted.rpc.calls if method in ("thread/start", "thread/resume")]
+    assert [params["config"]["sandbox_workspace_write"] for params in sent] == 2 * [
+        {"network_access": True, "writable_roots": [str(offload.CONTROL_DIR)]}]
+    assert offload.CONTROL_DIR.is_dir()
+
+
+def test_a_codex_thread_starts_without_the_offload_tools_folder_when_it_cannot_be_made(
+        world, agent, monkeypatch, tmp_path, caplog):
+    setup = config.setup()
+    monkeypatch.setattr(config, "setup", lambda: dataclasses.replace(setup, offload=config.Offload(host="box", repos=())))
+    blocker = tmp_path / "a-file"
+    blocker.write_text("")
+    monkeypatch.setattr(offload, "CONTROL_DIR", blocker / "cockpit-offload")
+    agent.start(world.checkout, "Tests", "hello", "gpt-6.2-sol", "low", "standard")
+    [started] = [params for method, params in agent.rpc.calls if method == "thread/start"]
+    assert started["config"]["sandbox_workspace_write"] == {"network_access": True}
+    assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == [
+        f"Could not make {offload.CONTROL_DIR}, so Codex threads start without the offload tool's folder"]
 
 
 @pytest.mark.parametrize(("speed", "tier"), [("standard", "default"), ("fast", "priority"), ("ultrafast", "ultrafast")])
@@ -375,10 +412,10 @@ def test_disconnect_and_turn_end_clear_stale_approvals(world, agent):
     agent.event({"id": 1, "method": "item/fileChange/requestApproval", "params": {"threadId": SESSION_B}})
     agent.event({"method": "serverRequest/resolved", "params": {"threadId": SESSION_B, "requestId": 1}})
     assert agent.requests() == []
-    agent.event({"method": "cockpit/disconnected", "params": {}})
+    agent.event({"method": "cockpit/disconnected", "params": {"reason": ": Error: boom"}})
     session = agent.lookup(SESSION_B)
     assert session.state == "failed" and not session.alive
-    assert "disconnected" in session.detail
+    assert session.detail == "Codex disconnected during this turn: Error: boom; check before continuing"
     with pytest.raises(CodexError, match="not owned"):
         agent.send("another-apps-thread", "hello")
 
@@ -535,6 +572,73 @@ def test_the_session_view_shows_a_codex_threads_conversation(world, agent, monke
     assert "<strong>green</strong>" in says["html"]
 
 
+# What Codex's Node launcher prints when an update left its platform package out.
+BROKEN_INSTALL_STDERR = """file:///usr/lib/node_modules/@openai/codex/bin/codex.js:107
+    throw new Error(
+    ^
+
+\x1b[31mError: Missing optional dependency @openai/codex-linux-x64. Reinstall Codex: npm install -g @openai/codex@latest\x1b[0m
+    at file:///usr/lib/node_modules/@openai/codex/bin/codex.js:107:11
+
+Node.js v22.0.0
+"""
+BROKEN_INSTALL_REASON = ("Error: Missing optional dependency @openai/codex-linux-x64. "
+                         "Reinstall Codex: npm install -g @openai/codex@latest")
+
+
+# More than a pipe holds: a launcher whose stderr is read only after it exits would block before it exits.
+@pytest.mark.parametrize("noise_lines", [0, 20000])
+def test_an_app_server_that_exits_says_why(tmp_path, noise_lines):
+    noise = "warning: noise\n" * noise_lines
+    executable = tmp_path / "fake-codex"
+    executable.write_text(f"#!{sys.executable}\nimport sys\nsys.stderr.write({noise + BROKEN_INSTALL_STDERR!r})\nsys.exit(1)\n")
+    executable.chmod(0o700)
+    events = []
+    rpc = AppServer(str(executable), events.append)
+    try:
+        # The launcher can exit before, while or after Cockpit writes `initialize`; each way the error says why.
+        with pytest.raises(CodexError, match=re.escape(f"Codex stopped while starting: {BROKEN_INSTALL_REASON}; no prompt was sent")):
+            rpc.request("ping", {})
+        rpc._reader.join(timeout=2)
+        assert events[-1] == {"method": "cockpit/disconnected", "params": {"reason": ": " + BROKEN_INSTALL_REASON}}
+    finally:
+        rpc.close()
+
+
+def fake_codex_answering_initialize(tmp_path, answer: str):
+    """A Codex that answers `initialize` with `answer`, a Python expression over `msg`, and exits."""
+    executable = tmp_path / "fake-codex"
+    executable.write_text(f"#!{sys.executable}\n" + f'''import json, sys
+msg = json.loads(sys.stdin.readline())
+sys.stdout.write({answer})
+sys.stdout.flush()
+''')
+    executable.chmod(0o700)
+    return str(executable)
+
+
+def test_an_app_server_that_refuses_initialize_and_exits_gives_its_error(tmp_path):
+    answer = 'json.dumps({"id": msg["id"], "error": {"code": -32600, "message": "Codex is not signed in"}}) + "\\n"'
+    rpc = AppServer(fake_codex_answering_initialize(tmp_path, answer), lambda event: None)
+    try:
+        with pytest.raises(CodexError, match="^Codex is not signed in$"):
+            rpc.request("ping", {})
+    finally:
+        rpc.close()
+
+
+def test_an_oversized_initialize_reply_says_why_codex_stopped(tmp_path, monkeypatch):
+    monkeypatch.setattr("cockpit.codex_agent.MESSAGE_MAX", 100)
+    answer = 'json.dumps({"id": msg["id"], "result": {"text": "x" * 101}}) + "\\n"'
+    rpc = AppServer(fake_codex_answering_initialize(tmp_path, answer), lambda event: None)
+    try:
+        with pytest.raises(CodexError, match=re.escape(
+                "Codex stopped while starting: Codex app-server sent a message over 100 characters; no prompt was sent")):
+            rpc.request("ping", {})
+    finally:
+        rpc.close()
+
+
 def test_stdio_transport_handshake_responses_and_server_requests(tmp_path):
     executable = tmp_path / "fake-codex"
     executable.write_text(f"#!{sys.executable}\n" + '''import json, sys
@@ -560,10 +664,11 @@ for line in sys.stdin:
 class SyntheticCodexProcess:
     """An in-memory app-server whose stdout can end while its process stays alive."""
 
-    def __init__(self):
+    def __init__(self, stderr: bytes):
         self.output = queue.Queue()
-        self.stdout = iter(self.output.get, None)
+        self.stdout = SimpleNamespace(readline=lambda limit: self.output.get() or "")
         self.stdin = SimpleNamespace(write=self.write, flush=lambda: None)
+        self.stderr = io.TextIOWrapper(io.BytesIO(stderr))
         self.pid = 999
         self.returncode = None
         self.output_ended = False
@@ -571,6 +676,7 @@ class SyntheticCodexProcess:
         self.reaped = False
         self.loaded = False
         self.calls = []
+        self.replies = []
 
     def poll(self):
         return self.returncode
@@ -579,6 +685,9 @@ class SyntheticCodexProcess:
         if self.output_ended:
             raise BrokenPipeError("stdout already ended")
         message = json.loads(line)
+        if "method" not in message:
+            self.replies.append(message)
+            return
         method = message["method"]
         self.calls.append(method)
         if "id" not in message:
@@ -613,17 +722,18 @@ class SyntheticCodexProcess:
         return self.returncode
 
 
-def synthetic_transport(monkeypatch, on_event):
+def synthetic_transport(monkeypatch, on_event, stderrs: list[bytes]):
     processes = []
 
     def spawn(*args, **kwargs):
         if processes:
             assert processes[-1].terminated and processes[-1].reaped
-        process = SyntheticCodexProcess()
+        process = SyntheticCodexProcess(stderrs[len(processes)])
         processes.append(process)
         return process
 
     monkeypatch.setattr("cockpit.codex_agent.subprocess.Popen", spawn)
+    monkeypatch.setattr("cockpit.codex_agent.installed_version", lambda command: None)
     return AppServer("/synthetic-codex", on_event), processes
 
 
@@ -634,7 +744,7 @@ def test_thread_response_followed_by_eof_cannot_restore_loaded_state(world, agen
         agent.start(world.checkout, "test", "hello", "gpt-6.2-sol", "high", "standard")
         finish(agent)
         agent.rpc.close()
-    agent.rpc, processes = synthetic_transport(monkeypatch, agent.event)
+    agent.rpc, processes = synthetic_transport(monkeypatch, agent.event, [b"Error: first boom\n", b"Error: second boom\n"])
     request = agent.rpc._request
 
     def disconnect_after_response(request_method, params, *args):
@@ -649,7 +759,7 @@ def test_thread_response_followed_by_eof_cannot_restore_loaded_state(world, agen
 
     monkeypatch.setattr(agent.rpc, "_request", disconnect_after_response)
     try:
-        with pytest.raises(CodexError):
+        with pytest.raises(CodexError, match=re.escape("disconnected: Error: first boom; no prompt was sent")):
             if method == "thread/start":
                 agent.start(world.checkout, "test", "hello", "gpt-6.2-sol", "high", "standard")
             else:
@@ -663,13 +773,48 @@ def test_thread_response_followed_by_eof_cannot_restore_loaded_state(world, agen
         agent.rpc.close()
 
 
+def test_a_slow_resume_still_delivers_the_message(world, agent, monkeypatch):
+    # SPEC SESSION-35: Codex reads a long thread's whole record before it answers a resume, so a resume gets longer
+    # than any other request.
+    agent.start(world.checkout, "test", "hello", "gpt-6.2-sol", "high", "standard")
+    finish(agent)
+    agent.rpc.close()
+    monkeypatch.setattr(codex_agent, "REQUEST_SECONDS", 1.0)
+    monkeypatch.setattr(codex_agent, "RESUME_SECONDS", 30)
+    write = SyntheticCodexProcess.write
+    delayed = []
+
+    def slow_resume(process, line):
+        method = json.loads(line).get("method")
+        if method == "thread/resume":
+            delayed.append(threading.Thread(target=lambda: (time.sleep(1.6), write(process, line))))
+            delayed[-1].start()
+        elif method != "unanswered":
+            write(process, line)
+
+    monkeypatch.setattr(SyntheticCodexProcess, "write", slow_resume)
+    agent.rpc, processes = synthetic_transport(monkeypatch, agent.event, [b""])
+    try:
+        agent.send(SESSION_B, "continue")
+        assert processes[0].calls == ["initialize", "initialized", "thread/resume", "turn/start"]
+        assert agent.lookup(SESSION_B).working_now
+        asked = time.monotonic()
+        with pytest.raises(CodexError, match="Delivery uncertain: Codex unanswered timed out"):
+            agent.rpc.request("unanswered", {})
+        assert time.monotonic() - asked < codex_agent.RESUME_SECONDS
+    finally:
+        for thread in delayed:
+            thread.join()
+        agent.rpc.close()
+
+
 @pytest.mark.parametrize("load_method", ["start", "resume", "loaded"])
 def test_turn_start_uses_the_connection_that_loaded_the_thread(world, agent, monkeypatch, load_method):
     if load_method != "start":
         agent.start(world.checkout, "test", "hello", "gpt-6.2-sol", "high", "standard")
         finish(agent)
         agent.rpc.close()
-    agent.rpc, processes = synthetic_transport(monkeypatch, agent.event)
+    agent.rpc, processes = synthetic_transport(monkeypatch, agent.event, [b"", b""])
     if load_method == "loaded":
         agent.send(SESSION_B, "load")
         finish(agent)
@@ -700,10 +845,10 @@ def test_turn_start_uses_the_connection_that_loaded_the_thread(world, agent, mon
 
 def test_eof_with_a_live_process_fails_pending_requests_and_replaces_it(monkeypatch):
     events = []
-    rpc, processes = synthetic_transport(monkeypatch, events.append)
+    rpc, processes = synthetic_transport(monkeypatch, events.append, [b"", b""])
     try:
         rpc.start()
-        with pytest.raises(CodexError, match="disconnected"):
+        with pytest.raises(CodexError, match="^Delivery uncertain: Codex app-server disconnected"):
             rpc.request("pending", {})
         rpc._reader.join(timeout=2)
         assert not rpc._reader.is_alive()
@@ -718,31 +863,86 @@ def test_eof_with_a_live_process_fails_pending_requests_and_replaces_it(monkeypa
         rpc.close()
 
 
-def test_an_app_server_is_outdated_once_npm_installs_another_codex(tmp_path):
-    package = tmp_path / "node_modules" / "@openai" / "codex"
-    (package / "bin").mkdir(parents=True)
-    (package / "package.json").write_text('{"version": "0.165.0"}')
-    script = package / "bin" / "codex.js"
-    script.write_text(f"#!{sys.executable}\n" + '''import json, sys
+def test_a_message_cockpit_fails_to_handle_is_logged_and_the_app_server_keeps_running(agent, monkeypatch, caplog):
+    agent.rpc, processes = synthetic_transport(monkeypatch, agent.event, [b""])
+    save = agent._save
+
+    def locked(session_id, **changes):
+        if changes.get("state") == "done":
+            raise sqlite3.OperationalError("database is locked")
+        save(session_id, **changes)
+
+    def record(*args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(agent, "_save", locked)
+    monkeypatch.setattr(agent, "_record", record)
+    try:
+        agent.rpc.start()
+        output = processes[0].output
+        output.put("not json")
+        output.put(json.dumps({"method": "turn/started", "params": {"threadId": SESSION_B, "turn": {"id": "turn1"}}}))
+        output.put(json.dumps({"method": "turn/completed", "params": {"threadId": SESSION_B, "turn": {"status": "completed"}}}))
+        output.put(json.dumps({"id": 7, "method": "item/commandExecution/requestApproval", "params": {"threadId": SESSION_B}}))
+        output.put(json.dumps({"id": [1], "result": {}}))
+        unread: queue.Queue = queue.Queue(maxsize=1)
+        with agent.rpc._lock:
+            agent.rpc._waiting[99] = unread
+        output.put(json.dumps({"id": 99, "result": {"first": True}}))
+        output.put(json.dumps({"id": 99, "result": {}}))
+        assert agent.rpc.request("ping", {}) == {}
+        assert unread.get_nowait() == {"id": 99, "result": {"first": True}}
+        assert not processes[0].terminated
+        assert SESSION_B not in agent._active and agent._pending == {}
+        assert processes[0].replies == [{"id": 7, "error": {
+            "code": -32603, "message": "Cockpit failed to handle item/commandExecution/requestApproval"}}]
+        assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == [
+            "Codex app-server sent a line that is not a JSON object (8 characters); skipped",
+            "handling Codex's turn/completed failed; skipped",
+            "handling Codex's item/commandExecution/requestApproval failed; skipped",
+            "Codex app-server sent a reply without a usable id; skipped",
+            "Codex app-server answered request 99 twice; skipped the second answer"]
+    finally:
+        agent.rpc.close()
+
+
+def test_an_app_server_is_outdated_once_another_codex_is_installed(tmp_path):
+    installed = tmp_path / "installed-version"
+    installed.write_text("0.165.0")
+    script = tmp_path / "codex"
+    script.write_text(f"#!{sys.executable}\n" + f'''import json, pathlib, sys
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli " + pathlib.Path({str(installed)!r}).read_text())
+    sys.exit(0)
 for line in sys.stdin:
     msg = json.loads(line)
     if "id" in msg:
-        print(json.dumps({"id": msg["id"], "result": {}}), flush=True)
+        print(json.dumps({{"id": msg["id"], "result": {{}}}}), flush=True)
 ''')
     script.chmod(0o700)
-    (tmp_path / "codex").symlink_to(script)
-    rpc = AppServer(str(tmp_path / "codex"), lambda event: None)
+    rpc = AppServer(str(script), lambda event: None)
     try:
         assert not rpc.outdated()
         rpc.request("ping", {})
         assert rpc.version == "0.165.0" and not rpc.outdated()
-        (package / "package.json").unlink()  # npm moves the old package aside before unpacking the new one
+        installed.unlink()  # midway through an install, Codex cannot run
         assert not rpc.outdated()
-        (package / "package.json").write_text('{"version": "0.166.0"}')
+        installed.write_text("0.166.0")
         assert rpc.outdated()
     finally:
         rpc.close()
     assert not rpc.outdated()
+
+
+def test_a_codex_whose_version_hangs_or_is_a_prerelease_is_no_new_version(tmp_path, monkeypatch, caplog):
+    script = tmp_path / "codex"
+    script.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
+    script.chmod(0o700)
+    monkeypatch.setattr("cockpit.codex_agent.VERSION_TIMEOUT_SECONDS", 0.2)
+    assert codex_agent.installed_version(str(script)) is None
+    assert "did not answer" in caplog.text
+    script.write_text(f"#!{sys.executable}\nprint('codex-cli 0.172.0-alpha.1')\n")
+    assert codex_agent.installed_version(str(script)) is None
 
 
 def test_a_finished_tool_call_s_output_is_not_held_for_the_rest_of_the_turn(agent):
@@ -756,3 +956,131 @@ def test_a_finished_tool_call_s_output_is_not_held_for_the_rest_of_the_turn(agen
     agent.event({"method": "item/completed", "params": {"threadId": SESSION_B,
                  "item": {"id": "reply", "type": "agentMessage", "text": "Tests pass"}}})
     assert list(agent._items[SESSION_B]) == ["reply"]
+
+
+class Timers:
+    """threading.Timer that the test fires by hand."""
+
+    def __init__(self):
+        self.started = []
+
+    def __call__(self, seconds, function, args):
+        timers = self
+
+        class Timer:
+            daemon = False
+
+            def start(self):
+                timers.started.append((seconds, function, args))
+
+        return Timer()
+
+    def fire(self):
+        for _, function, args in self.started:
+            function(*args)
+
+
+RETRY_429 = {"method": "error", "params": {"threadId": SESSION_B, "turnId": "turn1", "willRetry": True, "error": {
+    "message": "Reconnecting... 1/5", "additionalDetails": "exceeded retry limit, last status: 429 Too Many Requests",
+    "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 429}}}}}
+
+
+def test_a_turn_stalled_in_a_retry_fails_and_frees_the_thread(world, agent, monkeypatch):
+    # Out of 429 reconnects, Codex can announce one more retry and then send nothing for the turn.
+    monkeypatch.setattr(codex_agent.threading, "Timer", timers := Timers())
+    agent.start(world.checkout, "test", "hello", "gpt-6.2-sol", "high", "standard")
+    agent.event(RETRY_429)
+    session = agent.lookup(SESSION_B)
+    assert session.working_now and session.detail.startswith("Reconnecting... 1/5")
+    assert [seconds for seconds, _, _ in timers.started] == [codex_agent.RETRY_STALL_SECONDS]
+    timers.fire()
+    session = agent.lookup(SESSION_B)
+    assert session.state == "failed" and not session.working_now
+    assert "rate or usage limit (HTTP 429)" in session.detail and "Reconnecting... 1/5" in session.detail
+    # The interrupt's turn/completed, which FakeRpc sends at once, leaves the turn failed.
+    assert agent.rpc.calls[-1] == ("turn/interrupt", {"threadId": SESSION_B, "turnId": "turn1"})
+    assert agent.lookup(SESSION_B).state == "failed"
+    agent.send(SESSION_B, "try again")
+    assert agent.lookup(SESSION_B).working_now
+
+
+def test_output_after_a_retry_notice_keeps_the_turn(world, agent, monkeypatch):
+    monkeypatch.setattr(codex_agent.threading, "Timer", timers := Timers())
+    agent.start(world.checkout, "test", "hello", "gpt-6.2-sol", "high", "standard")
+    agent.event(RETRY_429)
+    agent.event({"method": "item/started", "params": {"threadId": SESSION_B, "item": {"id": "r1", "type": "reasoning"}}})
+    timers.fire()
+    assert agent.lookup(SESSION_B).working_now
+    assert "turn/interrupt" not in [method for method, _ in agent.rpc.calls]
+    finish(agent)
+    assert agent.lookup(SESSION_B).state == "done"
+
+
+def test_a_stalled_turn_holds_the_thread_until_codex_ends_it(world, agent, monkeypatch):
+    # Codex adds a message sent while its turn still runs to that turn, so the thread waits for the stalled turn's end.
+    monkeypatch.setattr(codex_agent.threading, "Timer", timers := Timers())
+    agent.start(world.checkout, "test", "hello", "gpt-6.2-sol", "high", "standard")
+    agent.event(RETRY_429)
+    request = agent.rpc.request
+
+    def interrupt(method, params):
+        if method != "turn/interrupt":
+            return request(method, params)
+        with pytest.raises(CodexError, match="still working"):
+            agent.send(SESSION_B, "try again")
+        agent.event({"method": "item/completed", "params": {"threadId": SESSION_B, "turnId": "turn1",
+                     "item": {"id": "late", "type": "agentMessage", "text": "Half a reply"}}})
+        agent.event({"method": "turn/completed", "params": {"threadId": SESSION_B,
+                     "turn": {"id": "turn1", "status": "interrupted"}}})
+        return {}
+
+    monkeypatch.setattr(agent.rpc, "request", interrupt)
+    timers.fire()
+    session = agent.lookup(SESSION_B)
+    assert session.state == "failed" and session.detail.startswith("Codex retried after a rate or usage limit")
+    agent.send(SESSION_B, "try again")
+    assert agent.lookup(SESSION_B).working_now
+
+
+def test_a_stalled_turn_codex_never_ends_stays_busy_until_a_disconnect(world, agent, monkeypatch):
+    monkeypatch.setattr(codex_agent.threading, "Timer", timers := Timers())
+    agent.start(world.checkout, "test", "hello", "gpt-6.2-sol", "high", "standard")
+    agent.event(RETRY_429)
+    request = agent.rpc.request
+    monkeypatch.setattr(agent.rpc, "request",
+                        lambda method, params: {} if method == "turn/interrupt" else request(method, params))
+    timers.fire()
+    with pytest.raises(CodexError, match="still working"):
+        agent.send(SESSION_B, "try again")
+    agent.event({"method": "cockpit/disconnected", "params": {"reason": ""}})
+    session = agent.lookup(SESSION_B)
+    assert session.state == "failed" and session.detail.startswith("Codex retried after a rate or usage limit")
+
+
+@pytest.mark.parametrize("ending", ["\n", ""])
+def test_a_message_past_the_size_cap_fails_the_connection_like_a_disconnect(tmp_path, monkeypatch, caplog, ending):
+    monkeypatch.setattr("cockpit.codex_agent.MESSAGE_MAX", 100)
+    executable = tmp_path / "fake-codex"
+    executable.write_text(f"#!{sys.executable}\n" + f'''import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({{"id": msg["id"], "result": {{}}}}), flush=True)
+    elif msg.get("method") == "ping":
+        print(json.dumps({{"method": "near", "params": {{"text": "x" * 40}}}}), flush=True)
+        print("WARN unrelated", file=sys.stderr, flush=True)
+        sys.stdout.write(json.dumps({{"id": msg["id"], "result": {{"text": "x" * 101}}}}) + {ending!r})
+        sys.stdout.flush()
+''')
+    executable.chmod(0o700)
+    events = []
+    rpc = AppServer(str(executable), events.append)
+    try:
+        with pytest.raises(CodexError, match="disconnected: Codex app-server sent a message over 100 characters"):
+            rpc.request("ping", {})
+        rpc._reader.join(timeout=5)
+        assert [event["method"] for event in events] == ["near", "cockpit/disconnected"]
+        assert events[1]["params"]["reason"] == ": Codex app-server sent a message over 100 characters"
+        assert "over 100 characters" in caplog.text
+    finally:
+        rpc.close()

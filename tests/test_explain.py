@@ -956,7 +956,8 @@ def test_a_run_refused_at_the_limit_says_when_the_limit_ends(monkeypatch, tmp_pa
     with pytest.raises(explain.Limited, match="usage_limit_reached") as refused:
         explain.ask_claude(config.ACCOUNTS[1], "the material")
     assert refused.value.plain == "the work Claude account is at its usage limit"
-    assert refused.value.resets is not None and before < refused.value.resets <= before + timedelta(days=1)
+    # Up to a day and an hour: the day the clocks go back has 25 hours, and the clock can pass 7am during the run.
+    assert refused.value.resets is not None and before < refused.value.resets <= before + timedelta(days=1, hours=1)
 
 
 def test_every_account_at_its_limit_ends_when_the_first_has_room(monkeypatch) -> None:
@@ -1020,12 +1021,13 @@ def test_a_limit_pauses_every_explanation_until_it_ends(world: World, transcript
     later = start + timedelta(hours=1)
     assert explain.explain_unless_paused(lambda now: one(answer, now), paused, lambda: later) == (None, ends)
     assert len(asked) == 1
-    assert [r.levelname for r in caplog.records] == ["WARNING"]
-    assert "explanations pause until" in caplog.records[0].getMessage()
+    # caplog also holds other loggers' records; only explain's lines count.
+    assert [r.levelname for r in caplog.records if r.name == explain.log.name] == ["WARNING"]
+    assert "explanations pause until" in next(r for r in caplog.records if r.name == explain.log.name).getMessage()
     # Once it ends, explanations resume on their own.
     assert explain.explain_unless_paused(lambda now: one(answer, now), paused, lambda: ends) == (request["id"], None)
     assert state(world)["permission_requests"][0]["explanation"] == ANSWER | {"count": 1}
-    assert [r.levelname for r in caplog.records] == ["WARNING", "INFO"]
+    assert [r.levelname for r in caplog.records if r.name == explain.log.name] == ["WARNING", "INFO"]
 
 
 def test_a_limit_that_names_no_end_pauses_explanations_for_the_retry_time_from_the_refusal() -> None:
