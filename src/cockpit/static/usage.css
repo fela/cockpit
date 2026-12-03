@@ -13,6 +13,8 @@
   /* Codex's use (SESSION-10), in the deployment teal deepened a little toward the text, apart from Claude's blue
      and the steps' accent. */
   --codex: color-mix(in oklab, var(--staging) 82%, var(--text));
+  /* Gemini's and Grok's use (SESSION-38), counted in tokens only, in a quiet grey apart from both. */
+  --agents: color-mix(in oklab, var(--text) 45%, var(--surface));
 }
 
 
@@ -114,6 +116,7 @@ button.spend-readout { border: 0; margin: 0; background: none; color: inherit; f
 .rank-bar { height: 2px; background: var(--line); border-radius: 2px; }
 .rank-fill { display: block; height: 100%; min-width: 2px; background: var(--working); border-radius: 2px; }
 .rank-list.codex .rank-fill, .spend-card.codex .rank-fill { background: var(--codex); }
+.rank-list.agents .rank-fill { background: var(--agents); }
 /* The full tables, behind one disclosure. */
 .spend-more { margin-top: 20px; border-top: 1px solid var(--line); }
 .spend-more > summary {
@@ -270,6 +273,7 @@ th[aria-sort] > .sort-key { color: var(--text); font-weight: 600; }
 .prefer-passed { position: absolute; inset: auto 6px 3px 6px; height: 2px; overflow: hidden; border-radius: 1px; background: color-mix(in oklab, var(--surface) 28%, transparent); }
 .prefer-passed::before { content: ""; display: block; width: var(--passed); height: 100%; background: var(--surface); }
 #spend-codex .section-head h2::before { --glyph: var(--mark-bot); }
+#spend-agents .section-head h2::before { --glyph: var(--mark-layers); }
 
 @media (max-width: 900px) {
   .spend-layout { padding-top: 16px; }

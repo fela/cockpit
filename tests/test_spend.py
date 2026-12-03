@@ -1405,7 +1405,7 @@ def test_usage_keeps_a_complete_reading_while_both_indexes_restart(world: World,
     saved = world.client.get("/api/spend", params={"period": period}).json()
     assert saved["ready_at"] and saved["refreshing"] is False
     with db.connect(world.db_path) as conn:
-        assert db.kv_get(conn, f"spend-report-v2:{period}") == saved
+        assert db.kv_get(conn, f"spend-report-v3:{period}") == saved
     for restarting in (world.spend_index, world.codex_index):
         ready_at = restarting.ready_at
         restarting.ready_at = None
@@ -1423,7 +1423,7 @@ def test_usage_keeps_a_complete_reading_while_both_indexes_restart(world: World,
     assert updated["refreshing"] is False
     assert updated["total"]["tokens"]["output"] == 3000
     with db.connect(world.db_path) as conn:
-        assert db.kv_get(conn, f"spend-report-v2:{period}") == updated
+        assert db.kv_get(conn, f"spend-report-v3:{period}") == updated
 
 
 def test_usage_without_a_saved_reading_still_waits_for_its_first_count(world: World) -> None:
@@ -1431,4 +1431,4 @@ def test_usage_without_a_saved_reading_still_waits_for_its_first_count(world: Wo
     assert reading["ready_at"] is None
     assert reading["refreshing"] is True
     with db.connect(world.db_path) as conn:
-        assert db.kv_get(conn, "spend-report-v2:week") is None
+        assert db.kv_get(conn, "spend-report-v3:week") is None

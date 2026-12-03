@@ -54,6 +54,7 @@ from starlette.routing import Match
 
 from cockpit import (
     accounts,
+    acp_usage,
     actions,
     activity,
     auth,
@@ -4114,14 +4115,14 @@ def create_app(
         return report | {"repeats": report["repeats"] + requests.pop("repeats"), "permissions": requests}
 
     # Claude use per session and per skill at API list prices and as a share of a weekly limit (SPEC SESSION-9),
-    # the accounts' own weekly meters, Codex use (SPEC SESSION-10), and the last DAILY_DAYS of use and closed steps. `period` is "week", since the earliest start
+    # the accounts' own weekly meters, Codex use (SPEC SESSION-10), Gemini's and Grok's (SESSION-38), and the last DAILY_DAYS of use and closed steps. `period` is "week", since the earliest start
     # of the accounts' current weeks, or a number of days.
     @app.get("/api/spend")
     def get_spend(conn: Conn, period: Annotated[str, Query(pattern=r"^(week|[0-9]{1,2})$")]) -> dict[str, Any]:
         now = datetime.now(UTC)
         # Keep the page's last completed reading across restarts while both indexes rebuild. The key's version changes
         # whenever the report's shape changes, so the page never gets a saved report it cannot draw.
-        cache_key = f"spend-report-v2:{period}" if period in ("week", "1", "7", "30") else None
+        cache_key = f"spend-report-v3:{period}" if period in ("week", "1", "7", "30") else None
         refreshing = spend_index.ready_at is None or codex_index.ready_at is None
         if refreshing and cache_key:
             saved = db.kv_get(conn, cache_key)
@@ -4142,13 +4143,18 @@ def create_app(
         names = store.shown_session_names(conn, session_cache.get())
         for row in result["sessions"] + result["other_models"]["sessions"]:
             row["name"] = names.get(row["session_id"]) or row["title"] or row["first_prompt"]
+        # Gemini's and Grok's use, from the tokens each turn reported (SPEC SESSION-38).
+        agents = acp_usage.summary(conn, since, settings.providers)
+        for agent in agents:
+            for row in agent["sessions"]:
+                row["name"] = names.get(row["session_id"]) or row["title"]
         # The graph per day (SPEC SESSION-14) covers its own days: Claude use per hour and the steps closed.
         daily_since = now - timedelta(days=spend.DAILY_DAYS)
         hub_codex = installed_parts.codex_weeks(conn)
         daily = {"since": daily_since.strftime("%Y-%m-%dT%H:%M:%SZ"), "hours": spend_index.hours(daily_since),
                  "codex_hours": codex_index.hours(daily_since, hub_codex), "steps": store.steps_closed(conn, daily_since)}
         report = result | {"period": period, "limits": limits, "codex": codex_index.summary(since, now, hub_codex), "daily": daily,
-                           "refreshing": refreshing}
+                           "agents": agents, "refreshing": refreshing}
         if cache_key and not refreshing:
             db.kv_set(conn, cache_key, report)
         return report

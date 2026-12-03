@@ -188,7 +188,8 @@ messages and each tool call's kind and status; Cockpit keeps no call title, inpu
 
 These agents are the server's children. A Cockpit restart ends their running turns and marks
 them failed, and the session's next message loads it again. The sidebar foot shows Gemini's
-usage limits but none for Grok. The emergency session runs only Claude and Codex.
+usage limits but none for Grok. The Usage page counts both agents' tokens per session, from what each turn
+reports to Cockpit. The emergency session runs only Claude and Codex.
 
 Claude permission prompts reach Cockpit through two hooks in your Claude Code
 settings. Add these entries to the existing `hooks` object, preserving other hooks:

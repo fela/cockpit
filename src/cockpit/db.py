@@ -1934,6 +1934,22 @@ MIGRATIONS: list[str] = [
         WHERE step_id = NEW.id AND outcome IS NULL;
     END;
     """,
+    # The tokens each turn of a Gemini or Grok session used (SPEC SESSION-38, acp_usage.py), from the answer to its
+    # prompt, in the kinds the Usage page counts Codex's in. One row per turn that reported its use.
+    """
+    CREATE TABLE acp_usage (
+        id INTEGER PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES acp_sessions(session_id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        at TEXT NOT NULL,
+        fresh INTEGER NOT NULL,
+        cached INTEGER NOT NULL,
+        output INTEGER NOT NULL,
+        reasoning INTEGER NOT NULL
+    );
+    CREATE INDEX acp_usage_at ON acp_usage(at);
+    """,
 ]
 
 JSON_COLUMNS = frozenset(
