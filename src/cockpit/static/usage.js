@@ -1090,10 +1090,15 @@ function turnWords(turns) {
   return turns === 1 ? "1 turn" : `${turns.toLocaleString("en-US")} turns`;
 }
 
+// "default" is the session's model option when the CLI picked the model and its answer did not name it.
+function agentModels(row) {
+  return row.models.map((model) => (model === "default" ? "its default model" : model)).join(", ");
+}
+
 // A Gemini or Grok session's breakdown: where it ran, on which models, and its tokens.
 function agentTitle(agent, row) {
   return [
-    row.cwd, row.session_id, `${agent.name} · ${row.models.join(", ")}`, `First turn ${moment(row.first)}, last ${moment(row.last)}`, "",
+    row.cwd, row.session_id, `${agent.name} · ${agentModels(row)}`, `First turn ${moment(row.first)}, last ${moment(row.last)}`, "",
     ...AGENT_KINDS.map(([kind, label]) => `${label}: ${tokens(row.tokens[kind])} tokens`),
   ].join("\n");
 }
@@ -1111,23 +1116,30 @@ function renderAgents(data) {
       const sessions = agent.sessions;
       const rows = ui.all.agents ? sessions : sessions.slice(0, TOP_ROWS);
       const mostTurns = Math.max(0, ...sessions.map((row) => row.turns));
+      const mostTotal = Math.max(0, ...sessions.map((row) => agentTotal(row.tokens)));
       const most = Object.fromEntries(AGENT_KINDS.map(([kind]) => [kind, Math.max(0, ...sessions.map((row) => row.tokens[kind]))]));
       return [
         h("h3", { class: "card-title other-title", text: agent.name }),
         agent.turns
           ? [
-              h("p", { class: "spend-count", text: `${turnWords(agent.turns)} in ${sessions.length === 1 ? "1 session" : `${sessions.length} sessions`}; `
-                + `${shareOf(agent.total.cached, agent.total.fresh + agent.total.cached)} of the input read from the cache, ${tokens(agent.total.output)} tokens out.` }),
+              h("table", { class: "spend-table kinds-table codex-kinds" },
+                h("thead", {}, h("tr", {}, h("th", { scope: "col", text: "Tokens" }), h("th", { scope: "col", text: "Count" }))),
+                h("tbody", {}, AGENT_KINDS.map(([kind, label, meaning]) => h("tr", {},
+                  h("th", { scope: "row", title: meaning, text: label }), h("td", { text: tokens(agent.total[kind]) }))))),
+              h("p", { class: "spend-count", text: `${turnWords(agent.turns)} in ${sessions.length === 1 ? "1 session" : `${sessions.length} sessions`}, `
+                + `${tokens(agentTotal(agent.total))} tokens in all.` }),
               h("div", { class: "table-scroll" },
                 h("table", { class: "spend-table codex-table" },
                   h("thead", {}, h("tr", {}, h("th", { scope: "col", class: "name-col", text: "Session" }),
+                    h("th", { scope: "col", "aria-sort": "descending", title: "Input and output; reasoning is included in Output", text: "Tokens" }),
                     h("th", { scope: "col", text: "Turns" }),
-                    AGENT_KINDS.map(([, label, meaning], at) => h("th", at === 0 ? { scope: "col", "aria-sort": "descending", title: meaning, text: label } : { scope: "col", title: meaning, text: label })))),
-                  h("tbody", {}, rows.map((row) => openRow(`agent:${row.session_id}`, AGENT_KINDS.length + 2, agentTitle(agent, row),
+                    AGENT_KINDS.map(([, label, meaning]) => h("th", { scope: "col", title: meaning, text: label })))),
+                  h("tbody", {}, rows.map((row) => openRow(`agent:${row.session_id}`, AGENT_KINDS.length + 3, agentTitle(agent, row),
                     [h("span", { class: "row-name", text: row.name || folder(row.cwd) || row.session_id }),
-                      h("span", { class: "row-meta", text: `${folder(row.cwd)} · ${row.models.join(", ")} · last turn ${moment(row.last)}` })],
-                    [heatCell(String(row.turns), row.turns, mostTurns, false),
-                      AGENT_KINDS.map(([kind], at) => heatCell(tokens(row.tokens[kind]), row.tokens[kind], most[kind], at === 0))]))))),
+                      h("span", { class: "row-meta", text: `${folder(row.cwd)} · ${agentModels(row)} · last turn ${moment(row.last)}` })],
+                    [heatCell(tokens(agentTotal(row.tokens)), agentTotal(row.tokens), mostTotal, true),
+                      heatCell(String(row.turns), row.turns, mostTurns, false),
+                      AGENT_KINDS.map(([kind]) => heatCell(tokens(row.tokens[kind]), row.tokens[kind], most[kind], false))]))))),
             ]
           : h("p", { class: "note", text: `Choose a longer period to find ${agent.name} use` }),
       ];
