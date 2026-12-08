@@ -153,6 +153,11 @@ After an hour of inactivity, wake-ups slow. After two hours, Pause stops ordinar
 ### 1. Start the sweep
 
 Run `cockpit sweep start --as sweep` and retain its ID. A 409 means another sweep owns the run; stop and report it.
+Handle the closing answers that the command lists first. Check that the item is still closed with that answer.
+For an answer that requests action, find the owner and deliver the user's choice, or take responsibility for the work yourself.
+Keep the completed item closed and link any follow-up work. Check for an existing hand-off before retrying a sweep.
+When writing a closing answer that requests action, say who will do it and attach the responsible session when available.
+Finish with `--error` if an action answer still needs an owner, so the next sweep receives it again.
 Write as `sweep` throughout. Twenty minutes without a sweep write allows Cockpit to abandon the run.
 Your own sweep writes do not wake you again.
 
@@ -355,7 +360,8 @@ Mark handled feedback read with `cockpit feedback --mark-read sweep --ids ID,ID`
 
 Fill runs when the user views a queue with at most one ordinary step and nothing ready next.
 Use a requested full sweep instead when one is due. Aim to finish in a few minutes.
-Start and finish a registered sweep. Read state as step 2 says, starting from `cockpit sweep board`, then goals and Inbox settings; wake stalled owners first.
+Start and finish a registered sweep. Handle the closing answers printed at start as in [Start the sweep](#1-start-the-sweep).
+Read state as step 2 says, starting from `cockpit sweep board`, then goals and Inbox settings. Wake stalled owners first.
 Upgrade existing quick steps first, then check available assigned PRs, reviews, tickets, replies, withdrawn steps and idle work.
 Ask long-running sessions for useful early looks. Prepare one to three concrete short actions, still meeting readiness for their ask.
 

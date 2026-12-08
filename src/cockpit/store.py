@@ -4528,7 +4528,8 @@ def finish_item(
             raise Invalid(f"step {step_id} belongs to item {step['item_id']}, not item {item_id}")
         if step["status"] != "open" or step["withdrawn_at"]:
             raise Conflict(f"step {step_id} is not open")
-        check_seen_target(step_id, target_session(conn, item_id, step_id), seen_session)
+        assigned_session = target_session(conn, item_id, step_id)
+        check_seen_target(step_id, assigned_session, seen_session)
         closing = db.rows(
             conn.execute(
                 "SELECT id, queued_at, withdrawn_at, handoff_message_id, snoozed_until FROM steps"
@@ -4544,12 +4545,11 @@ def finish_item(
         # Task done with no words still answers the step, so the page comments and choices waiting for that answer
         # go with it, and the session reads them (SPEC NEXT-38, NEXT-48). With no session to read them, or
         # with the step already with its session, they stay on the pages and the finish goes on.
-        told = target_session(conn, item_id, step_id) is not None
-        carries = how == "complete" and step["handoff_message_id"] is None and told and _takes_page_answers(conn, step_id)
-        # A closing answer on a step with no session completes the task all the same (SPEC CONTROL-15): it is the
-        # user's press, not words a session must read, and the completion's event keeps its text. A typed last
-        # message with no session to read it is still refused, so the page gives the words back.
-        if (said and (told or answer is None)) or carries:
+        carries = (how == "complete" and step["handoff_message_id"] is None and assigned_session is not None
+                   and _takes_page_answers(conn, step_id))
+        # An unassigned closing answer goes to the sweeper below. A typed last message with no session to read it
+        # is still refused, so the page gives the words back.
+        if (said and (assigned_session is not None or answer is None)) or carries:
             target = {"session_id": None, "new_cwd": None}
             message = hand_off(conn, step_id, "user", said, target, checkouts_dir, "hand_off", completing=True)
             until = _iso(now_moment + TAKE_BACK_LIMIT)
@@ -4599,7 +4599,7 @@ def finish_item(
                 )
                 session_end = {"name": name, "how": "archiving", "other_steps": 0}
         told = message or send
-        conn.execute(
+        finished = conn.execute(
             "INSERT INTO item_finishes (item_id, step_id, how, reason, message_id, before_fields, closed_steps, at)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
@@ -4611,6 +4611,9 @@ def finish_item(
             conn, "item.completed" if how == "complete" else "item.closed", "user", item_id, step_id, step["need"],
             {"reason": reason.strip(), "answer": answer, "note": note.strip(), "steps": closed_ids},
         )
+        if answer is not None and assigned_session is None:
+            patterns.record(conn, "sweep.closing_answer", "user", item_id, step_id, step["need"],
+                            {"finish_id": finished.lastrowid, "answer": answer})
         _resort_after_close(conn, now_moment, any(_in_queue(other, now_moment) for other in closing))
     release_held(conn)
     return {
@@ -6186,6 +6189,18 @@ def stopped_sweep_warnings(conn: sqlite3.Connection, sweep: dict[str, Any], now:
     return [f"{stopped}, and the restart Cockpit sent at {restarted:%H:%M} UTC has started no new sweep."]
 
 
+def unassigned_closing_answers(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Closing answers with no agent, still in effect and waiting for a successful sweep."""
+    return db.rows(conn.execute(
+        "SELECT e.id, e.item_id, e.step_id, i.title, s.ask, json_extract(e.data, '$.answer') AS answer"
+        " FROM events e JOIN item_finishes f ON f.id = json_extract(e.data, '$.finish_id')"
+        " JOIN items i ON i.id = e.item_id JOIN steps s ON s.id = e.step_id"
+        " WHERE e.kind = 'sweep.closing_answer' AND e.id > ? AND f.reopened_at IS NULL"
+        " AND i.stage = 'done' AND i.archived = 0 ORDER BY e.id",
+        (db.kv_get(conn, "sweep_closing_answers_seen") or 0,),
+    ).fetchall())
+
+
 def start_sweep(conn: sqlite3.Connection, actor: str, reorder: bool) -> dict[str, Any]:
     with db.transaction(conn):
         running = sweep_running(conn, datetime.now(UTC))
@@ -6200,13 +6215,16 @@ def start_sweep(conn: sqlite3.Connection, actor: str, reorder: bool) -> dict[str
             "error": "",
             "reorder": reorder,
         }
+        closing_answers = [] if reorder else unassigned_closing_answers(conn)
+        if closing_answers:
+            sweep["closing_answers_through"] = closing_answers[-1]["id"]
         db.kv_set(conn, "last_sweep", sweep)
         # The sweep reads the whole state now, so earlier changes no longer call for a wake-up. A reorder (SPEC SWEEP-25)
         # reads only what it scores, so they still do.
         if not reorder:
             db.kv_set(conn, "sweep_seen_event", conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0])
         patterns.record(conn, "sweep.started", actor, None, None, None, {"sweep_id": sweep["id"]})
-    return sweep
+    return sweep | {"closing_answers": closing_answers}
 
 
 def finish_sweep(conn: sqlite3.Connection, sweep_id: str, summary: str, error: str, actor: str) -> dict[str, Any]:
@@ -6226,6 +6244,8 @@ def finish_sweep(conn: sqlite3.Connection, sweep_id: str, summary: str, error: s
             raise Conflict(f"sweep {sweep_id} already finished")
         sweep |= {"finished_at": db.now_iso(), "summary": summary, "error": error}
         db.kv_set(conn, "last_sweep", sweep)
+        if not error and sweep.get("closing_answers_through"):
+            db.kv_set(conn, "sweep_closing_answers_seen", sweep["closing_answers_through"])
         db.kv_set(conn, "sweep_recovery", None)  # a finished sweep leaves no stopped one to restart
         _stronger_first(conn, datetime.now(UTC))  # the sweep's scores, all in (`_swap_places`)
         patterns.record(
