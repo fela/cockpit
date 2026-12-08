@@ -1950,6 +1950,10 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX acp_usage_at ON acp_usage(at);
     """,
+    """
+    ALTER TABLE schedules ADD COLUMN provider TEXT;
+    ALTER TABLE schedules ADD COLUMN model TEXT;
+    """,
 ]
 
 JSON_COLUMNS = frozenset(

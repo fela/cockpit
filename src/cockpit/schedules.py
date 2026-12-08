@@ -179,15 +179,22 @@ def put(
     stamp = db.now_iso()
     with db.transaction(conn):
         held = conn.execute(
-            "SELECT every, weekday, at, last_slot, last_zone FROM schedules WHERE name = ?", (name,)
+            "SELECT every, weekday, at, last_slot, last_zone, provider, model FROM schedules WHERE name = ?", (name,)
         ).fetchone()
+        previous = dict(held) if held is not None else {}
+        provider = body.get("provider", previous.get("provider"))
+        model = body.get("model", previous.get("model"))
+        if model is not None and (not isinstance(model, str) or not model.strip()):
+            raise store.Invalid("a schedule's model must be a non-empty model ID")
+        store.start_options(conn, provider, {"model": model})
         timing = {"every": every, "weekday": weekday, "at": at}
         latest = latest_slot(timing, now, zone)
         if held is None:
             conn.execute(
                 "INSERT INTO schedules (name, prompt, cwd, every, weekday, at, title, project, author, created_at,"
-                " updated_at, last_slot, last_zone) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (name, prompt, cwd, every, weekday, at, title, found, author, stamp, stamp, _stamp(latest), zone.key),
+                " updated_at, last_slot, last_zone, provider, model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (name, prompt, cwd, every, weekday, at, title, found, author, stamp, stamp, _stamp(latest), zone.key,
+                 provider, model),
             )
         else:
             last_slot, last_zone = held["last_slot"], held["last_zone"]
@@ -195,8 +202,8 @@ def put(
                 last_slot, last_zone = _skipped(dict(held), latest, zone)
             conn.execute(
                 "UPDATE schedules SET prompt = ?, cwd = ?, every = ?, weekday = ?, at = ?, title = ?, project = ?,"
-                " author = ?, updated_at = ?, last_slot = ?, last_zone = ? WHERE name = ?",
-                (prompt, cwd, every, weekday, at, title, found, author, stamp, last_slot, last_zone, name),
+                " author = ?, updated_at = ?, last_slot = ?, last_zone = ?, provider = ?, model = ? WHERE name = ?",
+                (prompt, cwd, every, weekday, at, title, found, author, stamp, last_slot, last_zone, provider, model, name),
             )
     return get(conn, name, now, zone)
 
@@ -301,7 +308,10 @@ def start_run(conn: sqlite3.Connection, name: str, checkouts_dir: Path, now: dat
             text += " This run's card also covers what they still ask that this run has not settled.\n\n"
         text += schedule["prompt"]
         message = store.create_message(
-            conn, schedule["author"], text, {"item_id": item["id"], "new_cwd": schedule["cwd"]}, checkouts_dir,
+            conn, schedule["author"], text,
+            {"item_id": item["id"], "new_cwd": schedule["cwd"],
+             "provider": schedule["provider"], "model": schedule["model"]},
+            checkouts_dir,
         )
         conn.execute(
             "UPDATE schedules SET last_slot = ?, last_zone = ?, last_message_id = ?, last_item_id = ?, error = NULL"
