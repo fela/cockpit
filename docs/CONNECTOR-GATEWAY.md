@@ -8,8 +8,9 @@ later with the same command.
 ## What the server permits
 
 Clients connect to `http://127.0.0.1:18790/api/connectors/mcp` through a dedicated SSH tunnel to the server's
-`127.0.0.1:8790`. The gateway accepts only these two literal Host headers, a direct loopback connection,
-and its own bearer credential. Browser Origin and forwarding headers are refused. The public reverse
+`127.0.0.1:8790`. The gateway accepts only these two literal Host headers and `127.0.0.1` at the server's own
+configured port, which Cockpit's own agent sessions use. It also requires a direct loopback connection and its own
+bearer credential. Browser Origin and forwarding headers are refused. The public reverse
 proxy must return 404 for this exact path. Its SSH identity must permit local forwarding to that one
 destination, with remote forwarding, shells, agent forwarding and other destinations disabled.
 
@@ -196,6 +197,33 @@ Configure each client's HTTP MCP transport with the loopback URL above and its o
 The gateway constructs upstream headers from its service grant alone. It forwards no incoming bearer
 token, cookie, client session ID or forwarding header. Upstream URLs are fixed in code; OAuth metadata
 and endpoints are restricted to each provider's HTTPS hosts, with redirects disabled.
+
+## Give Cockpit's own Gemini sessions the gateway
+
+Cockpit's Gemini sessions run on the server. Without this step, the agent reaches only the MCP servers its own CLI
+is set up with. Turn the gateway on for them with one command, choosing their access:
+
+```sh
+cockpit connectors agents enable --access read_write
+cockpit connectors agents disable
+```
+
+`enable` creates a client named **Cockpit agents** and keeps its raw token in `connectors/agents-client.json`,
+mode 0600, next to the store. The store itself keeps only the token's hash, as for other clients. Running `enable`
+again creates a new client and revokes the old one. `client list` shows the client, and `client access-update`
+changes its access. `disable` revokes the client and removes the file.
+
+While the client is active, each session Cockpit starts or loads with `session/new` or `session/load` gets one HTTP
+MCP server named `connectors`, if the agent's `initialize` answer reports HTTP MCP support. The server's URL is this
+server's own loopback address and port, `http://127.0.0.1:PORT/api/connectors/mcp`, and its header carries the
+agents' token. For that reason the gateway also accepts the Host header `127.0.0.1:PORT` for the server's own
+configured port. A revoked client stops working for running sessions at their next request. If the file is missing,
+not private, or names a revoked client, sessions start without the gateway, and Cockpit logs why without the token.
+
+Each agent process holds the token while it runs, and its CLI may save it in its own session files under the same
+OS account. This step does not change Claude or Codex sessions, which keep their own connector setup. It skips
+Grok sessions too: Grok Build 1.0.106 drops every MCP tool whose name contains `__`, and every gateway tool's name
+does, so a Grok session would see no gateway tools.
 
 ## Authored posts keep their agent attribution
 

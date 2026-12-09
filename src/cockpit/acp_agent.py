@@ -39,7 +39,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from cockpit import acp_usage, config, db, handovers, patterns, safe_shell, store
+from cockpit import acp_usage, config, db, gateway_agents, handovers, patterns, safe_shell, store
 from cockpit.agent_stderr import Stderr
 from cockpit.codex_agent import CONTROL_PLANE, CodexError
 from cockpit.sessions import SESSION_LOG_PARTS, SESSION_LOG_TEXT_MAX, Session, instruction
@@ -523,10 +523,12 @@ class AcpAgent:
     """The sessions Cockpit runs on one ACP provider, with CodexAgent's methods, so delivery, the page and the session
     listing treat them as they treat Codex threads."""
 
-    def __init__(self, db_path: Path, provider: str) -> None:
+    def __init__(self, db_path: Path, provider: str, gateway_port: int | None = None) -> None:
+        """`gateway_port` is the port this server listens on, where sessions reach the connector gateway when it is on
+        for agents (gateway_agents), or None to give sessions no MCP servers."""
         if provider not in config.ACP_PROVIDERS:
             raise ValueError(f"{provider} is not an ACP provider")
-        self.db_path, self.provider = db_path, provider
+        self.db_path, self.provider, self.gateway_port = db_path, provider, gateway_port
         self.label = config.PROVIDER_NAMES[provider]
         self._lock = threading.RLock()
         self._ended = threading.Condition(self._lock)
@@ -717,6 +719,14 @@ class AcpAgent:
                 self._connections[key] = connection
             return connection
 
+    def _mcp_servers(self, connection: Connection) -> list[dict[str, Any]]:
+        """The MCP servers a session starts or loads with: the connector gateway (gateway_agents) when it is on for
+        agents, this provider is one it serves, and this agent says it reaches MCP servers over HTTP, else none."""
+        if (self.gateway_port is None or self.provider not in gateway_agents.AGENTS
+                or not (connection.capabilities.get("mcpCapabilities") or {}).get("http")):
+            return []
+        return gateway_agents.mcp_servers(self.db_path.parent / "connectors", self.gateway_port)
+
     def _sign_in(self, connection: Connection) -> None:
         """Grok Build refuses `session/new` and `session/load` until the client picks its sign-in with `authenticate`,
         which then uses the sign-in its own CLI stored. Antigravity needs no such step."""
@@ -739,7 +749,7 @@ class AcpAgent:
         if model not in offered:
             raise AcpError(f"{self.label} offers no model {model}; pick one of {', '.join(offered)}")
         connection = self._connection(model, cwd)
-        result = connection.request("session/new", {"cwd": str(cwd), "mcpServers": []})
+        result = connection.request("session/new", {"cwd": str(cwd), "mcpServers": self._mcp_servers(connection)})
         session_id = result.get("sessionId")
         if not isinstance(session_id, str) or not session_id:
             raise AcpError(f"{self.label} started a session without an id; no prompt was sent")
@@ -828,7 +838,8 @@ class AcpAgent:
         with self._lock:
             self._loading.add(session_id)
         try:
-            result = connection.request("session/load", {"sessionId": session_id, "cwd": row["cwd"], "mcpServers": []})
+            result = connection.request("session/load", {"sessionId": session_id, "cwd": row["cwd"],
+                                                         "mcpServers": self._mcp_servers(connection)})
             self._choose_model(connection, session_id, row["model"], result, saved=True)
             self._choose_mode(connection, session_id, result)
         except AcpError as exc:

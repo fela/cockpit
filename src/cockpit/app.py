@@ -1526,7 +1526,8 @@ def create_app(
     finally:
         setup.close()
 
-    connectors = ConnectorGateway(gateway_store.Store(settings.db_path.parent / "connectors"))
+    connectors = ConnectorGateway(gateway_store.Store(settings.db_path.parent / "connectors"),
+                                  connector_gateway.hosts(config.setup().port))
 
     @contextlib.asynccontextmanager
     async def lifespan(started: FastAPI) -> AsyncGenerator[None]:
@@ -1628,7 +1629,7 @@ def create_app(
             request.state.me = None
             request.state.actor = None
             if (request.client is None or request.client.host not in connector_gateway.LOOPBACK
-                    or request.headers.get("host") not in connector_gateway.HOSTS
+                    or request.headers.get("host") not in connectors.hosts
                     or len(request.headers.getlist("host")) != 1
                     or any(name == "forwarded" or name.startswith("x-forwarded-") for name in request.headers)
                     or request.headers.get("origin") is not None):
