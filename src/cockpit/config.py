@@ -267,6 +267,20 @@ class HubSetup:
     tunnel_state: tuple[str, ...] | None
 
 
+@dataclass(frozen=True)
+class FlashcardsSetup:
+    """The user's flashcards, which Next up asks between steps and the Cards page lists ([flashcards], SPEC FLASH,
+    docs/FLASHCARDS.md)."""
+
+    # The git checkout holding the cards, one Markdown file per card in a folder per deck.
+    cards: Path
+    # The decks whose new cards come without the daily limit (SPEC FLASH-12), such as decks the user fills a few
+    # cards at a time.
+    unlimited_decks: frozenset[str]
+    # The key of the item that takes the user's "Ask for a change" comments on a card (SPEC FLASH-18).
+    change_item: str
+
+
 # The providers whose accounts the hub signs in, and the restarts the Usage page offers.
 HUB_SIGN_INS = ("codex", "claude")
 HUB_RESTARTS = ("hub", "tunnel")
@@ -317,6 +331,8 @@ class Setup:
     offload: Offload | None = None
     # The model hub the Usage page shows ([hub], SPEC UI-81); None leaves every hub view out.
     hub: HubSetup | None = None
+    # The user's flashcards ([flashcards], SPEC FLASH); None leaves flashcards out.
+    flashcards: FlashcardsSetup | None = None
     # The loopback port the server listens on; a second instance needs one of its own (SPEC SCOPE-7).
     port: int = DEFAULT_PORT
 
@@ -397,7 +413,7 @@ def read_setup(path: Path, tables: dict[str, TableReader]) -> Setup:
         )
     optional = {
         "auth_mode", "providers", "default_provider", "codex_command", "claude_sockets_dir", "deploy_branch",
-        "public_origin", "last_use", "retired_accounts", "offload", "hub", "features", "port",
+        "public_origin", "last_use", "retired_accounts", "offload", "hub", "flashcards", "features", "port",
     }
     missing = [key for key in keys if key not in values and key not in optional]
     unknown = sorted(set(values) - set(keys) - set(tables))
@@ -407,11 +423,12 @@ def read_setup(path: Path, tables: dict[str, TableReader]) -> Setup:
     part_tables = {name: read(path, values.pop(name, None)) for name, read in tables.items()}
     values = {"auth_mode": "google", "providers": ["claude"], "default_provider": "claude",
               "codex_command": "codex", "claude_sockets_dir": "", "deploy_branch": "", "public_origin": "",
-              "last_use": {}, "retired_accounts": [], "offload": None, "hub": None, "features": [], "port": DEFAULT_PORT,
+              "last_use": {}, "retired_accounts": [], "offload": None, "hub": None, "flashcards": None, "features": [],
+              "port": DEFAULT_PORT,
               **values}
     may_be_empty = {"claude_sockets_dir", "deploy_branch", "public_origin"}
     wrong = [key for key in keys
-             if key not in {"providers", "last_use", "retired_accounts", "offload", "hub", "features", "port"}
+             if key not in {"providers", "last_use", "retired_accounts", "offload", "hub", "flashcards", "features", "port"}
              and (not isinstance(values[key], str) or (not values[key].strip() and key not in may_be_empty))]
     if wrong:
         raise SetupError(f"{path}: {', '.join(wrong)} must be text that is not empty")
@@ -467,6 +484,7 @@ def read_setup(path: Path, tables: dict[str, TableReader]) -> Setup:
                                "features": tuple(features),
                                "offload": _read_offload(path, values["offload"]),
                                "hub": _read_hub(path, values["hub"]),
+                               "flashcards": _read_flashcards(path, values["flashcards"]),
                                "retired_accounts": tuple(retired_accounts),
                                "last_use": {address: end.timestamp() for address, end in last_use.items()}}
     return Setup(**checked)
@@ -528,6 +546,36 @@ def _read_hub(path: Path, table: Any) -> HubSetup | None:
     return HubSetup(url=url, key_file=key_file, sign_in=commands("sign_in", HUB_SIGN_INS),
                     restarts=commands("restarts", HUB_RESTARTS),
                     tunnel_state=None if tunnel_state is None else command("tunnel_state", tunnel_state))
+
+
+def _read_flashcards(path: Path, table: Any) -> FlashcardsSetup | None:
+    """The [flashcards] table, checked; None when the setup has none."""
+    if table is None:
+        return None
+    if not isinstance(table, dict):
+        raise SetupError(f"{path}: [flashcards] must be a table with cards, unlimited_decks and change_item")
+    keys = {"cards", "unlimited_decks", "change_item"}
+    if set(table) != keys:
+        missing = ", ".join(sorted(keys - set(table))) or "none"
+        unknown = ", ".join(sorted(set(table) - keys)) or "none"
+        raise SetupError(f"{path}: [flashcards] takes cards, unlimited_decks and change_item (missing: {missing}; "
+                         f"unknown: {unknown})")
+    given_cards = table["cards"]
+    try:
+        cards = Path(given_cards).expanduser() if isinstance(given_cards, str) and given_cards else None
+    except RuntimeError:  # an unknown ~user
+        cards = None
+    if cards is None or not cards.is_absolute():
+        raise SetupError(f"{path}: [flashcards].cards must be an absolute path or start with ~/")
+    decks = table["unlimited_decks"]
+    if (not isinstance(decks, list) or any(not isinstance(deck, str) or not deck.strip() for deck in decks)
+            or len(set(decks)) != len(decks)):
+        raise SetupError(f"{path}: [flashcards].unlimited_decks must list deck names, each once, such as "
+                         '["spanish"], or be []')
+    change_item = table["change_item"]
+    if not isinstance(change_item, str) or not change_item.strip():
+        raise SetupError(f"{path}: [flashcards].change_item must be an item's key, such as \"todo-12\"")
+    return FlashcardsSetup(cards=cards, unlimited_decks=frozenset(decks), change_item=change_item)
 
 
 def validate_local_origin(origin: str, port: int) -> None:

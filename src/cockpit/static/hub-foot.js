@@ -281,7 +281,7 @@ function noticeHubSignIn(state) {
       fill("usage", hubCaps(state.hub, state.usage.gemini, state.usage.machine));
       return true;
     },
-    notice: noticeHubSignIn,
+    notice: (state) => { before.notice?.(state); noticeHubSignIn(state); },
     warnings: (state) => [...(before.warnings?.(state) || []), ...hubWarnings(state.hub)],
     signInWaitsOn: (state, key) => Boolean(state.hub && Object.keys(HUB_PROVIDERS).some(
       (provider) => key === hubSignInKey(provider) && state.hub.sign_in[provider] && state.hub.sign_in[provider].waiting)),

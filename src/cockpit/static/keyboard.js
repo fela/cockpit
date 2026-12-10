@@ -103,7 +103,11 @@
     || visible(document.getElementById("pick-box")));
   const identity = (node) => {
     // An item can have a line in the sidebar and a row in a search's matches below the card.
-    if (node.closest("#sidebar")) return node.dataset.warning ? `sidebar-warning:${node.dataset.warning}` : `sidebar:${node.dataset.item}`;
+    if (node.closest("#sidebar")) {
+      if (node.dataset.warning) return `sidebar-warning:${node.dataset.warning}`;
+      // A card row is a placeholder whose card can change when it is picked, so it goes by its place in the line.
+      return node.dataset.card ? `sidebar-card-row:${node.dataset.cardRow}` : `sidebar:${node.dataset.item}`;
+    }
     for (const attr of ["data-step", "data-item", "data-session", "data-block", "data-page", "id", "href"]) {
       if (node.hasAttribute(attr)) return `${attr}:${node.getAttribute(attr)}`;
     }
@@ -120,7 +124,7 @@
   };
   const candidates = () => {
     const rows = [...document.querySelectorAll(
-      "#sidebar .sidebar-list > li[data-item], #sidebar .sidebar-list > li[data-warning], #next [data-step], #work .row[data-item], #work .row[data-session], "
+      "#sidebar .sidebar-list > li[data-item], #sidebar .sidebar-list > li[data-warning], #sidebar .sidebar-list > li[data-card], #next [data-step], #work .row[data-item], #work .row[data-session], "
       + "#doc [data-block], #briefing section[id], #days a[href], #pages-list a[data-page]",
     )].filter((node) => visible(node) && !node.closest(".motion-ghost, .left") && !shownCard(node));
     return rows.length ? rows : [...document.querySelectorAll("main section[id], main article[id]")]

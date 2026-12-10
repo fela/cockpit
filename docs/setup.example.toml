@@ -90,3 +90,12 @@ last_use = {}
 # codex = ["/full/path/cli-proxy-api", "--config", "/full/path/config.yaml", "--codex-device-login", "--no-browser"]
 # [hub.restarts]
 # hub = ["systemctl", "--user", "restart", "cliproxyapi.service"]
+
+# Flashcards that Next up asks between steps, with a Cards page that lists them (docs/FLASHCARDS.md). cards is the git
+# checkout holding them, which must exist when Cockpit starts. unlimited_decks lists the decks whose new cards come
+# without the daily limit, or is []. change_item is the key of the item that takes the user's "Ask for a change"
+# comments on a card. Leave this table out for no flashcards.
+# [flashcards]
+# cards = "~/flashcards"
+# unlimited_decks = []
+# change_item = "todo-12"
