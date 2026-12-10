@@ -14,9 +14,9 @@ from datetime import UTC, datetime
 import pytest
 from fastapi.testclient import TestClient
 
-from cockpit import config, db, parts, sessions, views, zones
+from cockpit import config, db, parts, sessions, store, sweep_lists, views, zones
 from cockpit.app import create_app
-from tests.conftest import ORIGIN, SESSION_A
+from tests.conftest import ORIGIN, SESSION_A, SESSION_B, make_session
 from tests.test_api import put_item, put_step
 from tests.test_sessions import assistant, text
 from tests.test_spend import transcript
@@ -54,6 +54,89 @@ def test_spawned_page_reads_match_inline_reads_and_observe_later_changes(world):
         assert response.json()["waiting_sessions"][0]["last_message"] == "New answer"
     finally:
         pool.stop()
+
+
+def test_the_sweepers_board_read_in_a_worker_matches_the_inline_one(world):
+    put_item(world, sessions=[SESSION_A])
+    put_step(world)
+    args = (world.db_path, world.cache.sessions, datetime.now(UTC))
+    pool = views.Pool(config.SETUP_PATH, parts.PACKAGE, sessions.PROJECTS_DIR)
+    try:
+        pool.board(*args)  # Starts the worker first, as above, so the reads below sit within one clock minute.
+        before = views.board(*args)
+        actual = pool.board(*args)
+        after = views.board(*args)
+        assert actual in (before, after) and actual != []
+    finally:
+        pool.stop()
+
+
+SESSION_C = "33333333-3333-4333-8333-333333333333"
+SESSION_D = "44444444-4444-4444-8444-444444444444"
+
+
+def test_the_sweeps_own_read_gives_what_the_full_page_state_gave(world):
+    """The sweep's board and the wake poll read `store.sweep_state`; what they read of it equals what they took from
+    the full `page_state` before."""
+    agent = TestClient(world.client.app, base_url=ORIGIN)
+    put_item(world, sessions=[SESSION_A], priority="urgent")
+    put_step(world)
+    for key, fields in (
+        ("note:stalled", {"sessions": [SESSION_B], "priority": "high", "stage": "building"}),
+        ("note:waits", {"waiting_on": [{"kind": "agent", "who": SESSION_C, "why": "its review"}]}),
+        ("note:left", {"stage": "planning"}),
+        ("note:snoozed", {}),
+    ):
+        agent.put("/api/items", json={"key": key, "title": key} | fields, headers=world.agent())
+    snoozed = put_step(world, item_key="note:snoozed", need="define", ask="Which notes go?")["step"]
+    world.client.post(f"/api/steps/{snoozed['id']}/snooze", json={"until": "2099-01-01T08:00:00Z"}, headers=world.user())
+    added = world.client.post("/api/items/add", json={"text": "Call the bank", "part": None, "pinned": False}, headers=world.user()).json()
+    world.client.post(f"/api/items/{added['id']}/images", content=b"GIF89a" + b"\x00" * 8,
+                      headers=world.user() | {"content-type": "image/gif"})
+    world.cache.sessions = [
+        replace(world.cache.sessions[0], pid=123, job_state="working", tempo="blocked"),
+        make_session(SESSION_B, pid=None),
+        make_session(SESSION_C, pid=456, state="done"),
+        make_session(SESSION_D, pid=789, state="done"),
+    ]
+    now = datetime.now(UTC)
+    conn = views._read_only(world.db_path)
+    try:
+        page = store.page_state(conn, "agent", world.cache.sessions, [], world.settings.checkouts_dir, set())
+        own = store.sweep_state(conn, world.cache.sessions, now)
+        snoozed_steps = store.sweep_board(conn, now)["snoozed"]
+    finally:
+        conn.close()
+    before = sweep_lists.board_part(page | {"snoozed": snoozed_steps}, now)
+    assert before["items"] and before["sessions"] and before["waiting_sessions"] and snoozed_steps
+    assert any(item["stalled_since"] for item in page["items"]) and any(item["images"] for item in before["items"])
+    assert sweep_lists.board_part(own | {"snoozed": snoozed_steps}, now) == before
+    wake_fields = ("id", "title", "priority", "fire_and_forget", "stalled_since", "waiting_on")
+    assert [{key: item[key] for key in wake_fields} for item in own["items"]] == [
+        {key: item[key] for key in wake_fields} for item in page["items"]
+    ]
+
+
+def test_warm_up_starts_both_workers_with_a_build_and_logs_a_failure(world, tmp_path, caplog):
+    put_item(world, sessions=[SESSION_A])
+    pool = views.Pool(config.SETUP_PATH, parts.PACKAGE, sessions.PROJECTS_DIR)
+    try:
+        for future in pool.warm(world.db_path, world.settings.checkouts_dir):
+            assert future.result(timeout=60).state["items"]
+        assert len(pool.executor._processes) == 2
+    finally:
+        pool.stop()
+    failing = views.Pool(config.SETUP_PATH, parts.PACKAGE, sessions.PROJECTS_DIR)
+    with caplog.at_level(logging.ERROR, logger="cockpit.views"):
+        try:
+            for future in failing.warm(tmp_path / "missing.db", world.settings.checkouts_dir):
+                with pytest.raises(sqlite3.OperationalError):
+                    future.result(timeout=60)
+        finally:
+            failing.stop()
+    assert [record.getMessage() for record in caplog.records if record.name == "cockpit.views"] == [
+        "warming a page worker failed"
+    ] * 2
 
 
 def test_worker_loss_surfaces_and_the_pool_can_still_stop(world):

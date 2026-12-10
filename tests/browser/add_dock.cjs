@@ -1,7 +1,8 @@
 // The Add box with a part attached, reached the way the user reaches it (the Feedback key at the rail's top, then
 // a click on a part): the page stays as bright as it was, the part keeps an outline, the panel stands beside the
 // part without covering it, and it shows a preview of the part. Wider moves the outline with the panel following;
-// removing the attachment, or closing the box, takes the outline away and puts the panel back in its own place.
+// removing the attachment takes the outline away and turns the panel into the Add page in the main column; closing the
+// box takes the outline away.
 // At desktop width, the box also shows over a view open in the center layer (Usage). Checks at desktop and phone
 // width, and saves a screenshot of each in the work dir.
 //
@@ -12,9 +13,8 @@
 const path = require("node:path");
 const { startPreview } = require("./work.cjs");
 
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 let failures = 0;
 function check(ok, words, detail) {
@@ -33,6 +33,7 @@ const looks = (page) => page.evaluate(() => {
   const part = ui.addPart && ui.addPart.el;
   return {
     open: !box.hidden,
+    inMain: Boolean(box.closest(".layout > .primary")),
     ground: getComputedStyle(box).backgroundColor,
     docked: Boolean(panel && panel.classList.contains("docked")),
     panel: panel && rect(panel),
@@ -97,12 +98,12 @@ const near = (a, b) => ["x", "y", "r", "b"].every((side) => Math.abs(a[side] - b
     check(layers[0] > layers[1], `${width} px: the panel shows over the part's outline`, JSON.stringify(layers));
     await page.screenshot({ path: path.join(work, `add-dock-wider-${width}.png`) });
 
-    // Removing the attachment takes the outline away and puts the panel back in the middle, the page darkened again.
+    // Removing the attachment takes the outline away and turns the panel into the Add page in the main column.
     await page.locator("#add-box").getByRole("button", { name: "Remove attachment" }).click();
     await wait(400);
     now = await looks(page);
-    check(now.open && !now.target && !now.mark && !now.docked && now.ground !== "rgba(0, 0, 0, 0)",
-      `${width} px: removing the attachment takes the outline away and puts the panel back`, JSON.stringify(now));
+    check(now.open && !now.target && !now.mark && !now.docked && now.inMain,
+      `${width} px: removing the attachment takes the outline away and makes the panel the Add page`, JSON.stringify(now));
 
     // Picking again, then closing the box, leaves no outline behind.
     await page.keyboard.press("Escape");

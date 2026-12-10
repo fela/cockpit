@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from cockpit import db, timesheet, top_cards
+from cockpit import cli, db, timesheet, top_cards
 from tests.conftest import SESSION_A, World, make_session
 
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
@@ -127,6 +128,23 @@ def test_list_forgets_a_card_closed_long_ago(world: World) -> None:
         conn.close()
 
 
+def test_list_forgets_a_card_that_ended_long_ago_unanswered(world: World) -> None:
+    conn = db.connect(world.db_path)
+    try:
+        top_cards.put(conn, {"need": "meeting", "title": "Meeting", "ends_at": _soon(5)}, "reviewer")
+        assert [row["need"] for row in top_cards.recent(conn, datetime.now(UTC) + timedelta(days=1))] == ["meeting"]
+        assert top_cards.recent(conn, datetime.now(UTC) + timedelta(days=3)) == []
+    finally:
+        conn.close()
+
+
+def test_top_list_marks_a_card_that_ended_unanswered(monkeypatch) -> None:
+    card = {"id": 4, "need": "meeting", "title": "Meeting", "done_at": None, "ends_at": "2026-01-15T12:00:00Z"}
+    monkeypatch.setattr(cli, "call", lambda method, path, body, agent: [card])
+    listed = cli.top_command(argparse.Namespace(action="list", json=False))
+    assert listed == "4 meeting: Meeting (ended 2026-01-15T12:00:00Z unanswered)"
+
+
 
 def test_the_users_page_marks_a_card_seen_once(world: World) -> None:
     card = _put(world, answers=["Joining now"]).json()
@@ -183,6 +201,23 @@ def test_input_counts_as_active_and_gives_the_last_input_time(world: World) -> N
     assert [row["source"] for row in found["stretches"]] == ["active"]
     assert found["minutes"] == found["stretches"][0]["minutes"] > 0
     assert found["last_input"] == "2026-01-15T09:02:00Z"
+
+
+def test_stretches_count_the_current_minute_and_activity_up_to_midnight(world: World) -> None:
+    """The daily report counted both; the stretches left out the minute under way and a stretch's last minute
+    before midnight when it went on after midnight."""
+    conn = db.connect(world.db_path)
+    try:
+        _input_minutes(conn, "12:00")
+        now = _stretches(conn, datetime(2026, 1, 15, 12, 0, 45, tzinfo=UTC))
+        _input_minutes(conn, "23:58")
+        with db.transaction(conn):
+            conn.execute("INSERT INTO input_minutes (minute) VALUES ('2026-01-16T00:02')")
+        day = _stretches(conn, datetime(2026, 1, 16, 12, tzinfo=UTC))
+    finally:
+        conn.close()
+    assert now["minutes"] == 0.8
+    assert [(row["start"], row["end"]) for row in day["stretches"]][-1] == ("2026-01-15T23:58:00Z", "2026-01-16T00:00:00Z")
 
 
 def test_a_step_timer_names_its_task_and_active_time_under_it_counts_once(world: World) -> None:

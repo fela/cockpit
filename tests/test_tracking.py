@@ -238,6 +238,18 @@ def test_a_refused_write_is_an_event_with_its_reason(world: World) -> None:
     }
 
 
+def test_a_refusal_quoting_a_public_page_link_records_no_token(world: World) -> None:
+    token = "a" * 43
+    links = [f"https://pages.example.com/p/{token}"]
+    response = agent_client(world).put("/api/items", json={"key": "note:x", "title": "X", "links": links},
+                                       headers=world.agent("fixer"))
+    assert response.status_code == 400
+    refused = events(world, "request.refused")
+    assert refused[0]["data"]["detail"] == (
+        'links: each entry is an object, {"label": "...", "url": "https://..."}; got "https://pages.example.com/p/…')
+    assert token not in json.dumps(refused)
+
+
 def test_repeated_refusals_show_in_the_patterns(world: World) -> None:
     for _ in range(3):
         agent_client(world).put("/api/items", json={"key": "gh:example-org/app#1"}, headers=world.agent())

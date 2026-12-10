@@ -5,7 +5,7 @@
 // save waits, are both saved (regression check);   one made during the reload after a save is saved too, and a waiting one
 // can go back to the row's value; - a briefing whose text failed to load is asked again on the next poll; - on Usage,
 // a period's late answer gives way to the period picked after it. Run with
-// PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node tests/browser/page_races.cjs. Uses the isolated fixture of
+// node tests/browser/page_races.cjs. Uses the isolated fixture of
 // keyboard.cjs; never touches live work or real agents.
 "use strict";
 
@@ -14,7 +14,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 const { spawn } = require("node:child_process");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const root = path.resolve(__dirname, "../..");
 const work = workFolder("cockpit-races-");
 const server = spawn(path.join(root, ".venv/bin/python"), [path.join(__dirname, "serve_keyboard.py"), work], {
@@ -109,7 +109,9 @@ let browser;
       const key = "msg:step:left-test";
       localStorage.setItem("cockpit.draft-targets", JSON.stringify([[key, "session:b"]]));
       localStorage.setItem("cockpit.drafts", JSON.stringify([[key, "Newer words for B"]]));
-      localStorage.setItem("cockpit.outbox.left-test", JSON.stringify({
+      // The outbox replays only entries of the signed-in user and sign-in the page names.
+      const user = document.documentElement.dataset.offlineUser, until = Number(document.documentElement.dataset.offlineUntil);
+      localStorage.setItem(`cockpit.outbox.${user}.${until}.left-test`, JSON.stringify({ user, until,
         path: "/api/messages", method: "POST", headers: {}, body: "{}", tryMs: 30000,
         words: { store: "cockpit.drafts", targets: "cockpit.draft-targets", key, text: "Words for A", choice: "session:a" },
         // Older than a day: the page that takes it reports it as not sent without sending it.

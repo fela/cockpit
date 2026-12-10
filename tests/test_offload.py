@@ -283,7 +283,14 @@ def test_a_run_refused_its_connection_folder_keeps_the_connection_in_the_lock_fo
         (home / "sockets").mkdir(mode=0o500)
     else:
         home.chmod(0o500)
-    assert f"ControlPath={tmp_path / 'locks'}/%C" in offload._ssh_options()
+    try:
+        assert f"ControlPath={tmp_path / 'locks'}/%C" in offload._ssh_options()
+    finally:
+        # pytest keeps its last runs' folders, and a folder no one can write stops `claude rm` from removing the
+        # session that ran the tests.
+        for folder in (home, home / "sockets"):
+            if folder.exists():
+                folder.chmod(0o700)
 
 
 def test_a_connection_folder_that_fails_another_way_runs_the_command_here_and_says_so(

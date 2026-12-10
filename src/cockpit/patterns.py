@@ -99,21 +99,23 @@ def _outcome(event: dict[str, Any]) -> str | None:
     return _ACTION_OUTCOME.get(action)
 
 
-def _sweeps(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _sweeps(events: list[dict[str, Any]], latest: int) -> list[dict[str, Any]]:
+    """The `latest` sweeps started, newest first."""
     started = {event["data"]["sweep_id"]: event for event in events if event["kind"] == "sweep.started"}
     finished = {event["data"]["sweep_id"]: event for event in events if event["kind"] == "sweep.finished"}
+    puts_by_actor: dict[str, list[str]] = defaultdict(list)
+    for event in events:
+        if event["kind"] in ("step.created", "step.updated"):
+            puts_by_actor[event["actor"]].append(event["at"])
     sweeps = []
-    for sweep_id, start in started.items():
+    for sweep_id, start in list(started.items())[-latest:]:
         end = finished.get(sweep_id)
         start_at = rank.parse_time(start["at"])
         end_at = rank.parse_time(end["at"]) if end else None
         puts = [
-            rank.parse_time(event["at"])
-            for event in events
-            if event["kind"] in ("step.created", "step.updated")
-            and event["actor"] == start["actor"]
-            and event["at"] >= start["at"]
-            and (end is None or event["at"] <= end["at"])
+            rank.parse_time(at)
+            for at in puts_by_actor[start["actor"]]
+            if at >= start["at"] and (end is None or at <= end["at"])
         ]
         third = puts[2] if len(puts) >= 3 else None
         sweeps.append(
@@ -139,6 +141,15 @@ SWEEP_TIME_DAYS = 7
 # A full sweep reads every source (GitHub, Linear, Slack, Notion); Cockpit asks for one when none finished in this many
 # hours (SPEC SCOPE-3), since light sweeps leave most of them out.
 FULL_SWEEP_HOURS = 3
+
+
+def _same_numbers(details: list[str]) -> str:
+    """Details that differ only in their numbers, as one: a number they all share stays, one that varies reads N."""
+    split = [re.split(r"(\d+)", detail) for detail in details]
+    return "".join(
+        pieces[0] if index % 2 == 0 or len(set(pieces)) == 1 else "N"
+        for index, pieces in enumerate(zip(*split, strict=True))
+    )
 
 
 def sweep_kind(summary: str) -> str:
@@ -251,14 +262,17 @@ def summary(conn: sqlite3.Connection, days: int, now: datetime) -> dict[str, Any
             f"{answered['slow']} requests took over {request_stats.SLOW_MS // 1000} s: `cockpit requests --days {days}`"
         )
     # The same refusal again and again: the skill or the page leads callers to a write Cockpit then refuses.
-    refusals = Counter(
-        (event["actor"] == "user", event["data"]["method"], event["data"]["route"], event["data"]["detail"][:120])
-        for event in events if event["kind"] == "request.refused"
-    )
-    for (by_user, method, route, detail), count in refusals.most_common():
-        if count >= REPEAT_AT:
+    # A refusal names what it got, such as "body is 84 words", so refusals that differ only in their numbers are one.
+    refusals: defaultdict[tuple[bool, str, str, tuple[str, ...]], list[str]] = defaultdict(list)
+    for event in events:
+        if event["kind"] == "request.refused":
+            detail = event["data"]["detail"][:120]
+            shape = tuple(re.split(r"\d+", detail))
+            refusals[(event["actor"] == "user", event["data"]["method"], event["data"]["route"], shape)].append(detail)
+    for (by_user, method, route, _), details in sorted(refusals.items(), key=lambda pair: -len(pair[1])):
+        if len(details) >= REPEAT_AT:
             who = user_name() if by_user else "agents"
-            repeats.append(f"{count} writes by {who} to {method} {route} refused: {detail}")
+            repeats.append(f"{len(details)} writes by {who} to {method} {route} refused: {_same_numbers(details)}")
     if len(feedback) >= REPEAT_AT:
         repeats.append(f"{len(feedback)} pieces of feedback from {user_name()}: read them together for a common thread")
 
@@ -281,6 +295,6 @@ def summary(conn: sqlite3.Connection, days: int, now: datetime) -> dict[str, Any
             "recent_failures": [{"at": event["at"], "detail": event["data"]["detail"]} for event in failures[-5:]],
         },
         "feedback": feedback[:10],
-        "sweeps": _sweeps(events)[:10],
+        "sweeps": _sweeps(events, 10),
         "sweep_times": sweep_times(conn, days, now),
     }

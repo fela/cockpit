@@ -83,10 +83,12 @@ def showing(conn: sqlite3.Connection, now: datetime) -> list[dict[str, Any]]:
 
 
 def recent(conn: sqlite3.Connection, now: datetime) -> list[dict[str, Any]]:
-    """Every card still open or closed lately, newest first, for the session that put them."""
+    """Every card still open, or closed or ended lately, newest first, for the session that put them."""
     since = (now - RECENT).astimezone(UTC).strftime(STAMP)
     return [_shown(row) for row in conn.execute(
-        "SELECT * FROM top_cards WHERE done_at IS NULL OR done_at > ? ORDER BY id DESC", (since,)
+        "SELECT * FROM top_cards WHERE done_at > ? OR (done_at IS NULL AND (ends_at IS NULL OR ends_at > ?))"
+        " ORDER BY id DESC",
+        (since, since),
     )]
 
 

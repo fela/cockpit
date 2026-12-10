@@ -1,6 +1,6 @@
 // Model/effort choices, capacity warnings and Take back on existing-session composers. Synthetic Tasks records only.
 // Every message, step hand-off and session handover is intercepted; no real agent runs.
-// PLAYWRIGHT_MODULE=/path/to/playwright PYTHON=/path/to/python bun tests/browser/composer_models.cjs [screenshots] [width:case]
+// PYTHON=/path/to/python bun tests/browser/composer_models.cjs [screenshots] [width:case]
 "use strict";
 
 const assert = require("node:assert/strict");
@@ -8,7 +8,7 @@ const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder, fullState } = require("./work.cjs");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const ROOT = path.resolve(__dirname, "..", "..");
 const PYTHON = process.env.PYTHON || path.join(ROOT, ".venv", "bin", "python");
 const SOURCE = "22222222-2222-4222-8222-222222222222";

@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from cockpit import cli, config, db, spend, store
 from cockpit.app import create_app
 from cockpit.views import read as read_view
-from tests.conftest import ORIGIN, SESSION_A, SESSION_B, World
+from tests.conftest import ORIGIN, SESSION_A, SESSION_B, World, make_session
 from tests.test_api import put_card
 
 NOW = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
@@ -1137,6 +1137,26 @@ def test_wrong_model_checks_stop_reading_settings_when_calls_leave_the_window(tm
     assert checked == []
 
 
+def test_recent_sessions_are_those_with_own_calls_in_the_wrong_model_window(tmp_path: Path) -> None:
+    transcript(tmp_path, SESSION, [prompt(0, "Fix the parser"), call("old", 0, usage(output=100))])
+    transcript(tmp_path, SESSION_A, [prompt(1, "Fix the lexer"), call("new", 2, usage(output=100))])
+    index = index_of(tmp_path)
+    boundary = datetime.fromisoformat(at(2)) + timedelta(hours=spend.WRONG_MODEL_HOURS)
+    assert index.recent_sessions(boundary) == [SESSION_A]
+    assert index.recent_sessions(boundary + timedelta(seconds=1)) == []
+
+
+def test_chosen_models_reads_the_asked_sessions_only(world: World) -> None:
+    conn = db.connect(world.db_path)
+    for session_id, model in ((SESSION_A, "claude-opus-5-5"), (SESSION_B, "claude-fable-5-2")):
+        conn.execute("INSERT INTO messages (author, session_id, text, state, created_at, via, new_options)"
+                     " VALUES ('user', ?, 'Go', 'sent', ?, 'new', ?)", (session_id, at(0), json.dumps({"model": model})))
+    conn.commit()
+    assert {session_id: choice.models for session_id, choice in store.chosen_models(conn, [SESSION_B]).items()} == {
+        SESSION_B: ["claude-fable-5-2"]}
+    assert store.started_models(conn, [SESSION_A, SESSION]) == {SESSION_A: "claude-opus-5-5"}
+
+
 def test_a_settings_alias_names_its_family_only() -> None:
     assert spend.names_model("fable", "claude-fable-5-2")
     assert spend.names_model("opus[1m]", "claude-opus-5-5")
@@ -1145,14 +1165,26 @@ def test_a_settings_alias_names_its_family_only() -> None:
     assert not spend.names_model("claude-opus-5", "claude-opus-5-5")
 
 
-def test_the_page_names_a_session_on_another_model(world: World) -> None:
+def test_the_page_names_a_session_on_another_model(world: World, monkeypatch) -> None:
     projects = world.spend_index.projects_dir
     transcript(projects, SESSION_A, [
         prompt(0, "Fix the parser"), call("msg_0", 0, usage(output=100), model="claude-opus-5-5"),
         call("msg_1", 1, usage(output=100), model="claude-fable-5-2"),
     ])
     world.spend_index.refresh(datetime.now(UTC))
+    # A second session ran on the intended model only. The warning looks up the name of the session it warns about,
+    # and leaves the full lookup to the page's own, which runs once.
+    world.cache.sessions = [*world.cache.sessions, make_session(SESSION_B, pid=None)]
+    looked_up: list[set[str]] = []
+    shown_session_names = store.shown_session_names
+
+    def spy(conn, sessions):
+        looked_up.append({session.session_id for session in sessions})
+        return shown_session_names(conn, sessions)
+
+    monkeypatch.setattr(store, "shown_session_names", spy)
     state = world.client.get("/api/state").json()
+    assert sorted(looked_up, key=len) == [{SESSION_A}, {SESSION_A, SESSION_B}]
     assert config.MAIN_MODEL == "claude-opus-5-5"
     assert [(row["name"], row["model"], row["intended"], row["back"]) for row in state["wrong_models"]] == [
         (f"session {SESSION_A[:4]}", "claude-fable-5-2", "claude-opus-5-5", False),
@@ -1182,10 +1214,10 @@ def test_deliberate_cockpit_switch_keeps_earlier_model_use_expected(world: World
     for state in ("queued", "sending", "failed"):
         conn.execute(insert, (SESSION_A, state, at(2), None, json.dumps({"model": "claude-sonnet-5-5"})))
     conn.commit()
-    assert store.chosen_models(conn)[SESSION_A].models == (["claude-fable-5-2", "claude-opus-5-5"]
+    assert store.chosen_models(conn, [SESSION_A])[SESSION_A].models == (["claude-fable-5-2", "claude-opus-5-5"]
                                                             if launched else ["claude-fable-5-2"])
-    assert store.chosen_models(conn)[SESSION_A].launched is launched
-    assert store.started_models(conn)[SESSION_A] == "claude-fable-5-2"
+    assert store.chosen_models(conn, [SESSION_A])[SESSION_A].launched is launched
+    assert store.started_models(conn, [SESSION_A])[SESSION_A] == "claude-fable-5-2"
     world.spend_index.refresh(datetime.now(UTC))
     assert world.client.get("/api/state").json()["wrong_models"] == []
     # An unrequested model still warns against the latest delivered choice.
@@ -1197,7 +1229,7 @@ def test_deliberate_cockpit_switch_keeps_earlier_model_use_expected(world: World
     # Switching back deliberately keeps both choices, with the latest first and no duplicates.
     conn.execute(insert, (SESSION_A, "sent", at(3), "socket", json.dumps({"model": "claude-opus-5-5"})))
     conn.commit()
-    assert store.chosen_models(conn)[SESSION_A].models == ["claude-opus-5-5", "claude-fable-5-2"]
+    assert store.chosen_models(conn, [SESSION_A])[SESSION_A].models == ["claude-opus-5-5", "claude-fable-5-2"]
     transcript(projects, SESSION_A, [call("msg_3", 3, usage(output=100))])
     world.spend_index.refresh(datetime.now(UTC))
     rows = world.client.get("/api/state").json()["wrong_models"]

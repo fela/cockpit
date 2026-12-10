@@ -952,12 +952,18 @@ def test_a_run_refused_at_the_limit_says_when_the_limit_ends(monkeypatch, tmp_pa
     """A run refused at the usage limit raises Limited with the time the limit ends, so explanations pause until then."""
     monkeypatch.setattr(explain, "WORK_DIR", tmp_path / "explain")
     monkeypatch.setattr(explain.subprocess, "run", fake_run(json.dumps(LIMIT_ANSWER), returncode=1))
-    before = datetime.now(UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            # Just after 7am in New York, on the day before its clocks go back.
+            return datetime(2026, 10, 31, 11, 0, 1, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr(explain, "datetime", Clock)
     with pytest.raises(explain.Limited, match="usage_limit_reached") as refused:
         explain.ask_claude(config.ACCOUNTS[1], "the material")
     assert refused.value.plain == "the work Claude account is at its usage limit"
-    # Up to a day and an hour: the day the clocks go back has 25 hours, and the clock can pass 7am during the run.
-    assert refused.value.resets is not None and before < refused.value.resets <= before + timedelta(days=1, hours=1)
+    assert refused.value.resets == datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
 
 
 def test_every_account_at_its_limit_ends_when_the_first_has_room(monkeypatch) -> None:

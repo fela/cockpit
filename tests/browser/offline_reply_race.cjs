@@ -2,7 +2,7 @@
 // A read that arrives while an offline edit's reply is on its way can lack the record the edit changed.
 // The accepted edit still leaves the queue once, without an error in either tab, and later edits still send.
 const assert = require("node:assert/strict");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const { startPreview } = require("./work.cjs");
 const counter = "/api/example/counter";
 

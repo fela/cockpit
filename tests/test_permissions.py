@@ -135,11 +135,23 @@ def test_a_wrapper_passes_the_check_on_to_the_command_it_runs(rule: str) -> None
                                   'Bash(command "python3" scripts/x.py:*)',
                                   'Bash(python3 -c "print(1)")', "Bash(bash -e x.sh)", "Bash(./run-tests.sh)",
                                   "Bash(env python3 scripts/x.py:*)", "Bash(sudo bash x.sh *)", "Bash(env python3)",
-                                  "Bash(sudo systemctl restart caddy)",
+                                  "Bash(sudo systemctl restart caddy)", 'Bash(python3 "my dir/x.py" *)',
+                                  'Bash(bash "/home/sam/my scripts/run.sh" *)', 'Bash("/home/sam/my dir/run.sh" *)',
+                                  r"Bash(python3 my\ dir/x.py *)", "Bash(python3 'my dir/x.py' *)",
+                                  'Bash(python3 -u "my dir/x.py" *)', 'Bash(timeout 5 bash "my dir/run.sh" *)',
+                                  "Bash(python3 runs/18:30/x.py *)", 'Bash(python3 "my dir/18:30.py" *)',
                                   "Edit(./src/**)", "Edit(../docs/**)", "Read(**/*.md)", "Grep(./src/**)", "Read",
                                   "WebFetch", "WebFetch(domain:*.example.com)", "mcp__files__read"])
 def test_a_rule_that_names_what_it_allows_is_accepted(rule: str) -> None:
     assert permissions.too_broad(rule) is False
+
+
+@pytest.mark.parametrize("rule", ['Bash(python3 "*" x)', 'Bash(python3 "a *" x)', 'Bash(bash "my dir"* x)',
+                                  'Bash(python3 "my dir *)', 'Bash(env "my dir/python3" *)',
+                                  'Bash(python3 "my dir/x.py":part* arg)', "Bash(python3 x.py:part* arg)",
+                                  "Bash(python3 x.py:part? arg)", "Bash(python3 x.py * arg)"])
+def test_a_script_name_with_a_wildcard_is_refused(rule: str) -> None:
+    assert permissions.too_broad(rule) is True
 
 
 def test_tool_rules_refuse_byte_order_marks(world: World) -> None:

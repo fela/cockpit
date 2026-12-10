@@ -19,11 +19,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder, fullState } = require("./work.cjs");
 
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 const ROOT = path.resolve(__dirname, "..", "..");
 const PYTHON = path.join(ROOT, ".venv", "bin", "python");
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const HOLD = 2000;
@@ -170,7 +169,28 @@ async function main() {
       const gone = await shown(refused);
       const denied = await goneBefore(refused);
       check(denied.early, `${at}: Deny takes the card off at once too ${JSON.stringify({ ...gone, ...denied })}`);
-      await sleep(HOLD + 800);
+      if (phone) await sleep(HOLD + 800);
+      else {
+        // The refusal arrives while the user holds a press on another request's row: that row is not redrawn until the
+        // press ends, so the click lands on what the user pressed.
+        const row = `#sidebar li.warn-row[data-codex="${restarting}"] .side-row`;
+        await page.locator(row).hover();
+        await page.evaluate((sel) => { document.querySelector(sel).dataset.mark = "1"; }, row);
+        // The server refuses HOLD ms after the answer reached it; the press starts shortly before.
+        await sleep(answers.find((answer) => answer.id === refused).at + HOLD - 500 - Date.now());
+        const downAt = Date.now();
+        await page.mouse.down();
+        while (!answered.has(refused) && Date.now() - downAt < 2000) await sleep(50);
+        await sleep(300);
+        const kept = await page.evaluate((sel) => document.querySelector(sel)?.dataset.mark === "1", row);
+        const upAt = Date.now();
+        await page.mouse.up();
+        await sleep(400);
+        const pressed = await shown(restarting);
+        const during = downAt < answered.get(refused) && answered.get(refused) < upAt;
+        check(during && kept && pressed.card,
+          `${at}: a press held while a refusal arrives keeps its row and opens its request ${JSON.stringify({ ...pressed, during, kept })}`);
+      }
       // The refused card comes back in Inbox; open it to read the reason.
       const back = await shown(refused);
       if (!back.card && back.row) await openCard(refused);

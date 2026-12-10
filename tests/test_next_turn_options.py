@@ -155,8 +155,14 @@ def test_claude_changes_use_commands_without_copy_or_model_turn(world, agent):
             assert args[3] == SESSION_A and len(args) == 5
             # Claude asks before a /model that re-reads a cached conversation; Cockpit's hook answers for this one.
             hooks = json.loads((account.folder / "settings.json").read_text()).get("hooks", {})
-            hook = {"type": "command", "command": f"cockpit allow-model-switch {SESSION_A} claude-sonnet-5-5", "timeout": 30}
-            assert hooks == ({"PreModelSwitch": [{"hooks": [hook]}]} if args[-1].startswith("/model ") else {})
+            if args[-1].startswith("/model "):
+                [entry] = hooks["PreModelSwitch"]
+                [hook] = entry["hooks"]
+                command, expires_at = hook["command"].rsplit(" --expires-at ", 1)
+                assert command == f"cockpit allow-model-switch {SESSION_A} claude-sonnet-5-5"
+                assert expires_at.isdecimal() and hook["timeout"] == 30
+            else:
+                assert hooks == {}
             effort = current.effort
             if args[-1].startswith("/"):
                 save_default(account, args[-1])
@@ -182,7 +188,7 @@ def test_claude_changes_use_commands_without_copy_or_model_turn(world, agent):
     assert len(prompts) == 3 and prompts[-1].count("The actual requested work") == 1
     conn = db.connect(world.db_path)
     assert store.chosen_effort(conn, SESSION_A) == "max"
-    assert store.started_models(conn)[SESSION_A] == "claude-sonnet-5-5"
+    assert store.started_models(conn, [SESSION_A])[SESSION_A] == "claude-sonnet-5-5"
     conn.close()
 
 

@@ -1327,11 +1327,61 @@ def test_page_reads_sends_failures_and_sweeps_by_index_after_upgrade(tmp_path):
         queries.clear()
         conn.set_trace_callback(queries.append)
         try:
-            store.chosen_models(conn)
+            store.chosen_models(conn, ["s1"])
         finally:
             conn.set_trace_callback(None)
         plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + queries[0])]
-        assert plan == ["SCAN messages USING INDEX messages_model_choice"], plan
+        assert plan[0] == "SCAN messages USING INDEX messages_model_choice", plan
+    finally:
+        conn.close()
+
+
+def test_an_item_s_and_a_step_s_messages_are_read_by_index(tmp_path: Path) -> None:
+    from cockpit import history, questions
+
+    conn = db.connect(tmp_path / "cockpit.db")
+    try:
+        db.migrate(conn)
+        item = store.upsert_item(conn, {"key": "note:indexed", "title": "Indexed", "sessions": ["first"]}, "user")
+        step = store.upsert_step(conn, {"item_id": item["id"], "need": "review", "ask": "Approve?"}, "agent:a")["step"]
+        question = store.upsert_step(
+            conn, {"item_id": item["id"], "need": "question:00000000-0000-0000-0000-000000000001:2026-12-01T10:00:00Z",
+                   "ask": "Which one?"}, "agent:a")["step"]
+        conn.executemany(
+            "INSERT INTO messages (author, item_id, session_id, step_id, text, state, created_at, sent_at, hands_off)"
+            " VALUES (?, ?, 'first', ?, 'Hello', 'sent', ?, ?, ?)",
+            [("user", item["id"], None, "2026-12-01T09:00:00Z", "2026-12-01T09:00:00Z", 0),
+             ("user", item["id"], step["id"], "2026-12-01T09:30:00Z", "2026-12-01T09:30:00Z", 0),
+             ("cockpit", item["id"], step["id"], "2026-12-01T09:40:00Z", "2026-12-01T09:40:00Z", 1),
+             ("user", None, question["id"], "2026-12-01T11:00:00Z", "2026-12-01T11:00:00Z", 0)],
+        )
+        conn.execute("INSERT INTO events (kind, at, actor, item_id, step_id, data) VALUES ('step.ran',"
+                     " '2026-12-01T09:40:00Z', 'user', ?, ?, '{}')", (item["id"], step["id"]))
+        queries = []
+        conn.set_trace_callback(queries.append)
+        try:
+            store.item_by_ref(conn, str(item["id"]))
+            store.wake_waits_for_place(conn, item["id"])
+            history.item_history(conn, item["id"], datetime(2026, 12, 1, 12, tzinfo=UTC), set())
+            questions._spoken_on(conn, question)
+            store._round_starts(conn, [step["id"], question["id"]])
+            store.refuse_unexplained_rewrite(conn, {"item_id": item["id"], "need": "review", "ask": "Approve now?"},
+                                             "agent:a")
+        finally:
+            conn.set_trace_callback(None)
+        for marker in ("SELECT id, step_id, step_ask, text, created_at FROM messages",  # store.item_by_ref
+                       "AND capacity_since IS NOT NULL",  # store.wake_waits_for_place
+                       "SELECT * FROM messages WHERE author = 'user' AND state IN",  # history's actions
+                       "AND hands_off = 1 AND created_at <=",  # history's pressed session
+                       "FROM messages WHERE author != 'user'",  # history's other messages
+                       "(author = 'user' OR hands_off = 1)",  # questions' spoken on
+                       "JOIN step_versions",  # store._round_starts
+                       "SELECT MAX(at) FROM"):  # store.refuse_unexplained_rewrite
+            query = next(query for query in queries if marker in query)
+            plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
+            assert any("messages_item" in line or "messages_step" in line for line in plan), (marker, plan)
+            assert not any(line.startswith("SCAN messages") or "messages_author_created" in line for line in plan), (
+                marker, plan)
     finally:
         conn.close()
 
@@ -1393,3 +1443,20 @@ def test_the_running_app_keeps_the_write_ahead_log_between_requests(world) -> No
         conn.close()
         assert log.exists()
     assert not log.exists()
+
+
+def test_an_item_merged_twice_names_the_last_task_after_the_upgrade(tmp_path: Path) -> None:
+    conn = database_at(tmp_path / "cockpit.db", 143)
+    try:
+        at = "2026-12-01T13:00:00Z"
+        for item_id, merged_into in ((1, None), (2, 1), (3, 2), (4, 3), (5, 2), (6, None), (7, 6)):
+            conn.execute(
+                "INSERT INTO items (id, key, title, sessions, created_at, updated_at, updated_by, user_fields, archived,"
+                " merged_into) VALUES (?, ?, 'T', '[]', ?, ?, 'user', '[]', ?, ?)",
+                (item_id, f"note:{item_id}", at, at, int(merged_into is not None), merged_into),
+            )
+        db.migrate(conn)
+        merged = dict(conn.execute("SELECT id, merged_into FROM items").fetchall())
+        assert merged == {1: None, 2: 1, 3: 1, 4: 1, 5: 1, 6: None, 7: 6}
+    finally:
+        conn.close()

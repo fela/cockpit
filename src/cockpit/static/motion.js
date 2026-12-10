@@ -36,6 +36,15 @@
   const KEY_QUIET_MS = 2000;
   // More moves than this in one redraw: the redraw shows at once.
   const MOVE_LIMIT = 80;
+  // When the sidebar's picked task leaves its group and the task below it takes the pick (SPEC UI-96): the task
+  // flies off to its new group's heading over PICK_FLY_MS; the pick holds its place until PICK_HOLD_MS, steps down
+  // onto the next task over PICK_STEP_MS, and from PICK_CLIMB_AT climbs back up with the rows over PICK_CLIMB_MS.
+  const EASE_IN_OUT = "cubic-bezier(0.5, 0, 0.2, 1)";
+  const PICK_FLY_MS = 420;
+  const PICK_HOLD_MS = 440;
+  const PICK_STEP_MS = 220;
+  const PICK_CLIMB_AT = 700;
+  const PICK_CLIMB_MS = 300;
 
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
   const reduced = () => reducedMotion.matches;
@@ -268,6 +277,8 @@
   // After a click the pointer rests where it pressed, and a redraw may put a new
   // tipped element under it. Tooltips wait until the pointer moves again.
   let pressedPoint = null;
+  // The sidebar's pick stepping down onto the next task (stepPick), while its bar moves.
+  let steppingPick = null;
   const stillPressed = (event) => pressedPoint !== null
     && Math.hypot(event.clientX - pressedPoint.x, event.clientY - pressedPoint.y) <= POINTER_SLOP;
 
@@ -767,7 +778,19 @@
       items.set(key, item);
     }
     for (const key of twice) items.delete(key);
-    return { frames, frameKeys, items };
+    return { frames, frameKeys, items, picked: measure ? pickedRow() : null };
+  }
+
+  const sidebarGroupOf = (row) => row.closest(".sidebar-group")?.firstElementChild.dataset.glide;
+
+  // The sidebar's picked task and the task right below it, which takes the pick when the picked one leaves its group.
+  function pickedRow() {
+    const row = document.querySelector("#sidebar .sidebar-groups li:is(.sel, .motion-picking)[data-item]");
+    if (!row) return null;
+    let next = row.nextElementSibling;
+    while (next && next.classList.contains("motion-ghost")) next = next.nextElementSibling;
+    if (!next || !next.matches("li[data-item]")) return null;
+    return { id: row.dataset.item, from: keyOf(row), to: keyOf(next), group: sidebarGroupOf(row) };
   }
 
   function measureAfter(after) {
@@ -1078,12 +1101,142 @@
     for (const [key, frame] of snap.frames) if (frame.el.closest("#next")) snap.frames.delete(key);
   }
 
+  // The sidebar's picked task went to another group (Busy after a Send, Waiting after a snooze) and the task that
+  // was right below it took the pick.
+  function pickStep(before, after) {
+    const picked = before.picked;
+    if (!picked) return null;
+    const was = before.items.get(picked.from);
+    const next = before.items.get(picked.to);
+    const nextNow = after.items.get(picked.to);
+    const row = document.querySelector(`#sidebar li[data-item="${CSS.escape(picked.id)}"]`);
+    if (!was || !next || !nextNow || !row || !nearScreen(was.rect)) return null;
+    if (row.classList.contains("sel") || !nextNow.el.classList.contains("sel")) return null;
+    const group = sidebarGroupOf(row);
+    if (!group || group === picked.group || sidebarGroupOf(nextNow.el) !== picked.group) return null;
+    const frameWas = before.frames.get(was.frame);
+    const frame = after.frames.get(was.frame);
+    if (!frame || !frameWas || !frame.el.matches(ACROSS) || nextNow.frame !== was.frame) return null;
+    const heading = (snap) => [...snap.items.values()].find((item) => item.el.dataset.glide === group);
+    return { key: picked.from, was, next, nextNow, row, frame, frameWas, group, heading: heading(before) || heading(after) };
+  }
+
+  // The pick stays behind as a bar of its own while a copy of the task lifts off and flies to its new group's
+  // heading; the bar then steps down onto the next task, which lights up under it, and climbs with it into the
+  // emptied slot as the rows close up (`climb`, which play gives the sidebar's rows and height).
+  function stepPick(pick, before, climb) {
+    if (steppingPick) endPick();
+    const { was, next, nextNow, row, frame, frameWas } = pick;
+    const host = frame.el;
+    host.classList.add("motion-frame");
+    const place = (box, rect, z) => {
+      box.classList.add("motion-ghost", "motion-leaving");
+      box.setAttribute("aria-hidden", "true");
+      box.inert = true;
+      Object.assign(box.style, {
+        position: "absolute", left: "0px", top: "0px", margin: "0", zIndex: z,
+        width: `${rect.width}px`, height: `${rect.height}px`,
+      });
+      host.append(box);
+      const at = box.getBoundingClientRect();
+      const frameAt = host.getBoundingClientRect();
+      box.style.left = `${rect.left - frameWas.rect.left - (at.left - frameAt.left)}px`;
+      box.style.top = `${rect.top - frameWas.rect.top - (at.top - frameAt.top)}px`;
+    };
+
+    const bar = document.createElement("div");
+    bar.className = "motion-pick-bar";
+    place(bar, was.rect, "0");
+    const total = PICK_CLIMB_AT + PICK_CLIMB_MS;
+    const down = next.rect.top - was.rect.top;
+    const end = nextNow.rect.top - frame.rect.top - (was.rect.top - frameWas.rect.top);
+    const slide = track(bar, "leave", [
+      { translate: "0 0", height: `${was.rect.height}px` },
+      { translate: "0 0", height: `${was.rect.height}px`, offset: PICK_HOLD_MS / total, easing: EASE_OUT },
+      { translate: `0 ${down}px`, height: `${next.rect.height}px`, offset: (PICK_HOLD_MS + PICK_STEP_MS) / total },
+      { translate: `0 ${down}px`, height: `${next.rect.height}px`, offset: PICK_CLIMB_AT / total, easing: EASE_IN_OUT },
+      { translate: `0 ${end}px`, height: `${nextNow.rect.height}px` },
+    ], { duration: total, fill: "forwards" }, {});
+    slide.finished.catch(() => {}).then(() => bar.remove());
+
+    const ghost = was.parent.cloneNode(false);
+    strip(ghost);
+    Object.assign(ghost.style, { padding: "0", border: "0", transformOrigin: "left center" });
+    const copy = was.el.cloneNode(true);
+    quiet(copy);
+    copy.classList.remove("sel");
+    copy.style.margin = "0";
+    ghost.append(copy);
+    ghost.classList.add("motion-pick-ghost");
+    place(ghost, was.rect, "3");
+    const heading = pick.heading && (pick.heading.rect || pick.heading.el.getBoundingClientRect());
+    const dy = heading ? heading.top + heading.height / 2 - (was.rect.top + was.rect.height / 2) : -was.rect.height;
+    const fly = track(ghost, "leave", [
+      { transform: "translate(0, 0) scale(1)", opacity: 1, boxShadow: "none" },
+      { transform: "translate(4px, -3px) scale(1.03)", opacity: 1, boxShadow: "var(--shadow-float)", offset: 0.25 },
+      { transform: `translate(40px, ${dy}px) scale(0.55)`, opacity: 1, offset: 0.88 },
+      { transform: `translate(40px, ${dy}px) scale(0.5)`, opacity: 0 },
+    ], { duration: PICK_FLY_MS, easing: EASE_IN_OUT, fill: "forwards" }, {});
+    fly.finished.catch(() => {}).then(() => ghost.remove());
+    const side = copy.querySelector(".side-row");
+    if (side) {
+      track(side, "leave", [
+        { color: "var(--picked-text)", background: "transparent" },
+        { color: "var(--text)", background: pick.group === "sidebar busy" ? "var(--working-bg)" : "var(--bg)" },
+      ], { duration: PRESS_MS, easing: EASE_OUT, fill: "forwards" }, {});
+    }
+    holdClass(host, "motion-frame", [slide, fly]);
+
+    // The next task gives up its own pick colour while the bar shows through it, and takes the pick's words as the
+    // bar reaches it.
+    const lightUp = new Animation(new KeyframeEffect(null, null, { duration: PICK_HOLD_MS + PICK_STEP_MS * 0.35 }), document.timeline);
+    lightUp.play();
+    steppingPick = { id: nextNow.el.dataset.item, slide, lightUp, lit: false, row: null };
+    const current = steppingPick;
+    holdPick(nextNow.el);
+    const light = () => {
+      current.lit = true;
+      if (current.row?.isConnected) current.row.classList.add("sel");
+    };
+    lightUp.finished.then(light, light);
+    slide.finished.catch(light).then(() => { if (steppingPick === current) steppingPick = null; });
+
+    // The task's own row, in an open group, shows there as the rows close up.
+    row.classList.add("changed");
+    return [slide, fly, track(row, "enter", [{ opacity: 0 }, { opacity: 1 }], climb, {})];
+  }
+
+  // A redraw while the bar is still moving draws the next task's row anew; the new row lets the bar show through too.
+  function holdPick(row) {
+    steppingPick.row = row;
+    holdClass(row, "motion-picking", [steppingPick.slide]);
+    if (!steppingPick.lit) row.classList.remove("sel");
+  }
+
+  // The pick went elsewhere before the bar landed: the bar goes, and the row it was heading for stays as drawn.
+  function endPick() {
+    const current = steppingPick;
+    steppingPick = null;
+    current.row = null;
+    current.lightUp.cancel();
+    current.slide.cancel();
+  }
+
   function play(before, carried, ghosts, covered, sidebarHeld) {
     const motion = !reduced();
     const after = snapshot(false);
     if (covered) { uncover(before); uncover(after); }
     const started = [];
     adoptStandIns(before, after, carried);
+    const pick = motion && !sidebarHeld ? pickStep(before, after) : null;
+    if (!pick && steppingPick) {
+      const row = document.querySelector(`#sidebar .sidebar-groups li.side-item:is(.sel, .motion-picking)[data-item="${CSS.escape(steppingPick.id)}"]`);
+      if (!row) endPick();
+      else if (row !== steppingPick.row) holdPick(row);
+    }
+    // Under a pick that steps down, the sidebar's rows and height wait for the pick to land, then climb.
+    const climbing = (el) => pick !== null && el.matches(ACROSS);
+    const climb = { duration: PICK_CLIMB_MS, delay: PICK_CLIMB_AT, easing: EASE_IN_OUT, fill: "backwards" };
 
     // Copies of removed elements that the draw took off the page go back into their
     // frame, and spots back to their place; one whose place is gone goes.
@@ -1144,7 +1297,7 @@
         if (!nearScreen(was ? was.rect : rect) && !nearScreen(rect)) continue;
         const old = carried.frames.get(key);
         let animation;
-        if (old && Math.abs(old.data.to - height) < 1) {
+        if (old && Math.abs(old.data.to - height) < 1 && !climbing(frame.el)) {
           animation = resume(frame.el, old);
         } else {
           const gap = gapAfter(frame.el);
@@ -1161,7 +1314,7 @@
             to.marginTop = style.marginTop;
             to.marginBottom = style.marginBottom;
           }
-          animation = track(frame.el, "frame", [from, to], { duration: MOVE_MS, easing: EASE_OUT }, { to: height });
+          animation = track(frame.el, "frame", [from, to], climbing(frame.el) ? climb : { duration: MOVE_MS, easing: EASE_OUT }, { to: height });
         }
         holdClass(frame.el, "motion-frame", [animation]);
         started.push(animation);
@@ -1211,6 +1364,7 @@
     const moves = [];
     const swaps = [];
     for (const key of keptKeys) {
+      if (pick && key === pick.key) continue;
       const was = before.items.get(key);
       const now = after.items.get(key);
       const near = nearScreen(was.rect) || nearScreen(now.rect);
@@ -1238,7 +1392,7 @@
       const same = sliding && Math.abs(sliding.data.x - x) < 1 && Math.abs(sliding.data.y - y) < 1;
       // A row that lands in another group of the sidebar lights up there, as a change a poll brought does.
       const crossed = nowFrame.el.matches(ACROSS) && was.el.closest("details")?.className !== now.el.closest("details")?.className;
-      moves.push({ el: now.el, dx, dy, x, y, sliding: same ? sliding : null, acted: Boolean(acted && was.el.contains(acted)), crossed });
+      moves.push({ el: now.el, dx, dy, x, y, sliding: same ? sliding : null, acted: Boolean(acted && was.el.contains(acted)), crossed, climbing: climbing(nowFrame.el) });
     }
     if (moves.length > MOVE_LIMIT) {
       for (const animation of started) animation.cancel();
@@ -1246,10 +1400,10 @@
     }
     if (motion) {
       for (const move of moves) {
-        const animation = move.sliding
+        const animation = move.sliding && !move.climbing
           ? resume(move.el, move.sliding)
           : track(move.el, "move", [{ translate: `${move.dx}px ${move.dy}px` }, { translate: "0 0" }],
-            { duration: MOVE_MS, easing: EASE_OUT }, { x: move.x, y: move.y });
+            move.climbing ? climb : { duration: MOVE_MS, easing: EASE_OUT }, { x: move.x, y: move.y });
         holdClass(move.el, "motion-moving", [animation]);
         if (move.acted) holdClass(move.el, "motion-acted", [animation]);
         if (move.crossed) move.el.classList.add("changed");
@@ -1271,7 +1425,9 @@
     const added = [...after.items.keys()].filter((key) => !before.items.has(key));
     let left = 0;
     for (const [was] of swaps) { const fade = leave(was, before, after, spots); if (fade) { started.push(fade); left += 1; } }
+    if (pick) started.push(...stepPick(pick, before, climb));
     for (const key of removed) {
+      if (pick && key === pick.key) continue;
       const was = before.items.get(key);
       if (!nearScreen(was.rect)) continue;
       const fade = leave(was, before, after, spots);

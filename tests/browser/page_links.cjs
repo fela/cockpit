@@ -9,7 +9,6 @@ const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -19,7 +18,7 @@ const SESSION_B = "22222222-2222-4222-8222-222222222222";
 const AGENT = { authorization: `Bearer ${"t".repeat(40)}`, "x-cockpit-as": "links-test", "content-type": "application/json" };
 const GITHUB = "https://github.com/example-org/app/pull/10";
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -72,7 +71,8 @@ async function main() {
       page.on("pageerror", (error) => errors.push(error.message));
       await page.goto(`${info.origin}/`);
       const card = (id) => page.locator(`#next [data-step="${id}"]`).first();
-      await card(steps.next).waitFor();
+      // The narrower width left the user on the queued step, which a fresh load puts first (VIEW-36).
+      await page.locator(`#next :is([data-step="${steps.next}"], [data-step="${steps.queued}"])`).first().waitFor();
       for (const name of ["next", "queued"]) {
         // The card shows one step; the list on the left picks each in turn.
         await page.waitForFunction((id) => showInSidebar(id), items[name]);

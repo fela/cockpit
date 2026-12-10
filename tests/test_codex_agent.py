@@ -9,12 +9,13 @@ import sqlite3
 import sys
 import threading
 import time
+from contextlib import closing
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 
-from cockpit import codex_agent, config, db, delivery, offload, parts, sweeper
+from cockpit import codex_agent, config, db, delivery, offload, parts, questions, sweeper
 from cockpit.codex_agent import AppServer, CodexAgent, CodexError, ProviderSessions
 from tests.conftest import SESSION_B
 
@@ -526,6 +527,19 @@ def test_disabling_codex_does_not_reroute_its_thread_to_claude(world, agent):
     assert world.runner.calls == []
 
 
+def test_a_question_before_the_last_codex_message_keeps_its_options_on_the_card(world, agent):
+    agent.start(world.checkout, "Export", "Give me the choices", "gpt-6.2-sol", "high", "standard")
+    agent.event({"method": "item/completed", "params": {"threadId": SESSION_B,
+                 "item": {"id": "question", "type": "agentMessage", "text": "Which export format?"}}})
+    finish(agent, "- CSV\n- JSON")
+
+    with closing(db.connect(world.db_path)) as conn:
+        questions.sync(conn, agent.sessions(), datetime.now(UTC))
+        card = conn.execute("SELECT body FROM steps WHERE need LIKE ?", (f"question:{SESSION_B}:%",)).fetchone()
+    assert card is not None
+    assert card["body"] == "> Which export format?\n>\n> - CSV\n> - JSON"
+
+
 def test_the_session_view_shows_a_codex_threads_conversation(world, agent, monkeypatch):
     # the sidebar's session view read only Claude transcripts, so a Codex session showed no conversation.
     agent.start(world.checkout, "test", "hello", "gpt-6.2-sol", "high", "standard")
@@ -934,6 +948,32 @@ for line in sys.stdin:
     assert not rpc.outdated()
 
 
+def test_an_app_server_that_has_not_started_asks_codex_its_version_only_to_start(tmp_path, monkeypatch):
+    asked = []
+
+    def version(command):
+        asked.append(command)
+        return "0.165.0"
+
+    monkeypatch.setattr(codex_agent, "installed_version", version)
+    script = tmp_path / "codex"
+    script.write_text(f"#!{sys.executable}\n" + '''import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" in msg:
+        print(json.dumps({"id": msg["id"], "result": {}}), flush=True)
+''')
+    script.chmod(0o700)
+    rpc = AppServer(str(script), lambda event: None)
+    try:
+        assert not rpc.outdated()
+        assert asked == []
+        rpc.request("ping", {})
+        assert len(asked) == 1
+    finally:
+        rpc.close()
+
+
 def test_a_codex_whose_version_hangs_or_is_a_prerelease_is_no_new_version(tmp_path, monkeypatch, caplog):
     script = tmp_path / "codex"
     script.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
@@ -1014,6 +1054,36 @@ def test_output_after_a_retry_notice_keeps_the_turn(world, agent, monkeypatch):
     assert "turn/interrupt" not in [method for method, _ in agent.rpc.calls]
     finish(agent)
     assert agent.lookup(SESSION_B).state == "done"
+
+
+def test_only_text_from_the_retrying_turn_clears_the_retry_timer(world, agent, monkeypatch):
+    monkeypatch.setattr(codex_agent.threading, "Timer", timers := Timers())
+    agent.start(world.checkout, "test", "hello", "gpt-6.2-sol", "high", "standard")
+    for turn_id, text in [("old-turn", "old text"), ("turn1", "")]:
+        agent.event(RETRY_429)
+        agent.event({"method": "item/agentMessage/delta", "params": {"threadId": SESSION_B,
+                     "turnId": turn_id, "delta": text}})
+        assert SESSION_B in agent._retrying
+    agent.event({"method": "item/agentMessage/delta", "params": {"threadId": SESSION_B,
+                 "turnId": "turn1", "delta": "Working again"}})
+    timers.fire()
+    assert agent.lookup(SESSION_B).working_now
+    assert "turn/interrupt" not in [method for method, _ in agent.rpc.calls]
+
+
+def test_cockpit_routes_a_completion_without_a_thread_by_its_turn_id(world, agent, caplog):
+    agent.start(world.checkout, "test", "hello", "gpt-6.2-sol", "high", "standard")
+    agent.event({"method": "turn/started", "params": {"threadId": "second-thread", "turn": {"id": "second-turn"}}})
+    agent.event({"method": "turn/completed", "params": {"turn": {"status": "completed"}}})
+    assert "without a thread ID or a unique active turn ID" in caplog.text
+    assert set(agent._active) == {SESSION_B, "second-thread"}
+    agent.event({"method": "turn/completed", "params": {"turn": {"id": "turn1", "status": "completed"}}})
+    assert agent.lookup(SESSION_B).state == "done"
+    assert set(agent._active) == {"second-thread"}
+    agent.event({"method": "turn/started", "params": {"threadId": SESSION_B, "turn": {"id": "next-turn"}}})
+    agent.event({"method": "turn/completed", "params": {"threadId": SESSION_B,
+                 "turn": {"id": "turn1", "status": "completed"}}})
+    assert agent.lookup(SESSION_B).working_now
 
 
 def test_a_stalled_turn_holds_the_thread_until_codex_ends_it(world, agent, monkeypatch):

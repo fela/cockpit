@@ -110,4 +110,38 @@ const synced = () => JSON.parse(storage.get("cockpit.drafts-synced"));
   assert.equal(away.failures[0].status, 502, String(away.errors[0]));
   assert.equal(synced().unanswered.length, 1, "The push goes again after the next state");
   console.log("pass: a push that meets Cockpit restarting carries the proxy's status for the restart filter");
+
+  // A stale warning box whose key is longer than Cockpit takes (drafts.KEY_CHARS) stays in this browser, reported
+  // once, so the other boxes still sync instead of their batch being refused whole on every state.
+  storage.clear();
+  const longBox = `msg:warning:${"w".repeat(2001)}`;
+  const stale = makeTab([answer(replacement, 1), answer("", 2)]);
+  stale.sync.take({ at: 0, entries: {} }, Date.now());
+  storage.set("drafts", JSON.stringify([[longBox, "Old snooze words"], ["msg:step:1", JSON.parse(replacement)]]));
+  stale.sync.changed();
+  await stale.runTimer(800);
+  assert.deepEqual(stale.requests.map((one) => one.changes), [[{ key: entry, value: replacement, base: 0 }]]);
+  assert.equal(stale.errors.length, 1);
+  assert.match(stale.errors[0], /^A drafts entry: its key has 2020 characters, more than Cockpit keeps/);
+  assert.ok(!stale.errors[0].includes("msg:warning"), "The log leaves out the key, which can hold a task's title");
+  storage.set("drafts", JSON.stringify([[longBox, "Old snooze words"]]));
+  stale.sync.changed();
+  await stale.runTimer(800);
+  assert.deepEqual(stale.requests[1].changes, [{ key: entry, value: "", base: 1 }]);
+  assert.equal(stale.errors.length, 1, "The long key is reported once");
+  console.log("pass: an entry whose key is too long for Cockpit stays here and leaves the others to sync");
+
+  // Cockpit counts code points: a key of 2,019 with an emoji is within its limit, though 2,020 UTF-16 units long.
+  storage.clear();
+  const emojiBox = `msg:warning:😀${"w".repeat(1999)}`;
+  const emojiEntry = `drafts/${emojiBox}`;
+  assert.equal([...emojiEntry].length, 2019);
+  const emoji = makeTab([Response.json({ entries: { [emojiEntry]: [replacement, 1] }, taken: [emojiEntry], at: 1 })]);
+  emoji.sync.take({ at: 0, entries: {} }, Date.now());
+  storage.set("drafts", JSON.stringify([[emojiBox, JSON.parse(replacement)]]));
+  emoji.sync.changed();
+  await emoji.runTimer(800);
+  assert.deepEqual(emoji.requests.map((one) => one.changes), [[{ key: emojiEntry, value: replacement, base: 0 }]]);
+  assert.deepEqual(emoji.errors, []);
+  console.log("pass: a key at Cockpit's limit in code points, with an emoji, still syncs");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

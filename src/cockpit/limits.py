@@ -208,7 +208,7 @@ def unreached(conn: sqlite3.Connection, session: Session, stopped_at: datetime) 
         return False
     reached = conn.execute(
         "SELECT 1 FROM messages WHERE session_id = ? AND created_at > ?"
-        " AND NOT (quota_recovery_stop IS NOT NULL AND dismissed_at IS NOT NULL AND detail LIKE 'Not sent:%')",
+        " AND NOT (dismissed_at IS NOT NULL AND detail LIKE 'Not sent:%')",
         (session.session_id, stopped_at.strftime("%Y-%m-%dT%H:%M:%SZ")),
     ).fetchone()
     return reached is None and not ended_on_purpose(conn, session.session_id, stopped_at)

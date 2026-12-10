@@ -354,12 +354,20 @@ def test_a_finish_is_refused_when_the_step_goes_elsewhere_while_it_is_handled(wo
 
 @pytest.mark.parametrize(
     ("case", "looks_up"),
-    [("running", False), ("stopped", True), ("a listing failed", True), ("process ended", True)],
+    [
+        ("running", False),
+        ("stopped", False),
+        ("stopped, messaged before the listing", False),
+        ("stopped, messaged since the listing", True),
+        ("stopped, a message on its way", True),
+        ("a listing failed", True),
+        ("process ended", True),
+    ],
 )
 def test_task_done_takes_the_session_from_the_last_listing_unless_it_may_be_wrong(
     world: World, monkeypatch, case: str, looks_up: bool
 ) -> None:
-    session = replace(live("done", "idle"), pid=None if case == "stopped" else os.getpid())
+    session = replace(live("done", "idle"), pid=None if case.startswith("stopped") else os.getpid())
     world.cache.sessions = [session]
     looked_up: list[str] = []
     lookup = world.deliverer.lookup
@@ -374,6 +382,16 @@ def test_task_done_takes_the_session_from_the_last_listing_unless_it_may_be_wron
             raise ProcessLookupError(pid)
 
         monkeypatch.setattr(app_module.os, "kill", ended)
+    # Delivering a message resumes a stopped session, so a listing from before it may be wrong.
+    messages = {
+        "stopped, messaged before the listing": ("sent", "2000-01-01T00:00:00Z"),
+        "stopped, messaged since the listing": ("sent", "2999-01-01T00:00:00Z"),
+        "stopped, a message on its way": ("sending", None),
+    }
+    if case in messages:
+        state, sent_at = messages[case]
+        run_sql(world, "INSERT INTO messages (author, session_id, text, state, created_at, sent_at)"
+                " VALUES ('user', ?, 'Go on', ?, '2000-01-01T00:00:00Z', ?)", (SESSION_A, state, sent_at))
     item_id = _item(world)
     step = _step(world, "complete", [])
     finished = _finish(world, item_id, step["id"], "complete", None, "")
@@ -382,7 +400,7 @@ def test_task_done_takes_the_session_from_the_last_listing_unless_it_may_be_wron
     if case == "running":
         # A running session is told it is archived; one listed stopped is archived without a wake (SPEC SESSION-28).
         assert "Cockpit stops and archives this session" in finished.json()["send"]["text"]
-    if case == "stopped":
+    if case.startswith("stopped"):
         assert finished.json()["send"] is None
 
 

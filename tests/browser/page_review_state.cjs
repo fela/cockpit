@@ -23,7 +23,8 @@ function world(extra) {
   const storage = new Map();
   const context = vm.createContext({
     console, setTimeout, clearTimeout, setInterval: () => 1, clearInterval: noop, URLSearchParams, CustomEvent, performance,
-    holding: new Set(), TRY_MS: 30000, errors: [],
+    holding: new Set(), heldUp: new Set(), markUnsent: noop, SLOW_MS: 15000, crypto, navigator: { userAgent: "state check" },
+    TRY_MS: 30000, errors: [],
     ui: { busy: new Set(), finishing: new Set(), removedByUser: new Map(), tookAway: new Map(), leftAt: new Map(), state: {},
       snoozing: new Map(), inFlight: new Map(), closesSkip: new Map(), sendCount: 0 },
     refresh: async () => {}, render: noop, toast: noop, logError: noop,

@@ -47,6 +47,8 @@ def test_manifest_is_served_to_a_browser_without_the_cookie(anonymous: TestClien
     assert response.headers["cache-control"] == "no-cache"
     manifest = response.json()
     assert manifest["display"] == "standalone"
+    # The installed window runs up to its top edge (UI-79).
+    assert manifest["display_override"] == ["window-controls-overlay"]
     assert manifest["start_url"] == "/"
     assert manifest["scope"] == "/"
     assert manifest["id"] == "/"

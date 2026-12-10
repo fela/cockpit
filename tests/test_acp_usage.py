@@ -67,12 +67,20 @@ def test_a_gemini_turn_keeps_its_tokens_on_the_sessions_model(agents, tmp_path: 
     gemini = agents("gemini")
     sid = start(gemini, tmp_path, "Say hello [[USAGE]]", "default")
     wait_until(lambda: idle(gemini, sid))
-    assert used(db_path) == [{"session_id": sid, "provider": "gemini", "model": "default",
+    # Left on "default", the turn counts on the model Antigravity's session/new answer said it chose.
+    assert used(db_path) == [{"session_id": sid, "provider": "gemini", "model": "gemini-3-flash",
                               "fresh": 200, "cached": 1000, "output": 30, "reasoning": 12}]
     # A turn whose answer reports no use adds nothing.
     gemini.send(sid, "Say hello again", restart=False)
     wait_until(lambda: idle(gemini, sid))
     assert len(used(db_path)) == 1
+
+
+def test_a_gemini_turn_on_a_chosen_model_counts_on_that_model(agents, tmp_path: Path, db_path: Path) -> None:
+    gemini = agents("gemini")
+    sid = start(gemini, tmp_path, "Say hello [[USAGE]]", "gemini-4-neon")
+    wait_until(lambda: idle(gemini, sid))
+    assert [row["model"] for row in used(db_path)] == ["gemini-4-neon"]
 
 
 def test_grok_signs_in_before_its_session_and_keeps_its_tokens(agents, tmp_path: Path, db_path: Path,

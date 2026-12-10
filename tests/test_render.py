@@ -236,6 +236,15 @@ def test_a_summary_and_a_short_line_link_their_mentions() -> None:
     assert 'class="item-ref"' in markdown_inline_html("answered on to-do 20; close", REFS)
 
 
+@pytest.mark.parametrize(
+    ("mention", "links"),
+    [("Item 10", 1), ("ITEMS 10 and 20", 2), ("STEP 1000", 1), ("İtem 10", 1), ("To-do 20", 1), ("todo-20", 1)],
+)
+def test_a_mention_links_in_any_letter_case(mention, links) -> None:
+    """The mention scan only tries positions that start with i, t or s, matched without case like the rest of it."""
+    assert mentions_html(f"see {mention} now", REFS).count("item-ref") == links
+
+
 def test_a_mention_is_one_whole_number_and_lists_follow_a_plural() -> None:
     """A number with a decimal or thousands mark names no item, and only "items", "to-dos" or "steps" start a list, so
     "item 10 and 20 errors" links 10 alone; a number too long for an id stays text."""

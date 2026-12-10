@@ -86,6 +86,18 @@ def test_an_agent_cannot_yield_a_step_the_user_opened(world: World) -> None:
     assert opened["id"] in queue_ids(world)[0]
 
 
+def test_an_agent_cannot_yield_a_step_holding_an_unsent_draft(world: World) -> None:
+    for n in range(3):
+        put_card(world, f"n{n}", ask=f"Step {n}", score=70 - n)
+    drafted = put_card(world, "weak", ask="Weak step", score=40)["step"]
+    draft = {"id": "draft-1", "follows": [], "changes": [{"key": f"drafts/msg:step:{drafted['id']}", "value": '"half a reply"', "base": 0}]}
+    assert world.client.post("/api/drafts", json=draft, headers=world.user()).status_code == 200
+    put_card(world, "strong", ask="Strong step", score=48)
+    yielded = agent_client(world).post(f"/api/steps/{drafted['id']}/yield", json={}, headers=world.agent())
+    assert yielded.status_code == 409 and "has not sent" in yielded.text
+    assert drafted["id"] in queue_ids(world)[0]
+
+
 def test_a_press_that_arrives_after_the_snooze_holds_nothing(world: World) -> None:
     steps = [put_card(world, f"n{n}", ask=f"Step {n}", score=70 - n)["step"] for n in range(4)]
     world.client.post(f"/api/steps/{steps[0]['id']}/snooze", json={"until": "2099-01-01T08:00:00Z"}, headers=world.user())

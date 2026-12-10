@@ -2617,6 +2617,9 @@ body.picking, body.picking * { cursor: crosshair; }
    stays in the frame, out of Cockpit's reach; while picking, the press reaches the part around either, and
    pick.js finds the control or the frame under it (SPEC FEEDBACK-7). */
 body.picking :disabled, body.picking iframe { pointer-events: none; }
+/* A bridged frame's parts (pick.js bridge): unseen stand-ins laid over the frame, one in each part's box. */
+.pick-mirror { position: absolute; pointer-events: none; overflow: clip; }
+.pick-standin { position: absolute; pointer-events: none; }
 /* The marks (pick.js mark): a box drawn over the page, so it shows on any part, even one that clips its own
    outline or sits under another. A thin box traces the part under the pointer and a full one stays on the picked
    part, each with a tag naming the place the feedback will give; the tag sits above the box, or just inside its
@@ -2931,8 +2934,8 @@ body.plain h1 { font-size: var(--fs-ask); margin-bottom: 8px; }
   padding: max(12vh, 56px) 16px 16px; background: oklch(0.14 0.012 258 / .5); overflow-y: auto;
 }
 .add-box[hidden] { display: none; }
-/* The page behind stays where it is while the dialog is open. */
-html:has(#add-box:not([hidden])) { overflow: hidden; }
+/* The page behind stays where it is while the panel stands over it. */
+html:has(body > #add-box:not([hidden])) { overflow: hidden; }
 .add-box { overscroll-behavior: contain; }
 /* With a part attached (pick.js dock), the page stays as bright as it was and the panel, the feedback box's
    width, stands beside the outlined part; a press beside the panel still closes it. The box then rises over the pick
@@ -3431,10 +3434,9 @@ details.menu[open] > .start-button > .icon-chevron { transform: rotate(180deg); 
 .offline-note[hidden] { display: none; }
 .offline-announcement { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .offline-note p { margin: 0; }
-.offline-note summary { cursor: pointer; padding: 8px 0; color: var(--accent-text); }
 .offline-refusal { margin: 8px 0; }
 .offline-refusal p { margin-bottom: 8px; }
 .offline-refusal .button + .button { margin-left: 8px; }
-@media (max-width: 640px) { .offline-note summary, .offline-refusal .button { min-height: 44px; } }
+@media (max-width: 640px) { .offline-refusal .button { min-height: 44px; } }
 body.offline-locked > :not(#offline-lock) { display: none !important; }
 #offline-lock { max-width: var(--measure); margin: 20vh auto; padding: 24px; }

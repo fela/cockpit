@@ -23,6 +23,8 @@ FAILURE_REASONS: list[tuple[re.Pattern[str], str]] = [
 
 def failure_reason(detail: str) -> str:
     detail = detail.strip()
+    if detail.startswith("Codex stopped while starting"):
+        return detail
     reason = next((words for pattern, words in FAILURE_REASONS if pattern.search(detail)), None)
     if reason is not None:
         return reason

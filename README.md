@@ -360,13 +360,14 @@ Browser checks and editor build instructions are in
 [tests/browser/README.md](tests/browser/README.md). The four board checks
 `stalled.cjs`, `messages_view.cjs`, `busy_waiting.cjs` and `waiting_parts.cjs`, as well
 as `keyboard.cjs` and `held_step.cjs`, start isolated servers and use synthetic data
-and fake sessions. They need `.venv`, Node 18+, Playwright, Chromium, and permission
-to open a loopback socket and launch a browser. Set `PLAYWRIGHT_MODULE` to your
-Playwright module path and optionally `BROWSER_EXECUTABLE` to an existing Chromium.
-For example, after installing Playwright as described in the browser README:
+and fake sessions. They need `.venv`, Node 20+, Playwright, Chromium, and permission
+to open a loopback socket and launch a browser. `scripts/install-playwright.sh` installs
+the pinned Playwright and its Chromium once per machine, where every check finds it; set
+`BROWSER_EXECUTABLE` to use an existing Chromium instead:
 
 ```bash
-PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/stalled.cjs
+scripts/install-playwright.sh
+node tests/browser/stalled.cjs
 ```
 
 The `*_state.cjs` checks run in Node with simulated browser state and need no

@@ -138,6 +138,13 @@ body[data-layout="sidebar"] .toast > span { flex: 1 1 auto; }
 /* Motion in the list (motion.js): a row that changes group glides there over the rows between, on the page's colour;
    what a poll changed lights up in the accent's tint; a group's count that changed turns amber for a moment. */
 .sidebar-list > li.motion-moving { background: var(--bg); }
+/* When the picked task leaves its group, the pick stays as a bar of its own and steps down onto the next task, whose
+   row lets the bar show through while it does (motion.js, SPEC UI-96). */
+.sidebar-groups > .motion-pick-bar { background: var(--picked-bg); }
+.sidebar-groups > .motion-pick-ghost { list-style: none; border-radius: 6px; }
+.sidebar-list > li.motion-picking { position: relative; z-index: 1; background: transparent; }
+body .sidebar-list > li.motion-picking > .side-row,
+body:not(.viewing-settings) .sidebar-list li.sel.motion-picking:not(.warn-row) > .side-row { background: transparent; animation: none; }
 .sidebar-list > li.changed::after { background: var(--accent-bg); }
 .sidebar-group > summary.changed .group-count { animation: count-flash 1400ms ease-out; }
 @keyframes count-flash { 0%, 40% { color: var(--accent-text); font-weight: 600; } }
@@ -390,6 +397,27 @@ body[data-layout="sidebar"] .next-card > .history { padding-bottom: 0; border-bo
 /* The session view: one session's conversation in place of the card; Priorities and inbox the same way. */
 /* The permission and dialog cards above stay: the session may wait on one of them. */
 body:is(.viewing-session, .viewing-settings) #next { display: none; }
+/* Add's page (CONTROL-8) takes the card's place, also over a conversation or the settings, which show again on Back.
+   The card's own rules show it with an id's weight, so the hiding is marked important. Its text box starts at a few
+   lines with its keys right below and grows with the text; once it is taller than the screen the keys stay at the
+   bottom as the reply box's do. */
+body.viewing-add .layout > .primary > :is(#next, #session-view, #settings-view) { display: none !important; }
+.primary > .add-box { position: static; z-index: auto; flex: 1 0 auto; flex-direction: column; align-items: stretch; padding: 0; background: none; overflow: visible; }
+.primary > .add-box[hidden] { display: none; }
+.primary > .add-box > .add-panel {
+  flex: 1 0 auto; display: flex; flex-direction: column; width: auto; padding: 0;
+  border-radius: 0; background: none; box-shadow: none;
+}
+.primary > .add-box > .add-panel > :not(.session-head) { margin-inline: 28px; }
+.primary > .add-box .session-head + * { margin-top: 20px; }
+.primary > .add-box .add-inner { flex-flow: column nowrap; align-items: stretch; }
+.primary > .add-box .add-inner textarea { flex: none; min-height: 120px; max-height: none; }
+/* A browser that cannot size a text box to its text (Safari before 26.2) gets a tall box, so a draft rarely scrolls inside it. */
+@supports not (field-sizing: content) { .primary > .add-box .add-inner textarea { min-height: 40vh; } }
+.primary > .add-box .add-inner > .thumbs { align-self: flex-start; }
+.primary > .add-box .add-foot { position: sticky; bottom: 0; z-index: 2; margin-top: 0; padding-block: 12px; background: var(--bg); }
+.add-page-head .settings-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.add-page-head .link-button { flex: none; font-size: var(--fs-meta); }
 /* Opening a session and going back (sidebar.js, slideView): the session's view comes in from the right while the
    card leaves to the left, and back the other way, in 240 ms. The rail stays still. */
 :root[data-slide] body:not(.viewing-session, .viewing-settings) #next, :root[data-slide] body.viewing-session #session-view, :root[data-slide] body.viewing-settings #settings-view { view-transition-name: main-panel; }
@@ -484,6 +512,7 @@ body[data-layout="sidebar"] .session-card > .session-log { flex: 1 0 auto; }
   .session-log { padding: 16px; }
   .session-head { padding: 10px 12px; }
   .settings-form { padding: 0 16px; }
+  .primary > .add-box > .add-panel > :not(.session-head) { margin-inline: 16px; }
   /* Phones zoom into a field with type under 16 px. */
   .settings-form :is(.goal-entry-text, .inbox-text, .inbox-point-text) { font-size: 16px; }
   .session-name { flex-wrap: wrap; row-gap: 0; }
@@ -506,10 +535,37 @@ body[data-layout="sidebar"] .session-card > .session-log { flex: 1 0 auto; }
     display: flex; align-items: center; gap: 6px; min-height: 48px; margin: 0 -16px; padding: 0 12px 0 4px;
     background: var(--bg); box-shadow: 0 1px 0 0 var(--line);
   }
+  /* The bar's small keys stand 44 px apart middle to middle, as Back and Forward do (center.css), so each tap lands on its own key. */
+  @media (pointer: coarse) { body[data-layout="sidebar"] .phone-bar { gap: 20px; } }
+  @media (max-width: 640px) { body[data-layout="sidebar"] .phone-bar { gap: 12px; } }
   /* A conversation keeps the bar, with Reload and Add; its own head stands under it. */
   body[data-layout="sidebar"] .session-head { top: 48px; }
-  .phone-items { display: flex; align-items: center; flex: 1 1 auto; min-width: 0; height: 40px; border-radius: var(--radius, 8px); }
-  .phone-back { height: 40px; padding: 0 10px 0 8px; gap: 6px; background: none; box-shadow: none; color: var(--text); font-weight: 600; }
+  .phone-lead { display: flex; align-items: center; flex: 1 1 auto; gap: inherit; min-width: 0; container: phone-lead / inline-size; }
+  .phone-items { display: flex; align-items: center; flex: 1 1 auto; min-width: 0; height: 40px; border-radius: var(--radius, 8px); container-type: inline-size; }
+  .phone-back { min-width: 0; height: 40px; padding: 0 10px 0 8px; gap: 6px; background: none; box-shadow: none; color: var(--text); font-weight: 600; }
+  /* The list's name shows whole or not at all (UI-24): where Reload, the warning key or an Undo leave too little room
+     for it beside its icon, count and Undo, the icon and count stand alone, instead of a stub such as "Y…". */
+  .phone-back > .label { overflow: hidden; text-overflow: ellipsis; }
+  @container (max-width: 159.98px) { .phone-back > .label { display: none; } }
+  @container (max-width: 255.98px) { .phone-items.holding > .phone-back > .label { display: none; } }
+  /* A count of 100 or more is wider, so the name makes way for it sooner. */
+  @container (max-width: 167.98px) { .phone-back:has(> .phone-count.wide) > .label { display: none; } }
+  @container (max-width: 263.98px) { .phone-items.holding > .phone-back:has(> .phone-count.wide) > .label { display: none; } }
+  /* Narrower still, the count makes way too, so the icon and the Undo are never cut; the link's label says the count. */
+  @container (max-width: 67.98px) { .phone-back { padding-right: 4px; } .phone-back > .phone-count { display: none; } }
+  @container (max-width: 75.98px) { .phone-back > .phone-count.wide { display: none; } }
+  @container (max-width: 160.98px) { .phone-items.holding > .phone-back { padding-right: 4px; } .phone-items.holding > .phone-back > .phone-count { display: none; } }
+  @container (max-width: 168.98px) { .phone-items.holding > .phone-back > .phone-count.wide { display: none; } }
+  /* An Undo lasts a few seconds and is what the user reaches for next, so while one is on offer Reload and the
+     warning key step aside where the bar would cut it, and come back when it ends. */
+  @media (max-width: 409.98px) { body[data-layout="sidebar"] .phone-bar:has(.phone-items.holding) > .phone-reload { display: none; } }
+  @media (max-width: 465.98px) { body[data-layout="sidebar"] .phone-bar:has(.phone-items.holding) > .offline-note-key { display: none; } }
+  /* The note of presses waiting to send (CODE-5) shares the room the bar's keys leave with Your items: where it
+     cannot stand whole beside the list's icon and count it reads "N waiting", narrower still it steps aside, and while
+     an Undo is on offer it steps aside where the Undo would not fit beside it; it comes back when there is room. */
+  @container phone-lead (max-width: 237.98px) { .phone-lead > #unsent > .unsent-rest { display: none; } }
+  @container phone-lead (max-width: 134.98px) { .phone-lead > #unsent { display: none; } }
+  @container phone-lead (max-width: 286.98px) { .phone-items.holding + #unsent { display: none; } }
   /* While an Add's, a close's or a hand-off's Undo is on offer, Your items lights up as a folded group's heading does
      (`.sidebar-group > summary.holding` below), in the close's plum for a close, and the Undo sits at its right. */
   .phone-items.holding {
@@ -533,9 +589,9 @@ body[data-layout="sidebar"] .session-card > .session-log { flex: 1 0 auto; }
   .phone-items.close > .busy-undo > .icon { color: var(--complete-text); }
   .phone-items.landing > .busy-undo { visibility: hidden; }
   @media (prefers-reduced-motion: reduce) { .phone-items.holding { animation: none; } }
-  .phone-back > .icon { width: 16px; height: 16px; }
+  .phone-back > .icon { flex: none; width: 16px; height: 16px; }
   .phone-count {
-    min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: var(--accent-bg); color: var(--accent-text);
+    flex: none; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: var(--accent-bg); color: var(--accent-text);
     font-size: var(--fs-meta); font-weight: 600; line-height: 20px; text-align: center; font-variant-numeric: tabular-nums;
   }
   .phone-count[hidden] { display: none; }

@@ -286,9 +286,9 @@ Close the session with `cockpit session close` only when its task is done and ev
 #### Work no one moves
 
 `cockpit sweep board` and `cockpit get` list open work no one has the next move on beyond untriaged to-dos, such as an agent's note left with no session, wait or step.
-Give each a next move in this run, as for an untriaged item: ask its session or start one in the project's checkout when agent work can move it.
+Give each a next move in this run, low-priority ones only while the queue is short, as for an untriaged item: ask its session or start one in the project's checkout when agent work can move it.
 Put the step only the user can take, or the finish step when the work is done.
-This work and stalled work fill the page's Stuck heading; an item still there after a sweep was missed.
+This work and stalled work fill the page's Stuck heading under Waiting, and its low-priority part fills the Later group; an item that stays under Stuck after it shows in these lists was missed.
 
 #### Waiting work and wake conditions
 

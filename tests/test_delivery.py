@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from cockpit import cli, config, db, delivery, sessions, store
+from cockpit import cli, config, db, delivery, sessions, store, wakes
 from cockpit.sessions import Session
 from tests.conftest import ORIGIN, SESSION_A, SESSION_B, World, make_session, write_prompt
 from tests.test_api import add_item, put_item, put_step, run_sql
@@ -1136,14 +1136,15 @@ def test_a_model_save_that_never_lands_is_an_error(monkeypatch, claude_accounts,
     ]
 
 
-def test_the_model_switch_hook_is_there_only_while_cockpit_switches(claude_accounts) -> None:
+def test_the_model_switch_hook_is_there_only_while_cockpit_switches(claude_accounts, monkeypatch) -> None:
+    monkeypatch.setattr(delivery.time, "time", lambda: 1000)
     personal, work = claude_accounts
     personal.folder.mkdir(parents=True)
     work.folder.mkdir(parents=True)
     path = personal.folder / "settings.json"
     theirs = {"PreModelSwitch": [{"hooks": [{"type": "command", "command": "their-hook"}]}], "Stop": []}
     path.write_text(json.dumps({"model": "opus", "hooks": theirs}))
-    ours = {"hooks": [{"type": "command", "command": f"cockpit allow-model-switch {SESSION_A} claude-haiku-5-5", "timeout": 30}]}
+    ours = {"hooks": [{"type": "command", "command": f"cockpit allow-model-switch {SESSION_A} claude-haiku-5-5 --expires-at 1120", "timeout": 30}]}
     with delivery.allowed_switch(path, SESSION_A, "claude-haiku-5-5"):
         assert json.loads(path.read_text())["hooks"]["PreModelSwitch"] == [*theirs["PreModelSwitch"], ours]
     assert json.loads(path.read_text()) == {"model": "opus", "hooks": theirs}
@@ -1199,10 +1200,171 @@ def test_item_routes_to_its_primary_session(world: World) -> None:
     item = agent.put(
         "/api/items", json={"key": "note:a", "title": "A", "sessions": [SESSION_B, SESSION_A]}, headers=world.agent()
     ).json()
-    world.deliverer.lookup = lambda session_id: None  # stop after resolution
-    sent = send(world, {"item_id": item["id"]})
-    assert sent["session_id"] == SESSION_B
-    assert sent["state"] == "failed"
+    response = world.client.post("/api/messages", json={"text": "Go with A", "target": {"item_id": item["id"]}},
+                                 headers=world.user())
+    assert response.status_code == 200, response.text
+    assert response.json()["session_id"] == SESSION_B
+
+
+def gone_session_step(world: World) -> tuple[dict, dict]:
+    """A task on SESSION_A with an open step, while SESSION_A is gone from this machine."""
+    agent = TestClient(world.client.app, base_url=ORIGIN)
+    assert agent.put("/api/projects", json={"name": "app"}, headers=world.agent()).status_code == 200
+    item = agent.put("/api/items", json={"key": "note:a", "title": "Fix the thing", "project": "app",
+                                         "sessions": [SESSION_A]}, headers=world.agent()).json()
+    step = agent.post("/api/steps", json={"item_key": "note:a", "need": "decide", "ask": "Pick A or B",
+                                          "body": "A is faster; B is safer.", "session_id": SESSION_A},
+                      headers=world.agent()).json()["step"]
+    assert step["session_id"] == SESSION_A
+    world.cache.sessions = []
+    return item, step
+
+
+def test_an_answer_to_a_gone_session_starts_a_new_session_that_takes_the_task_over(
+    world: World, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # SPEC MSG-20: an answer failed because its session was gone from this machine.
+    alone = send(world, {"session_id": "a0a0a007-0000-4000-8000-000000000007"})
+    assert alone["state"] == "failed"
+    assert alone["detail"] == "No Claude session a0a0a007-0000-4000-8000-000000000007 on this machine"
+    assert world.runner.calls == []
+
+    item, step = gone_session_step(world)
+    agent = TestClient(world.client.app, base_url=ORIGIN)
+    other = agent.put("/api/items", json={"key": "note:b", "title": "Tidy the docs", "project": "app",
+                                          "sessions": [SESSION_A]}, headers=world.agent()).json()
+    other_step = agent.post("/api/steps", json={"item_key": "note:b", "need": "decide", "ask": "Keep the FAQ?",
+                                                "session_id": SESSION_A}, headers=world.agent()).json()["step"]
+    with caplog.at_level(logging.WARNING, logger="cockpit.delivery"):
+        sent = send(world, {"step_id": step["id"]}, "Go with B")
+    assert sent["state"] == "sent" and sent["via"] == "new" and sent["session_id"] == SESSION_B
+    [(args, cwd)] = world.runner.calls
+    assert args[:2] == ["claude", "--bg"] and cwd == world.checkout
+    prompt = args[-1]
+    assert f"Cockpit context: this answers step {step['id']}." in prompt
+    assert "The step asked: Pick A or B" in prompt
+    assert "A is faster; B is safer." in prompt
+    assert "Go with B" in prompt
+    assert (f"The session that worked on this task before, Claude session {SESSION_A}, is gone from this machine."
+            " You are a new session and take the task over from it.") in prompt
+    assert (f"Its other open tasks move to you too: item {other['id']}, Tidy the docs (key note:b). Check each for work"
+            " that waits on you.") in prompt
+    assert [record.getMessage() for record in caplog.records if "is gone from this machine" in record.getMessage()] == [
+        f"message {sent['id']}: Claude session {SESSION_A} is gone from this machine; a new session in"
+        f" {world.checkout} takes item {item['id']} over"
+    ]
+    conn = db.connect(world.db_path)
+    try:
+        for each in (step, other_step):
+            assert conn.execute("SELECT session_id FROM steps WHERE id = ?", (each["id"],)).fetchone()[0] == SESSION_B
+        for each in (item, other):
+            assert store.get_item(conn, each["id"])["sessions"] == [SESSION_B, SESSION_A]
+    finally:
+        conn.close()
+
+    # A later message to the gone session goes to the new one.
+    stops_and_resumes(world, replace(make_session(SESSION_B, pid=None, cwd=str(world.checkout)), status="idle"),
+                      monkeypatch)
+    world.runner.output = f"backgrounded · {SESSION_B[:8]}\n"
+    later = send(world, {"session_id": SESSION_A}, "And add a test")
+    assert later["session_id"] == SESSION_B and later["state"] == "sent" and later["via"] == "resume"
+    # The new session took over the gone session's other task too.
+    world.cache.sessions = [replace(make_session(SESSION_B, pid=None, cwd=str(world.checkout)), status="idle")]
+    reply = send(world, {"step_id": other_step["id"]}, "Keep it")
+    assert reply["session_id"] == SESSION_B and reply["state"] == "sent" and reply["via"] == "resume"
+
+
+def test_an_answer_with_a_claude_model_picked_takes_over_a_gone_session(world: World) -> None:
+    _, step = gone_session_step(world)
+    sent = send(world, {"step_id": step["id"], "model": "claude-sonnet-5-5"}, "Go with B")
+    assert sent["provider"] == "claude"
+    assert sent["state"] == "sent" and sent["via"] == "new" and sent["session_id"] == SESSION_B
+    [(args, _)] = world.runner.calls
+    assert args[:4] == ["claude", "--bg", "--model", "claude-sonnet-5-5"]
+    assert f"Claude session {SESSION_A}, is gone from this machine" in args[-1]
+
+
+def test_a_takeover_whose_start_failed_goes_on_retry(world: World) -> None:
+    _, step = gone_session_step(world)
+    world.runner.returncode = 1
+    failed = send(world, {"step_id": step["id"]}, "Go with B")
+    assert failed["state"] == "failed" and failed["session_id"] is None
+    world.runner.returncode = 0
+    retried = world.client.post(f"/api/messages/{failed['id']}/retry", headers=world.user())
+    assert retried.status_code == 200, retried.text
+    sent = message(world, failed["id"])
+    assert sent["state"] == "sent" and sent["via"] == "new" and sent["session_id"] == SESSION_B
+    assert f"Claude session {SESSION_A}, is gone from this machine" in world.runner.calls[-1][0][-1]
+
+
+def test_a_takeover_whose_new_session_is_not_found_fails_and_goes_on_retry(world: World, monkeypatch) -> None:
+    # Recorded as sent, the takeover left every later message to the gone session failing for good.
+    item, step = gone_session_step(world)
+    monkeypatch.setattr(delivery, "NEW_SESSION_LOOKUP_SECONDS", 0)
+    monkeypatch.setattr(delivery, "NEW_SESSION_LOOKUP_PAUSE_SECONDS", 0)
+    world.deliverer.short_id_to_uuid = lambda account, short_id: None
+    failed = send(world, {"step_id": step["id"]}, "Go with B")
+    assert failed["state"] == "failed" and failed["session_id"] is None
+    assert failed["detail"].startswith("Delivery uncertain: started background session abcd1234")
+    later = send(world, {"item_id": item["id"], "session_id": SESSION_A}, "And add a test")
+    assert later["state"] == "failed" and later["detail"].endswith(f"Message {failed['id']} takes its task over in a"
+                                                                   " new session; retry that message first")
+    world.deliverer.short_id_to_uuid = lambda account, short_id: SESSION_B
+    retried = world.client.post(f"/api/messages/{failed['id']}/retry", headers=world.user())
+    assert retried.status_code == 200, retried.text
+    sent = message(world, failed["id"])
+    assert sent["state"] == "sent" and sent["via"] == "new" and sent["session_id"] == SESSION_B
+    conn = db.connect(world.db_path)
+    try:
+        assert store.get_item(conn, item["id"])["sessions"] == [SESSION_B, SESSION_A]
+    finally:
+        conn.close()
+
+
+def test_a_task_reassigned_while_its_takeover_starts_keeps_its_new_session(world: World) -> None:
+    agent = TestClient(world.client.app, base_url=ORIGIN)
+    assert agent.put("/api/projects", json={"name": "app"}, headers=world.agent()).status_code == 200
+    item = agent.put("/api/items", json={"key": "note:a", "title": "Fix the thing", "project": "app",
+                                         "sessions": [SESSION_A]}, headers=world.agent()).json()
+    world.cache.sessions = []
+    chosen = "c0c0c0c0-0000-4000-8000-00000000000c"
+
+    def reassigned_during_launch(account: config.Account, short_id: str) -> str:
+        conn = db.connect(world.db_path)
+        try:
+            store.upsert_item(conn, {"key": "note:a", "sessions": [chosen]}, "user")
+        finally:
+            conn.close()
+        return SESSION_B
+
+    world.deliverer.short_id_to_uuid = reassigned_during_launch
+    sent = send(world, {"item_id": item["id"], "session_id": SESSION_A}, "Go with B")
+    assert sent["state"] == "sent" and sent["session_id"] == SESSION_B
+    conn = db.connect(world.db_path)
+    try:
+        assert store.get_item(conn, item["id"])["sessions"] == [chosen]
+    finally:
+        conn.close()
+
+
+def test_a_takeover_that_cannot_find_its_folder_fails_and_goes_on_retry(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, step = gone_session_step(world)
+    real = wakes.checkout
+
+    def missing(*args):
+        raise FileNotFoundError("no checkouts folder")
+
+    monkeypatch.setattr(wakes, "checkout", missing)
+    failed = send(world, {"step_id": step["id"]}, "Go with B")
+    assert failed["state"] == "failed" and failed["detail"] == "FileNotFoundError: no checkouts folder"
+    assert world.runner.calls == []
+    monkeypatch.setattr(wakes, "checkout", real)
+    retried = world.client.post(f"/api/messages/{failed['id']}/retry", headers=world.user())
+    assert retried.status_code == 200, retried.text
+    sent = message(world, failed["id"])
+    assert sent["state"] == "sent" and sent["via"] == "new" and sent["session_id"] == SESSION_B
 
 
 def test_new_session_is_started_and_linked(world: World) -> None:
@@ -1227,7 +1389,7 @@ def test_a_session_started_on_the_default_keeps_that_model_as_intended_after_the
     monkeypatch.setattr(config, "MAIN_MODEL", "claude-next-6")
     conn = db.connect(world.db_path)
     try:
-        assert store.started_models(conn)[SESSION_B] == "claude-opus-5-5"
+        assert store.started_models(conn, [SESSION_B])[SESSION_B] == "claude-opus-5-5"
         assert store.chosen_effort(conn, SESSION_B) == "low"
     finally:
         conn.close()
@@ -1491,6 +1653,22 @@ def test_more_words_for_a_to_do_carry_their_files_and_a_new_session_reads_them(w
     finally:
         conn.close()
     assert f"Files on this item: build-logs.zip (1 KB), at {data['path']}." in lines
+
+
+def test_a_new_session_leaves_out_files_only_taken_back_messages_carried(world: World) -> None:
+    item = put_item(world, sessions=[SESSION_A])
+    taken_back, kept = add_zip(world, item["id"], "build-logs.zip"), add_zip(world, item["id"], "notes.zip")
+    step = put_step(world)["step"]
+    handed = world.client.post(f"/api/steps/{step['id']}/hand-off",
+                               json={"text": "Like this", "images": [], "files": [taken_back["id"]]}, headers=world.user())
+    assert handed.status_code == 200, handed.text
+    assert world.client.post(f"/api/steps/{step['id']}/return", json={}, headers=world.user()).status_code == 200
+    conn = db.connect(world.db_path)
+    try:
+        lines = delivery._new_item_session(conn, item["id"])
+    finally:
+        conn.close()
+    assert f"Files on this item: notes.zip (1 KB), at {kept['path']}." in lines
 
 
 def test_a_message_refuses_files_from_another_task_and_more_than_ten(world: World) -> None:
@@ -2026,7 +2204,7 @@ def test_a_fork_counts_as_started_on_its_first_sessions_model_and_effort(world: 
     assert "claude-sonnet-5-5" in world.runner.calls[-1][0]
     conn = db.connect(world.db_path)
     try:
-        assert store.started_models(conn)[FORKED] == "claude-sonnet-5-5"
+        assert store.started_models(conn, [FORKED])[FORKED] == "claude-sonnet-5-5"
         assert store.chosen_effort(conn, FORKED) == "xhigh"
     finally:
         conn.close()

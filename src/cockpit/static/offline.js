@@ -11,6 +11,9 @@ window.CockpitOffline = (() => {
   const signedOut = "cockpit.offline-sign-out";
   const FIRST_SHELL_RETRY_MS = 5000;
   const MAX_SHELL_RETRY_MS = 60000;
+  // A browser can leave the open of this storage unanswered for a whole visit, with no success and no error.
+  // The registered part's reads and edits wait for the start-up, so one still unanswered after this long has failed.
+  const STORAGE_START_MS = 10000;
   const reads = new Map(), writes = new Map(), inflight = new Map();
   const stale = new Set();
   const readGenerations = new Map(), mutations = new Map();
@@ -18,10 +21,15 @@ window.CockpitOffline = (() => {
   const channel = "BroadcastChannel" in window ? new BroadcastChannel("cockpit-offline") : null;
   // A page served without a sign-in, such as the demo, has no device copy and no sign-in to run out.
   const expired = () => Boolean(user) && until * 1000 <= Date.now();
-  let database = null, adapter = null, stopped = !/^[a-f0-9]{64}$/.test(user) || until * 1000 <= Date.now(), replaying = false, failure = null, shellReady = false;
+  let database = null, adapter = null, stopped = !/^[a-f0-9]{64}$/.test(user) || until * 1000 <= Date.now(), replaying = false, failure = null, sendFailure = null, shellReady = false;
+  // True while the warning shown is a failed read of another tab's saves, which a read that works then clears.
+  let failureIsRead = false;
   let serial = Promise.resolve();
   let saving = 0, replayAgain = false, shellPreparation = null;
   let wakeShellRetry = null;
+  // The device-storage message a failed preparation reported, so a later visit to the page tries again and a success
+  // clears it.
+  let shellFailure = null;
   let replayAbort = null;
   let cleared = false;
   let materialized = null, changeTimer = null;
@@ -42,7 +50,7 @@ window.CockpitOffline = (() => {
     return { online: navigator.onLine, pending: waiting.length,
       waiting: waiting.map(({ id, originalPath, originalBody, at }) => ({ id, path: originalPath, body: structuredClone(originalBody), at })),
       refused: queue.filter((entry) => entry.error).length, failures: queue.filter((entry) => entry.error).map(({ id, originalPath, error }) => ({ id, label: adapter ? adapter.label(originalPath) : owner(), error })),
-      error: failure, stale: stale.size > 0, saved: reads.size > 0, shellReady, stopped, saving, replaying };
+      error: failure, sendError: !stopped && sendFailure && waiting.some((entry) => entry.id === sendFailure.id) ? sendFailure.message : null, stale: stale.size > 0, saved: reads.size > 0, shellReady, stopped, saving, replaying };
   }
   function emit() { dispatchEvent(new CustomEvent("cockpit:offline-status", { detail: status() })); }
   function announceCleared() {
@@ -54,11 +62,18 @@ window.CockpitOffline = (() => {
   }
   // The registered part's name, for the messages about its data and its replies.
   const owner = () => adapter?.name || "Cockpit";
-  function problem(error) {
-    failure = error?.message || String(error);
-    window.logError?.(`saving ${owner()} data on this device`, error instanceof Error ? error : new Error(failure));
+  function problem(error) { return failed(`saving ${owner()} data on this device`, error); }
+  function failed(place, error) {
+    failure = error?.message || String(error); failureIsRead = false;
+    window.logError?.(place, error instanceof Error ? error : new Error(failure));
     emit();
     return error;
+  }
+  // The server's reply to a saved edit, apart from this device's storage: the edit stays queued and is sent again.
+  function sendProblem(entry, error) {
+    sendFailure = { id: entry.id, message: error.message };
+    window.logError?.(`sending saved ${owner()} edits`, error);
+    emit();
   }
   function requestResult(request) {
     return new Promise((resolve, reject) => { request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
@@ -217,7 +232,12 @@ window.CockpitOffline = (() => {
             continue;
           }
           if (!differentVersion(result)) {
-            if (!result.skipped) { shellReady = true; emit(); }
+            if (!result.skipped) {
+              shellReady = true;
+              if (failure === shellFailure) failure = null;
+              shellFailure = null;
+              emit();
+            }
             return;
           }
           if (retriedVersion || !await canPrepareShell()) return;
@@ -227,12 +247,31 @@ window.CockpitOffline = (() => {
         // The server could have changed while the worker was downloading.
         if (stopped || !navigator.onLine) return;
         if (error.download && await outdatedShellPage()) return;
-        if (!stopped && navigator.onLine) problem(error);
+        if (!stopped && navigator.onLine) { problem(error); shellFailure = failure; }
       }
     })().finally(() => { shellPreparation = null; });
     return shellPreparation;
   }
 
+  // Opens this sign-in's storage and takes what it holds. A store stopped meanwhile, by the start-up deadline or a
+  // sign-out, keeps no connection and takes nothing.
+  async function openStorage() {
+    const opening = indexedDB.open(PREFIX + scope, 1);
+    opening.onupgradeneeded = () => { opening.result.createObjectStore("reads", { keyPath: "path" }); opening.result.createObjectStore("writes", { keyPath: "id" }); };
+    const opened = await requestResult(opening);
+    if (stopped) { opened.close(); return; }
+    database = opened;
+    database.onversionchange = () => {
+      database?.close(); database = null; stopped = true; reads.clear(); writes.clear(); materialized = null;
+      announceCleared(); emit();
+    };
+    const savedReads = await requestResult(opened.transaction("reads").objectStore("reads").getAll());
+    if (stopped) return;
+    const savedWrites = await requestResult(opened.transaction("writes").objectStore("writes").getAll());
+    if (stopped) return;
+    for (const entry of savedReads) reads.set(entry.path, entry);
+    for (const entry of savedWrites) writes.set(entry.id, entry);
+  }
   const ready = (async () => {
     if (stopped) return;
     try {
@@ -252,15 +291,12 @@ window.CockpitOffline = (() => {
       if (old && old !== scope) channel?.postMessage({ user, until, scope, kind: "switch" });
       if (old && old !== scope) removeDatabase(PREFIX + old).catch(problem);
       localStorage.setItem(OWNER, scope);
-      const opening = indexedDB.open(PREFIX + scope, 1);
-      opening.onupgradeneeded = () => { opening.result.createObjectStore("reads", { keyPath: "path" }); opening.result.createObjectStore("writes", { keyPath: "id" }); };
-      database = await requestResult(opening);
-      database.onversionchange = () => {
-        database.close(); database = null; stopped = true; reads.clear(); writes.clear(); materialized = null;
-        announceCleared(); emit();
-      };
-      for (const entry of await requestResult(database.transaction("reads").objectStore("reads").getAll())) reads.set(entry.path, entry);
-      for (const entry of await requestResult(database.transaction("writes").objectStore("writes").getAll())) writes.set(entry.id, entry);
+      let deadline;
+      const late = new Promise((resolve, reject) => {
+        deadline = setTimeout(() => reject(new Error(`The browser's storage did not open within ${STORAGE_START_MS / 1000} seconds`)), STORAGE_START_MS);
+      });
+      try { await Promise.race([openStorage(), late]); } finally { clearTimeout(deadline); }
+      if (stopped) return;
       if (localStorage.getItem(signedOut)) {
         await forget(false);
         if (navigator.onLine) {
@@ -278,7 +314,11 @@ window.CockpitOffline = (() => {
         return;
       }
       emit();
-    } catch (error) { stopped = true; problem(error); }
+    } catch (error) {
+      stopped = true;
+      if (database) { database.close(); database = null; }
+      problem(error);
+    }
   })();
 
   async function peek(path) {
@@ -289,21 +329,24 @@ window.CockpitOffline = (() => {
     const entry = reads.get(normalized);
     return { data: structuredClone(projected().get(normalized)), savedAt: entry.savedAt };
   }
-  // `readAt` is when the data came from Cockpit. The page saves its board up to 30 seconds later (UI-94), so another
+  // `readAt` is when the data came from Cockpit; for a read, when it was sent, since its answer may lack changes made
+  // while it was on its way. The page saves its board up to 30 seconds later (UI-94), so another
   // tab may have stored a newer copy meanwhile; the check and the write share one transaction so no tab rolls it back,
-  // and this tab takes that newer copy as its own.
+  // and this tab takes that newer copy as its own. A copy dated after the device's clock was saved before the clock
+  // moved back, so it is older, not newer.
   async function save(path, data, readAt) {
     await ready;
     const normalized = key(path);
     if (stopped || !normalized) return;
-    if (normalized === "/api/state" && ("changes" in data || "removed" in data)) throw new Error("Offline state needs a complete snapshot");
-    const entry = { path: normalized, data: normalized === "/api/state" ? sanitize(data) : structuredClone(data), savedAt: readAt };
-    let newer = null;
     try {
+      if (normalized === "/api/state" && ("changes" in data || "removed" in data)) throw new Error("Offline state needs a complete snapshot");
+      const entry = { path: normalized, data: normalized === "/api/state" ? sanitize(data) : structuredClone(data), savedAt: readAt };
+      let newer = null;
       await transaction(["reads"], (tx) => {
         const store = tx.objectStore("reads");
         store.get(normalized).onsuccess = (event) => {
-          if (event.target.result?.savedAt > readAt) newer = event.target.result;
+          const stored = event.target.result;
+          if (stored?.savedAt > readAt && stored.savedAt <= Date.now()) newer = stored;
           else store.put(entry);
         };
       });
@@ -311,7 +354,7 @@ window.CockpitOffline = (() => {
       reads.set(normalized, newer || entry); stale.delete(normalized); failure = null;
       changed([normalized]);
       if (!newer) channel?.postMessage({ user, until, scope, kind: "changed" });
-    } catch (error) { throw problem(error); }
+    } catch (error) { throw failed(normalized === "/api/state" ? "saving the offline board" : `saving ${owner()} data on this device`, error); }
   }
   function revalidate(path, networkFn, force) {
     const normalized = key(path);
@@ -319,10 +362,11 @@ window.CockpitOffline = (() => {
     const generation = (readGenerations.get(normalized) || 0) + 1;
     readGenerations.set(normalized, generation);
     const mutation = mutations.get(normalized) || 0;
+    const sentAt = Date.now();
     const request = Promise.resolve().then(networkFn).then(async (data) => {
       if (stopped) throw new Error("Sign in again before reopening saved data");
       if (readGenerations.get(normalized) === generation && (mutations.get(normalized) || 0) === mutation) {
-        await save(path, data, Date.now());
+        await save(path, data, sentAt);
       } else if (force) {
         const newer = inflight.get(normalized);
         return newer && newer !== request ? newer : revalidate(path, networkFn, true);
@@ -342,8 +386,11 @@ window.CockpitOffline = (() => {
   async function read(path, networkFn) {
     const normalized = key(path);
     const missing = () => Object.assign(new Error("Connect to Cockpit to open this view; it has not been saved on this device"), { offline: true });
-    if (!normalized || stopped) { if (!navigator.onLine) throw missing(); return networkFn(); }
+    const online = () => { if (!navigator.onLine) throw missing(); return networkFn(); };
+    if (!normalized || stopped) return online();
     const cached = await peek(path);
+    // The store can stop while this read waits for its start-up; the read then goes to Cockpit like any later one.
+    if (stopped) return online();
     if (cached) {
       stale.add(normalized); emit();
       if (navigator.onLine) revalidate(path, networkFn, false).catch((error) => { if (error.status === 401 || error.status === 403) forget(); else { stale.add(normalized); emit(); } });
@@ -353,9 +400,11 @@ window.CockpitOffline = (() => {
     return revalidate(path, networkFn, false);
   }
   async function write(path, body) {
+    // Any other save goes to Cockpit as it is, without a wait for this device's storage.
+    if (!owns(path)) return null;
     const at = Date.now();
     await ready;
-    if (stopped || !adapter) return null;
+    if (stopped) return null;
     saving++; emit();
     let receipt;
     const queued = serial.then(async () => {
@@ -397,6 +446,8 @@ window.CockpitOffline = (() => {
         if (!principal.ok) return;
         const session = await principal.json();
         if (session.user !== user || session.until !== until || session.until * 1000 <= Date.now() || until * 1000 <= Date.now()) { await forget(); return; }
+        // Counting the queue keeps an idle retry from reading the whole saved board; another tab's edit still counts.
+        if (!writes.size && database && !await requestResult(database.transaction(["writes"], "readonly").objectStore("writes").count())) return;
         await reloadStorage();
         for (const entry of ordered()) {
           if (stopped || !navigator.onLine) break;
@@ -413,10 +464,11 @@ window.CockpitOffline = (() => {
           try { result = await response.json(); }
           catch (error) {
             if (error.name === "AbortError" || error.name === "TimeoutError") break;
-            if (response.ok) { problem(new Error(`${owner()}'s reply was incomplete; the saved edit will be checked again`, { cause: error })); break; }
+            if (response.ok) { sendProblem(entry, new Error(`${owner()}'s reply was incomplete; the saved edit will be checked again`, { cause: error })); break; }
             result = {};
           }
-          if (response.ok && result?.ok !== true) { problem(new Error(`${owner()} did not confirm the saved edit; it will be checked again`)); break; }
+          if (response.ok && result?.ok !== true) { sendProblem(entry, new Error(`${owner()} did not confirm the saved edit; it will be checked again`)); break; }
+          sendFailure = null;
           if (!response.ok) {
             entry.error = result.detail || `${owner()} refused this edit (${response.status})`;
             await transaction(["writes"], (tx) => tx.objectStore("writes").put(entry));
@@ -440,8 +492,9 @@ window.CockpitOffline = (() => {
           if (stopped) break;
           for (const [path, data] of affected) reads.set(path, { path, data, savedAt: Date.now() });
           writes.delete(entry.id); changed([...affected.keys()]);
-          dispatchEvent(new CustomEvent("cockpit:offline-sent", { detail: { id: entry.id, path: entry.originalPath, body: structuredClone(entry.originalBody), at: entry.at, result } }));
-          channel?.postMessage({ user, until, scope, kind: "changed" });
+          const detail = { id: entry.id, path: entry.originalPath, body: structuredClone(entry.originalBody), at: entry.at, result };
+          dispatchEvent(new CustomEvent("cockpit:offline-sent", { detail }));
+          channel?.postMessage({ user, until, scope, kind: "changed", sent: detail });
         }
       } catch (error) { if (!stopped && error.name !== "AbortError" && error.name !== "TimeoutError") problem(error); }
       finally {
@@ -456,6 +509,9 @@ window.CockpitOffline = (() => {
   async function reloadStorage() {
     if (!database || stopped) return;
     await serial;
+    await readStorage();
+  }
+  async function readStorage() {
     if (!database || stopped) return;
     const tx = database.transaction(["reads", "writes"], "readonly");
     const [savedReads, savedWrites] = await Promise.all([
@@ -496,11 +552,49 @@ window.CockpitOffline = (() => {
     await transaction(["writes"], (tx) => tx.objectStore("writes").delete(id));
     writes.delete(id); changed([...reads.keys()]); channel?.postMessage({ user, until, scope, kind: "changed" }); replay();
   }
+  // A hidden tab reads another tab's saves once it is shown, and one read covers every save made meanwhile: a tab that
+  // thaws with many queued notices would otherwise start a whole-store read for each, and while frozen with those reads
+  // open it blocks other tabs' saves until the browser aborts them.
+  // Only one tab sends the shared queue, so each other tab learns from it which entries Cockpit took, such as an edit an
+  // open view shows, once its read covers them. A refusal stays in the sending tab: its listeners act on that tab's
+  // own presses.
+  let otherTabChanged = false, followingOtherTab = null, sentElsewhere = [];
+  function followOtherTab(sent) {
+    otherTabChanged = true;
+    if (sent) sentElsewhere.push(sent);
+    if (document.hidden || followingOtherTab) return;
+    followingOtherTab = (async () => {
+      let taken = [];
+      try {
+        await ready;
+        while (otherTabChanged) {
+          // An edit being saved holds the read back, and the tab may be hidden by the time it finishes; the read
+          // starts in the same step as this check.
+          await serial;
+          if (document.hidden) return;
+          otherTabChanged = false;
+          taken = sentElsewhere; sentElsewhere = [];
+          await readStorage();
+          if (stopped) { sentElsewhere = []; return; }
+          if (failureIsRead) { failure = null; failureIsRead = false; }
+          changed([...reads.keys()]);
+          for (const detail of taken) dispatchEvent(new CustomEvent("cockpit:offline-sent", { detail }));
+          taken = [];
+        }
+      } catch (error) {
+        otherTabChanged = true;
+        sentElsewhere = [...taken, ...sentElsewhere];
+        failed("reading data another tab saved on this device", error);
+        failureIsRead = true;
+      } finally { followingOtherTab = null; }
+    })();
+  }
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && otherTabChanged) followOtherTab(); });
   channel && (channel.onmessage = async ({ data }) => {
     if (data?.kind === "switch" && data.scope !== scope) { await forget(false); return; }
     if (data?.scope !== scope) return;
     if (data?.kind === "forget") { await forget(false); return; }
-    if (data?.kind === "changed") { await ready; await reloadStorage(); changed([...reads.keys()]); }
+    if (data?.kind === "changed") followOtherTab(data.sent);
   });
   navigator.serviceWorker?.addEventListener("message", ({ data }) => { if (data?.cockpitOffline === "forgotten") forget(); });
   const originalFetch = window.fetch.bind(window);
@@ -534,6 +628,7 @@ window.CockpitOffline = (() => {
   }, true);
   addEventListener("online", () => { replayAbort?.abort(); replay(); prepareShell(); emit(); });
   addEventListener("offline", () => { wakeShellRetry?.(); emit(); });
+  document.addEventListener("visibilitychange", () => { if (shellFailure && document.visibilityState === "visible") prepareShell(); });
   (window.leaveLoses ??= []).push(() => saving > 0);
   addEventListener("beforeunload", (event) => {
     if (saving > 0) { event.preventDefault(); event.returnValue = ""; }

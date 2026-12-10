@@ -13,7 +13,7 @@ pytestmark = pytest.mark.usefixtures("hub_on")
 
 
 def reading(used):
-    return {"used_percentage": used, "resets_at": (NOW + timedelta(days=1)).timestamp(), "captured_at": NOW.timestamp()}
+    return {"used_percentage": used, "resets_at": (NOW + timedelta(days=1)).timestamp(), "captured_at": NOW.strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 
 def test_hub_capacity_uses_saved_per_model_limits_and_every_route_without_requests(world, tmp_path, monkeypatch):

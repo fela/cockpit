@@ -81,8 +81,8 @@ STORY_TIMEOUT_SECONDS = 300
 STORY_TEXT_CHARS = 1500
 STORY_ENTRIES = 40
 # Each line of the story gives its UTC time and what happened, so the story can be scanned one event at a time; each
-# line also shows its age.
-STORY_LINE = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2})(?: UTC)?: (\S.*)")
+# line also shows its age. The model sometimes drops the time's own colon ("2026-01-15 0930: …"), which is unambiguous.
+STORY_LINE = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}):?(\d{2})(?: UTC)?: (\S.*)")
 # The story's first line: one sentence on the whole task so far, which the step card keeps in view (NEXT-52).
 STORY_SUMMARY = "Summary: "
 # How the model's notes to itself have opened; an untimed entry of the story opens otherwise, e.g. "You asked …".
@@ -162,9 +162,10 @@ def _timestamp(value: Any) -> str | None:
 def read_turns(conn: sqlite3.Connection, session_id: str, path: Path) -> int:
     """Add the turns the transcript at `path` gained since the last read; the number added.
 
-    Claude Code ends each turn with a `turn_duration` entry, after the reply that ended the turn. The read stops
-    after the last such entry, so a turn still running is read whole next time. Lines are matched as bytes
-    before any is parsed: a transcript can hold hundreds of megabytes.
+    Claude Code ends each turn with a `turn_duration` entry, after the reply that ended the turn. The next read
+    starts at the reply still waiting for its `turn_duration`, or after the last whole line when none waits: the
+    lines before either add nothing, and a long turn's transcript keeps growing. Lines
+    are matched as bytes before any is parsed: a transcript can hold hundreds of megabytes.
     """
     record = conn.execute("SELECT offset FROM transcript_reads WHERE path = ?", (str(path),)).fetchone()
     offset = record["offset"] if record else 0
@@ -179,15 +180,16 @@ def read_turns(conn: sqlite3.Connection, session_id: str, path: Path) -> int:
         return 0
     turns: list[tuple[str, str, str]] = []
     reply_id, reply_parts = "", []
-    done_at = offset
+    reply_at: int | None = None
     try:
         with path.open("rb") as handle:
             handle.seek(offset)
             position = offset
             for line in handle:
-                position += len(line)
                 if not line.endswith(b"\n"):
                     break
+                line_at = position
+                position += len(line)
                 if b'"isSidechain":true' in line:
                     continue
                 if b'"stop_reason":"end_turn"' in line:
@@ -195,8 +197,8 @@ def read_turns(conn: sqlite3.Connection, session_id: str, path: Path) -> int:
                         message_id, text = sessions._assistant_text(json.loads(line))
                     except ValueError:
                         continue
-                    if message_id != reply_id:
-                        reply_id, reply_parts = message_id, []
+                    if message_id != reply_id or reply_at is None:
+                        reply_id, reply_parts, reply_at = message_id, [], line_at
                     if text.strip():
                         reply_parts.append(text)
                 elif b'"subtype":"turn_duration"' in line:
@@ -212,8 +214,7 @@ def read_turns(conn: sqlite3.Connection, session_id: str, path: Path) -> int:
                         if len(reply) > REPLY_CHARS:
                             reply = f"{reply[:REPLY_CHARS]}\n\n[Cut at {REPLY_CHARS:,} characters; the rest is in the session.]"
                         turns.append((started, ended, reply))
-                    reply_id, reply_parts = "", []
-                    done_at = position
+                    reply_id, reply_parts, reply_at = "", [], None
     except OSError as exc:
         log.error("could not read %s: %s", path, exc)
         return 0
@@ -226,7 +227,7 @@ def read_turns(conn: sqlite3.Connection, session_id: str, path: Path) -> int:
         conn.execute(
             "INSERT INTO transcript_reads (path, session_id, offset) VALUES (?, ?, ?)"
             " ON CONFLICT(path) DO UPDATE SET offset = excluded.offset",
-            (str(path), session_id, done_at),
+            (str(path), session_id, position if reply_at is None else reply_at),
         )
     return len(turns)
 
@@ -327,12 +328,14 @@ def _actions(conn: sqlite3.Connection, item_id: int, step_ids: list[int]) -> lis
     marks = ", ".join("?" for _ in step_ids) or "NULL"
     # A message still waiting to reach its session (its turn under way, or Take back) shows from the moment the user
     # sent it, at that time, until delivery moves it to when the session got it.
+    # A UNION, not an OR of item and steps: with the OR, SQLite reads every message the user ever wrote.
+    mine = "author = 'user' AND state IN ('queued', 'sending', 'sent') AND dismissed_at IS NULL"
     actions = [
         {"kind": "message", "at": record["sent_at"] or record["created_at"], "step_id": record["step_id"],
          "session_id": record["session_id"], "text": record["text"], "pending": record["state"] != "sent"}
         for record in conn.execute(
-            f"SELECT * FROM messages WHERE author = 'user' AND state IN ('queued', 'sending', 'sent')"
-            f" AND dismissed_at IS NULL AND (item_id = ? OR step_id IN ({marks}))",
+            f"SELECT * FROM messages WHERE {mine} AND item_id = ?"
+            f" UNION SELECT * FROM messages WHERE {mine} AND step_id IN ({marks})",
             (item_id, *step_ids),
         )
     ]
@@ -744,12 +747,12 @@ def story_lines(text: str) -> list[dict[str, str]]:
             continue
         match = STORY_LINE.fullmatch(line)
         try:
-            at = datetime.strptime(match[1], "%Y-%m-%d %H:%M").replace(tzinfo=UTC) if match else None
+            at = datetime.strptime(match[1] + match[2], "%Y-%m-%d %H%M").replace(tzinfo=UTC) if match else None
         except ValueError:
             at = None
         if match is None or at is None:
             raise SummaryError(f"a line of the story has no time first: {line[:200]}")
-        lines.append({"at": _iso(at), "text": match[2]})
+        lines.append({"at": _iso(at), "text": match[3]})
     if not lines:
         raise SummaryError("the story has no lines")
     return lines
@@ -878,8 +881,9 @@ are running". {name} reads it on its own above the folded history, to recall the
 
 Then write one line per turn of the work, oldest first, so {name} can scan down the times: three to seven lines. A turn
 is a stretch of work toward one aim; exchanges that belong together share a line, timed by the moment the turn
-began. Each line is that time copied from the input as "YYYY-MM-DD HH:MM", a colon and one short sentence of at most
-20 words on who did what, e.g. "2026-01-15 10:00: You asked the agent to add weekly reminders to Tasks".
+began. Each line is that time copied from the input as "YYYY-MM-DD HH:MM", with the colon between hour and minute,
+then a colon and one short sentence of at most 20 words on who did what, e.g. "2026-01-15 10:00: You asked the agent
+to add weekly reminders to Tasks".
 The page shows each time as an age, such as "3 d ago". The first line tells how the work started: who
 started it and what for. The last line tells where it stands now, timed by the latest exchange; the step below the
 story says what is asked of {name}, so leave out what to do next. A message that opens with "{STARTED_IDEA.strip()}"
@@ -995,6 +999,9 @@ def summarize_waiting(
         until = exc.resets or clock() + LIMIT_PAUSE
         log.warning("summaries pause until %s UTC: %s", f"{until.astimezone(UTC):%Y-%m-%d %H:%M}", exc)
         return Pause(account.name, until)
+    except SummaryError:
+        # summarize_next already reported the last failed try as an error; the next pass asks the waiting texts.
+        return None
     return None
 
 
@@ -1025,7 +1032,12 @@ def summarize_next(conn: sqlite3.Connection, ask: Ask) -> str | None:
         except (Limited, Stopped):
             raise
         except SummaryError as exc:
-            log.error("summarizing %s failed (try %s of %s): %s", record["ref"], attempt, ATTEMPTS, exc)
+            # A try the next one may recover, such as a lone timeout or a misformatted story line, warns; only the
+            # last failed try is an error the page reports.
+            log.log(
+                logging.ERROR if attempt == ATTEMPTS else logging.WARNING,
+                "summarizing %s failed (try %s of %s): %s", record["ref"], attempt, ATTEMPTS, exc,
+            )
             if attempt == ATTEMPTS:
                 conn.execute(
                     "UPDATE summaries SET failed = ?, asked_at = ? WHERE ref = ?", (str(exc), db.now_iso(), record["ref"])

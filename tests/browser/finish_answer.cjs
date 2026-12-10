@@ -2,7 +2,7 @@
 // per width (1440 and 390 px), on a new item:
 // - the user hands its finish step to the agent with a message, and the agent's done with a note returns it;
 // - the returned step has a row near the head of Your queue; on its card the ask is the reply's first sentence, and
-//   the text shows the user's message and the reply before the task, with where it stands as the agent's summary now
+//   the user's message shows once, in the amber line above the body, with where it stands as the agent's summary now
 //   and without the stale last step;
 // - an agent's return of another handed step it left as it was, without a note, is refused;
 // - no page errors.
@@ -21,10 +21,9 @@ const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -110,12 +109,15 @@ async function main() {
       await sleep(500);
       const ask = await card.locator(".ask > .ask-text").innerText();
       check(`${width} px: its ask is the reply's first sentence`, ask === reply.split(". ")[0], ask);
+      const said = card.locator(".fold-said", { hasText: "Please keep only open tasks in the sample export" }).first();
+      const amber = await said.waitFor({ timeout: 20000 }).then(() => true, () => false);
       const text = await card.innerText();
-      const body = text.slice(text.indexOf("You wrote on"));
-      const wrote = body.indexOf("Please keep only open tasks in the sample export");
-      const stands = body.indexOf("Where it stands: The sample export contains only open tasks");
-      check(`${width} px: the user's message comes before where it stands`,
-        text.includes("You wrote on") && wrote >= 0 && stands > wrote, JSON.stringify({ wrote, stands, text }));
+      const body = await card.locator(".prose.body").innerText();
+      // The amber line above the card shows the user's message, so the body no longer quotes it (NEXT-52).
+      check(`${width} px: the user's message shows in amber, once`,
+        amber && !text.includes("You wrote on") && text.split("Please keep only open tasks in the sample export").length === 2, text);
+      check(`${width} px: the body says where the task stands`,
+        text.includes("Where it stands: The sample export contains only open tasks"), text);
       // The reply fits in the ask and why, so the body does not say it again, nor the task's title.
       check(`${width} px: the body leaves out the reply, the title and the stale last step`,
         !body.includes(`${AGENT}'s reply:`) && !body.includes("The task:") && !body.includes(columns.ask), body);

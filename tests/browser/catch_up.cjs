@@ -1,4 +1,4 @@
-// Run with PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node tests/browser/catch_up.cjs. Uses the keyboard
+// Run with node tests/browser/catch_up.cjs. Uses the keyboard
 // fixture's isolated database; never touches live work or real agents.  UI-60: - a tab back after less than a poll
 // (5 s) away shows its rows and cards as they are; - a tab back after longer keeps them as drawn and in use while it
 // asks the quick list (/api/listed) which still stand; - when the quick list names a step that left, only that step's
@@ -14,7 +14,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 const { spawn, spawnSync } = require("node:child_process");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const root = path.resolve(__dirname, "../..");
 const work = workFolder("cockpit-catch-up-");
 const python = path.join(root, ".venv/bin/python");
@@ -101,8 +101,11 @@ function shown(id) {
     Object.defineProperty(document, "hidden", { get: () => state !== "visible", configurable: true });
     window.setShown = (shownNow) => { state = shownNow ? "visible" : "hidden"; document.dispatchEvent(new Event("visibilitychange")); };
   });
+  // With the server's header for versioned files: without it the offline download takes the file for a restart
+  // midway and reports an error.
   await context.route("**/static/app.js*", (route) => route.fulfill({
     body: pageScript.replace(PAGE_GRACE, `const CATCH_UP_GRACE_MS = ${GRACE};`), contentType: "text/javascript",
+    headers: { "Cache-Control": "public, max-age=31536000, immutable" },
   }));
   const page = await context.newPage();
   page.setDefaultTimeout(20000);

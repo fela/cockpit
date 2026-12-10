@@ -109,9 +109,10 @@ function setPhoneScreen(list, slide) {
   const change = () => {
     if (phoneScreenAsked !== list || phoneListShown() === list) return;
     document.body.classList.toggle("phone-list", list);
+    placeUnsent();
     document.dispatchEvent(new CustomEvent("cockpit:shown", { detail: [document] }));
     window.scrollTo({ top: 0 });
-    if (list) pauseHiddenTimer();
+    if (list) { pauseHiddenTimer(); ui.addFromList = false; leaveAddPage(); }
     // A command drawn on the card while the list hid it measured nothing; it is measured again now it shows. A step
     // the list left starts again now its card shows (leaveTimedStep).
     else { ui.leftStepId = null; markClippedCalls(); }
@@ -131,7 +132,7 @@ function pauseHiddenTimer() {
   if (!onPhone() || !document.body.classList.contains("phone-list")) return;
   leaveFeedbackHoldStep(null);
   const timer = ui.state && drawn(ui.state).timer;
-  if (timer) leaveTimedStep(timer);
+  if (timer) leaveTimedStep(timer, drawNow);
 }
 
 // From the item screen to the list: back through history when the list screen is the entry before, so the phone's
@@ -194,6 +195,7 @@ window.addEventListener("keydown", () => { phoneRestoring = false; phonePress.ke
 ONE_COLUMN.addEventListener("change", () => {
   // Widening shows the card again, so a step the list left starts again (leaveTimedStep).
   if (!onPhone()) ui.leftStepId = null;
+  placeUnsent();
   pauseHiddenTimer();
   document.dispatchEvent(new Event("cockpit:screen"));
 });
@@ -217,6 +219,7 @@ function buildPhoneBar() {
   const back = h("button", { class: "button ghost phone-back", type: "button", "aria-label": "Your items", title: "Your items", onclick: showPhoneList },
     icon("log"), h("span", { class: "label", text: "Your items" }), count);
   const items = h("div", { class: "phone-items" }, back);
+  const lead = h("div", { class: "phone-lead" }, items);
   const reload = h("button", { class: "button small accent icon-only phone-reload", type: "button", hidden: true, title: "A newer Cockpit is running; reloading keeps your drafts",
     onclick: () => document.getElementById("reload").click() }, icon("retry"), h("span", { class: "label", text: "Reload" }));
   const add = h("button", { class: "button small ghost icon-only phone-add", type: "button", "aria-label": "Add to your work",
@@ -225,8 +228,9 @@ function buildPhoneBar() {
   const feedback = h("button", { class: "button small ghost icon-only phone-feedback", type: "button", "aria-label": "Feedback",
     title: "Feedback: pick a part of the page, then add a to-do about it", onclick: () => rail.click() }, icon("pick"));
   new MutationObserver(() => feedback.classList.toggle("on", rail.classList.contains("on"))).observe(rail, { attributes: true, attributeFilter: ["class"] });
-  const bar = h("div", { class: "phone-bar" }, items, reload, offlineNoteKey(), feedback, add);
+  const bar = h("div", { class: "phone-bar" }, lead, reload, offlineNoteKey(), feedback, add);
   document.querySelector(".layout > .primary").prepend(bar);
+  placeUnsent();
   // The hold shown, so a redraw keeps its Undo, and the focus on it, while the same hold lasts.
   let shown = null;
   document.addEventListener("cockpit:redraw", () => {
@@ -235,6 +239,7 @@ function buildPhoneBar() {
     const waiting = state ? state.queue.length : 0;
     count.textContent = waiting ? String(waiting) : "";
     count.hidden = !waiting;
+    count.classList.toggle("wide", waiting >= 100);
     back.setAttribute("aria-label", waiting ? `Your items, ${plural(waiting, "step", "steps")} in your queue` : "Your items");
     const held = state ? phoneHeld(state) : null;
     if (held?.hold === shown?.hold) return;
@@ -253,6 +258,17 @@ function buildPhoneBar() {
   follow();
 }
 document.addEventListener("DOMContentLoaded", buildPhoneBar);
+
+// The note of presses waiting to send (errors.js showUnsent) stands in the rail's foot, which the phone's item screen
+// hides, so there it stands in the bar, after the list's key, where the press was made (CODE-5).
+function placeUnsent() {
+  const bar = document.querySelector(".phone-bar");
+  // Before the bar is built the note stays in the rail; buildPhoneBar places it.
+  if (!bar) return;
+  const note = document.getElementById("unsent");
+  if (onPhone() && !phoneListShown()) bar.querySelector(".phone-items").after(note);
+  else document.querySelector(".rail-keys").append(note);
+}
 
 function selectItem(itemId) {
   showOnCard(itemId, null);
@@ -275,12 +291,14 @@ function showOnCard(itemId, warningKey) {
   // ends the hold on the step left before, so coming back to it starts it, however quickly.
   ui.leftStepId = null;
   const timer = ui.state && drawn(ui.state).timer;
-  if (timer && timer.item_id !== itemId) leaveTimedStep(timer);
+  // The redraw at the end shows the pause too.
+  if (timer && timer.item_id !== itemId) leaveTimedStep(timer, callerDraws);
   leaveFeedbackHoldStep(itemId);
   phoneOpen(false);
   window.CockpitNavigation?.task(itemId, warningKey, fromList);
   closeSessionView(false);
   closeSettings(false);
+  leaveAddPage();
   keepSelected(itemId);
   ui.warningOpen = warningKey;
   // Opening a queued step holds its place, as opening it from search does (NEXT-16).
@@ -349,13 +367,24 @@ function dropWarning(key) {
 // Resorted and Take it show the queue's first step on the card, whichever item the user picked in the list. The card
 // then follows the queue again, as after the user answers a step (followQueue). A step kept as "Left your queue" at the
 // top of that order moves below the first live step, keeping its draft, so it does not take the card. Both keys sit on
-// the card, so the card is already on screen.
-function showQueueTop() {
+// the card, so the card is already on screen. `warningKey` is the warning heading Inbox to show (`showInboxTop`), or
+// null.
+function showQueueTop(warningKey) {
   window.CockpitNavigation?.before();
-  window.CockpitNavigation?.task(null, null, false);
+  window.CockpitNavigation?.task(null, warningKey, false);
   ui.navigations++;
   keepSelected(null);
+  ui.warningOpen = warningKey;
   for (const place of ui.left.values()) if (place.list === "queue") place.index = Math.max(place.index, 1);
+}
+
+// A sent Add shows the top row of Inbox (CONTROL-8). A warning heads Inbox above the step the user opened while that
+// step holds its place (NEXT-16), so the card shows that warning, as a click on it does, and not the step. Otherwise
+// the card follows the queue as after Resorted, which also moves a step that "Left your queue" out of the way.
+function showInboxTop() {
+  const state = ui.state && drawn(ui.state);
+  const warning = state && stepHoldsNext(ui.queueFirst) ? warningList(state)[0] : null;
+  showQueueTop(warning ? warning.key : null);
 }
 
 // The step of an item on the card: its step in the queue, Ready next or Snoozed, in that order.
@@ -365,6 +394,10 @@ function stepOfItem(itemId, lists) {
     if (step) return { step, group };
   }
   return null;
+}
+
+function stepHoldsNext(step) {
+  return Boolean(step && (step.left || step.started_in_place || ui.placed.has(step.id) || taken(step) || expiring(step)));
 }
 
 // The card: the warning the user opened; else the picked item's step; else the step the user handed to an agent, as
@@ -391,8 +424,8 @@ function renderSelected(state, lists) {
   ui.warningOpen = opened ? opened.key : null;
   ui.shownWarning = null;
   const first = lists.queue[0];
-  const onFirst = Boolean(first) && (first.left || ui.placed.has(first.id) || taken(first) || expiring(first));
-  const warning = opened || (itemId === null && !onFirst ? warnings[0] : null);
+  ui.queueFirst = first || null;
+  const warning = opened || (itemId === null && !stepHoldsNext(first) ? warnings[0] : null);
   if (warning) {
     ui.shownItem = null;
     ui.shownWarning = warning.key;
@@ -409,7 +442,10 @@ function renderSelected(state, lists) {
   if (found && found.group !== "snoozed") { renderNext(found.step, state); return; }
   ui.next = null;
   if (found) {
-    fill("next", h("article", { class: "card next-card", "data-step": found.step.id, "data-parts": true }, stepBody(found.step, state, "snoozed")));
+    const card = h("article", { class: "card next-card", "data-step": found.step.id, "data-parts": true }, stepBody(found.step, state, "snoozed"));
+    liftCover(card, found.step, stepItem(found.step, state));
+    fill("next", card);
+    fitCover(card);
     return;
   }
   if (closed) {
@@ -423,8 +459,11 @@ function renderSelected(state, lists) {
   const item = items.get(itemId);
   const handed = state.with_agents.find((step) => step.item_id === itemId);
   if (handed) {
-    fill("next", h("article", { class: "card next-card working-card", "data-step": handed.id, "data-parts": true, "data-drop-item": item.todo ? itemId : null },
-      stepBody(handed, state, "working")));
+    const card = h("article", { class: "card next-card working-card", "data-step": handed.id, "data-parts": true, "data-drop-item": item.todo ? itemId : null },
+      stepBody(handed, state, "working"));
+    liftCover(card, handed, item);
+    fill("next", card);
+    fitCover(card);
     return;
   }
   fill("next", h("article", { class: "card next-card item-card", "data-item": itemId, "data-drop-item": item.todo ? itemId : null },
@@ -524,13 +563,13 @@ function workingNote(step, state) {
       icon("back"), "Take back"));
 }
 
-// Busy, Waiting, Background and Finished this week are folded when the page opens.
-const RAIL_FOLDED = new Set(["busy", "waiting", "background", "done"]);
+// Busy, Waiting, Later, Background and Finished this week are folded when the page opens.
+const RAIL_FOLDED = new Set(["busy", "waiting", "later", "background", "done"]);
 // Each group's heading leads with an icon in its colour, which says whose move it is in place of a dot on every row:
 // amber for the user's own, blue for agents, green for finished, grey for the rest.
 const GROUP_ICONS = {
   emergency: "alert", queue: "stack",
-  busy: "terminal", waiting: "hourglass", background: "shield", done: "done",
+  busy: "terminal", waiting: "hourglass", later: "bookmark", background: "shield", done: "done",
 };
 
 // One line per item, grouped by who moves next: the user's steps in queue order, then Busy, which starts with the
@@ -575,9 +614,11 @@ function renderSidebar(state) {
   const readyRows = stepEntries(state.ready_next, "ready");
   const mine = [["queue", "Inbox", [...(queueRows.length ? queueRows : [inboxEmptyRow()]), ...moreRows(readyRows)],
     true, queueRows.length + readyRows.length]];
-  // A handed step shows in its item's group: Busy while work runs, Waiting while its agent is idle or blocked.
-  const handedIn = (group) => stepRows(state.with_agents.filter((step) => (items.get(step.item_id)?.group === "waiting") === (group === "waiting")), group);
-  const handed = { busy: handedIn("busy"), waiting: handedIn("waiting") };
+  // A handed step shows in its item's group: Busy while work runs, Waiting while its agent is idle or blocked, Later
+  // when its low-priority agent is idle.
+  const handedGroup = (step) => ({ waiting: "waiting", later: "later" })[items.get(step.item_id)?.group] || "busy";
+  const handedIn = (group) => stepRows(state.with_agents.filter((step) => handedGroup(step) === group), group);
+  const handed = { busy: handedIn("busy"), waiting: handedIn("waiting"), later: handedIn("later") };
   // The steps each group lists as handed, for its heading's Undo after a Send (`handsHeading`).
   const handedIds = (group) => new Set(handed[group].map((row) => Number(row.dataset.step)));
   // Snoozed warnings that still hold go among them by their time (SPEC UI-72).
@@ -603,8 +644,9 @@ function renderSidebar(state) {
   const fresh = freshTodos(state).filter((item) => take(item.id)).map((item) => sidebarRow(item, "busy", sessions));
   // The tasks Finished this week lists, for its heading's Undo.
   const doneIds = new Set();
+  const added = addedIds(state);
   const byGroup = GROUPS.filter(([group]) => group !== "you").map(([group, label]) => {
-    const entries = state.items.filter((item) => sidebarGroup(item, state) === group && !item.archived && take(item.id))
+    const entries = state.items.filter((item) => sidebarGroup(item, added) === group && !item.archived && take(item.id))
       .map((item) => ({ id: item.id, at: endedAt(item), item }));
     if (group === "done") {
       for (const entry of state.closed_recently.items) {
@@ -659,6 +701,7 @@ function renderSidebar(state) {
   const held = {
     busy: newer(newer(busyHeld(state), handsHeading(handedIds("busy"))), reopened),
     waiting: newer(handsHeading(handedIds("waiting")), snoozesHeading(new Set(snoozed.map((row) => Number(row.dataset.step))))),
+    later: handsHeading(handedIds("later")),
     done: doneHeld(doneIds),
   };
   fill("sidebar", h("div", { class: "sidebar-groups" }, [emergency, ...groups].filter(([, , rows, , count]) => rows.length || count).map(([key, label, rows, open, count = rows.length, later]) => {
@@ -688,7 +731,7 @@ function renderSidebar(state) {
 
 // Groups that can hold many rows, which start folded. While one stays folded, the sidebar counts its rows and draws
 // them only as it opens (`drawFolded`), since each poll redraws the sidebar.
-const DRAWN_WHEN_OPEN = new Set(["waiting", "done"]);
+const DRAWN_WHEN_OPEN = new Set(["waiting", "later", "done"]);
 
 function drawFolded(list) {
   const later = list.foldedRows;
@@ -735,7 +778,7 @@ function moreRows(rows) {
   return shown.length === rows.length && !open ? shown : [...shown, more];
 }
 
-// The parts of Waiting, by what the work waits for, in store.WAIT_KINDS's order, the user's own snoozed steps last.
+// The parts of Waiting, by what the work waits for, in store.WAIT_KINDS's order, then the user's own snoozed steps.
 // A heading's hover, where it has one, says more.
 const WAIT_PARTS = [
   ["stuck", "Stuck", "No next move is set, or the agent is idle"],
@@ -766,13 +809,18 @@ function waitParts(rows, items) {
 }
 
 // The item's group in the list. A to-do the user added on this page goes to Busy, also in the moment between the server
-// making it and its session starting, when the server still counts it as Waiting. A poll can bring the server's item
-// before the answer to the Add, which `addedItemIn` matches.
-function sidebarGroup(item, state) {
-  if (item.group !== "waiting" || item.sessions.length || item.open_steps) return item.group;
-  const added = ui.addsSent.some((one) => one.added.id === item.id
-    || (typeof one.added.id !== "number" && addedItemIn(state, one)?.id === item.id));
-  return added ? "busy" : item.group;
+// making it and its session starting, when the server still counts it as Waiting or, at low priority, Later. A poll can
+// bring the server's item before the answer to the Add, which `addedItemIn` matches. `added` is `addedIds(state)`.
+function sidebarGroup(item, added) {
+  if (!["waiting", "later"].includes(item.group) || item.sessions.length || item.open_steps) return item.group;
+  return added.has(item.id) ? "busy" : item.group;
+}
+
+// The ids of the items this page's Adds made in `state`, found once per drawing, as each search reads the whole list.
+function addedIds(state) {
+  const ids = new Set(ui.addsSent.map((one) => one.added.id));
+  for (const one of ui.addsSent) if (typeof one.added.id !== "number") ids.add(addedItemIn(state, one)?.id);
+  return ids;
 }
 
 // When each row in Busy came into it, by item id, as this browser saw it: the rows that came in the last ARRIVED_MS
@@ -838,8 +886,9 @@ function leadArrivals(rows, items) {
 // its local id. Once work waits, its actual group takes precedence over its recent creation.
 function freshTodos(state) {
   const since = new Date(Date.now() - JUST_ADDED_MS).toISOString();
+  const added = addedIds(state);
   return state.items
-    .filter((item) => /^todo-/.test(item.key) && item.created_at >= since && !item.archived && sidebarGroup(item, state) === "busy")
+    .filter((item) => /^todo-/.test(item.key) && item.created_at >= since && !item.archived && sidebarGroup(item, added) === "busy")
     .sort((a, b) => b.created_at.localeCompare(a.created_at));
 }
 
@@ -879,7 +928,8 @@ function arrivedPlace(id) {
 
 // The newest to-do held for its Undo time in Busy, as Busy's heading shows it (`headingUndo`); null when none is.
 function busyHeld(state) {
-  const items = state.items.filter((item) => ui.addsHeld.has(item.id) && sidebarGroup(item, state) === "busy");
+  const added = addedIds(state);
+  const items = state.items.filter((item) => ui.addsHeld.has(item.id) && sidebarGroup(item, added) === "busy");
   const item = items.sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
   if (!item) return null;
   const hold = ui.addsHeld.get(item.id);
@@ -1076,10 +1126,10 @@ function sidebarRow(item, group, sessions) {
   const row = h("li", { "data-item": item.id, class: `side-item${selected ? " sel" : ""}${raised}` },
     // A to-do on its way to the server opens once the server made it (`openWhenMade`).
     h("button", { class: "side-row", type: "button", "aria-current": selected && !sessionView.id && !settingsView.open ? "true" : null,
-      // In Busy and Waiting the hover line under the title says what the agent works on or what the item waits for.
+      // In Busy, Waiting and Later the hover line under the title says what the agent works on or what the item waits for.
       // The title in full up to 100 characters: a to-do's title can be the user's whole message (SPEC UI-46).
       // A resting agent's row also says why its work picks up only then.
-      title: (group === "busy" || group === "waiting") && workTip(item)
+      title: ["busy", "waiting", "later"].includes(group) && workTip(item)
         ? [clip(item.title, 100), item.why, item.command, clip(workTip(item), 60)].filter(Boolean).join("\n") : clip(item.title, 100),
       // Search's filter belongs to the search that made it: picking another task here ends it, in this history entry
       // too, before the task's own entry, so Back and Forward show no filter its address does not hold.
@@ -1434,13 +1484,14 @@ function openSessionView(sessionId, itemId) {
   // The conversation takes the card's place: one of another item's session leaves the step on the clock, as showing
   // that item does (selectItem, TRACK-8), however the user opened it (a line, Search, the keyboard).
   const timer = ui.state && drawn(ui.state).timer;
-  if (timer && timer.item_id !== itemId) leaveTimedStep(timer);
+  if (timer && timer.item_id !== itemId) leaveTimedStep(timer, drawNow);
   leaveFeedbackHoldStep(itemId);
   return slideView("in", () => {
     if (ui.navigations !== navigation || (destination && !window.CockpitNavigation.current(destination))) return;
     if (fromList) showPhoneItem(false);
     if (!destination?.restoring) window.CockpitNavigation?.session(sessionId, itemId, fromList);
     closeSettings(false);
+    leaveAddPage();
     clearTimeout(sessionView.timer);
     // The step the card showed for this item and session, which the conversation's Send then answers (viewedStep).
     const from = ui.next && ui.next.item_id === itemId && ui.next.target && ui.next.target.session_id === sessionId ? ui.next.id : null;

@@ -32,7 +32,7 @@ explicitly selects local authentication.
 The configuration directory is private (0700). Authentication files use 0600:
 `token` for agents, `cookie-key` for browser session signatures, `local-login-token`
 for local browser sign-in, and `google-oauth-client.json` for Google mode.
-The database is `~/.local/share/cockpit/cockpit.db`. A named instance
+The database is `~/.local/share/cockpit/cockpit.db`, with pages' big images in `page-blobs/` beside it. A named instance
 (`COCKPIT_INSTANCE`, SPEC SCOPE-7) uses `~/.config/cockpit-<name>` and
 `~/.local/share/cockpit-<name>` instead, with Claude and Codex folders of its own;
 [LOCAL.md](LOCAL.md#separate-instances) lists them.
@@ -291,6 +291,31 @@ Other tables hold goals, projects, sweeps, feedback, shared pages, images, timer
 usage events, briefings and writing examples. Actor fields identify who changed
 state. JSON-valued columns are decoded by the database helpers.
 
+### Page images (`page_blobs.py`)
+
+A page is HTML an agent wrote, served where it cannot fetch from Cockpit (`img-src data: blob:`), so its
+screenshots travel inside it as base64 `data:` URIs. The database keeps each base64 payload of 4096 characters
+or more as a file instead: `item_pages.html` holds `;base64,cockpit-blob:<sha256>` in its place, the payload is
+the file `<sha256>` in `page-blobs/` beside the database, and the `page_blobs` table lists the files each page
+uses. Writers call `page_blobs.prepared` before their transaction, which writes the files (temporary name,
+fsync, rename) and checks that the stored text plus the files rebuild the page byte for byte, else stores the
+page whole and logs an error; inside the transaction they call `page_blobs.keep`. `store.item_page` and
+`store.shared_page`, which every reader goes through, call `page_blobs.restored`. A file that is missing or
+does not match its name fails the read with `BrokenPage`. A page that already contains `cockpit-blob:` is
+stored whole. `size` stays the whole page's size.
+
+At each start a background thread moves the pages stored whole before this, one page per transaction, each
+write guarded by the page's `revision` and `created_at` so an edit made meanwhile wins. It logs progress every
+50 pages and a summary; stopped, it carries on at the next start. With the hourly backup check, after old
+copies are pruned, `page_blobs.remove_unused` removes the files neither the database nor a kept backup uses,
+and temporary files, once they are older than an hour. A write sets the time of each file it reuses to now,
+so a write in progress keeps its files; it also holds the write lock, so a write that reuses a file either
+records it first or writes the file again in `keep`. `python -m cockpit.page_blobs put-back` puts every image
+back into its row, for a build from before this change.
+
+Before serving, a start runs VACUUM when free pages are over 40% of the database file and over 200 MB
+(`server.reclaim_free_space`), so the space the move frees leaves the file at the following start.
+
 ### Migrations
 
 Schema changes are versioned in `db.py` and applied when the database opens.
@@ -302,6 +327,10 @@ Use SQLite's backup interface to obtain a consistent copy while the server runs.
 Take one copy per day (UTC), at the first start or hourly check that finds the day's copy missing, and keep
 seven. A restart on a day that has its copy leaves it, because each copy reads and writes the whole database.
 The copy is written under a `.part` name and renamed when complete, so a copy cut off by a restart is redone.
+A copy leaves out the pages' big images, which stay as files in `page-blobs/` (see "Page images"); each file
+stays while the database or a kept copy uses it. To restore a copy, stop Cockpit, put the copy in place of
+`cockpit.db` (removing `cockpit.db-wal` and `cockpit.db-shm`) and keep `page-blobs/` beside it. To keep a copy
+elsewhere, take `page-blobs/` with it.
 Keep backups private: a board can contain conversations, links and shared reports.
 A backup also holds the secret links of pages that were shared when it was taken, and
 restoring it makes those links work again. After restoring one, end them all with
@@ -367,6 +396,7 @@ keeps a slot from starting twice, across restarts too. A new schedule, a changed
 time, or a resume waits for the next slot. After downtime, only the latest missed
 slot runs, once. A run that cannot be queued keeps its error on the schedule, logs
 it, shows it as a page warning, and is tried again on the next check.
+The next-run time that `cockpit schedule list` shows skips slots the same way, so it never names a slot that already ran.
 
 ## 5. Sessions, messages and delivery
 

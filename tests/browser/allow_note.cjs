@@ -1,4 +1,4 @@
-// Run with PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node tests/browser/allow_note.cjs. Uses the keyboard
+// Run with node tests/browser/allow_note.cjs. Uses the keyboard
 // fixture's isolated database; never touches live work or real agents.  PERM-7: a blocked call's card, opened from its
 // warning row in Your queue, takes a short note, at desktop and phone width, and Add rule sends it with the retry as
 // the user's own message; a card with no note sends Cockpit's retry alone. The rule editor opens on Sentence, and Send
@@ -10,7 +10,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 const { spawn, spawnSync } = require("node:child_process");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const root = path.resolve(__dirname, "../..");
 const work = workFolder("cockpit-note-");
 const python = path.join(root, ".venv/bin/python");

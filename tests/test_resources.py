@@ -497,6 +497,26 @@ def test_the_reports_peaks_count_what_was_held_at_once(conn) -> None:
     assert {p["part"]: p["peak_gb"] for p in out["parts"]} == {"Claude agent": 2.0, "Python tests": 1.0}
 
 
+def test_a_sampler_write_during_the_report_does_not_break_it(conn, tmp_path: Path, monkeypatch) -> None:
+    bucket = int(NOW.timestamp()) - 3600
+    one = {(bucket, AGENT_SESSION, "Claude agent"): resources.Totals(cpu_s=60, session_peak_mb=1024, part_peak_mb=1024)}
+    resources.write(conn, resources.Taken(one, {bucket: resources.Host(sampled_s=600)}, []), NOW)
+    titles = resources.session_titles
+
+    def sampler_commits_meanwhile(reader, session_ids):
+        sampler = db.connect(tmp_path / "r.db")
+        try:
+            more = {(bucket, OTHER_SESSION, "Claude agent"): resources.Totals(cpu_s=10, session_peak_mb=512)}
+            resources.write(sampler, resources.Taken(more, {}, []), NOW)
+        finally:
+            sampler.close()
+        return titles(reader, session_ids)
+
+    monkeypatch.setattr(resources, "session_titles", sampler_commits_meanwhile)
+    out = resources.report(conn, "day", NOW, UTCZ, 4, 16384)
+    assert [task["session_ids"] for task in out["tasks"]] == [[AGENT_SESSION]]
+
+
 def test_a_failed_host_reading_changes_nothing(proc: FakeProc) -> None:
     agent_tree(proc)
     sampler = sampler_for(proc)
@@ -568,12 +588,18 @@ def test_an_agent_whose_open_files_are_refused_counts_by_its_resident_size(proc:
     agent_tree(proc)
     proc.programs[10].pss_kb, proc.programs[10].swap_kb = 4096, 1024
     sampler = sampler_for(proc)
-    with caplog.at_level(logging.DEBUG, logger=resources.log.name):
-        for at in (0, 20, 40, 60):  # memory is read at 0 only; the agent's open files are searched at 0 and 60
-            if at == 60:
-                (proc.root / "10" / "fd").mkdir(mode=0)
-            proc.write()
-            sampler.sample(WALL + at, 1000 + at, {}, {})
+    try:
+        with caplog.at_level(logging.DEBUG, logger=resources.log.name):
+            for at in (0, 20, 40, 60):  # memory is read at 0 only; the agent's open files are searched at 0 and 60
+                if at == 60:
+                    (proc.root / "10" / "fd").mkdir(mode=0)
+                proc.write()
+                sampler.sample(WALL + at, 1000 + at, {}, {})
+    finally:
+        # pytest keeps its last runs' folders, and a folder no one can write stops `claude rm` from removing the
+        # session that ran the tests.
+        if (proc.root / "10" / "fd").exists():
+            (proc.root / "10" / "fd").chmod(0o700)
     assert not caplog.records and not sampler.failures
     agent = [t for (_b, s, p), t in sampler.use.items() if p == "Claude agent"]
     # 4 MB and 1 MB of swap for 40 seconds, then its resident 1 MB and no swap for the last 20.

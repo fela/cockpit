@@ -111,6 +111,8 @@ def test_each_failed_message_says_what_failed_in_plain_words(world: World) -> No
 @pytest.mark.parametrize(
     ("detail", "failure"),
     [
+        ("Codex stopped while starting: Workspace not trusted because its settings are missing; no prompt was sent",
+         "{to} was not delivered: Codex stopped while starting: Workspace not trusted because its settings are missing; no prompt was sent"),
         ("claude --bg --resume exited 1: Workspace not trusted. Run `claude` in /x once",
          "{to} was not delivered: the workspace was not trusted"),
         ("Could not reach the live session's socket (pid 7): [Errno 111] Connection refused",

@@ -8,8 +8,9 @@ import queue
 import sqlite3
 import threading
 from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime
 from logging.handlers import QueueHandler
 from pathlib import Path
 from typing import Any
@@ -35,19 +36,28 @@ class ReadTimeout(Exception):
 Reader = Callable[[Path, str, list[sessions.Session], list[str], Path, set[int]], View]
 
 
-def read(
-    db_path: Path, me: str, listing: list[sessions.Session], warnings: list[str], checkouts: Path, opened: set[int],
-) -> View:
+BoardReader = Callable[[Path, list[sessions.Session], datetime], list[dict[str, Any]]]
+
+
+def _read_only(db_path: Path) -> sqlite3.Connection:
     # Requests retain their own write connection. Workers can only read the database.
     conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, isolation_level=None, timeout=30)
     conn.row_factory = sqlite3.Row
+    return conn
+
+
+def read(
+    db_path: Path, me: str, listing: list[sessions.Session], warnings: list[str], checkouts: Path, opened: set[int],
+) -> View:
+    conn = _read_only(db_path)
     try:
         state = store.page_state(conn, me, listing, warnings, checkouts, opened)
     finally:
         conn.close()
-    usages = sessions.transcript_usages([
-        row["session_id"] for row in state["sessions"] if row.get("provider") != "codex"
-    ])
+    usages = sessions.transcript_usages(list(dict.fromkeys(
+        [row["session_id"] for row in state["sessions"] if row.get("provider") != "codex"]
+        + [target["session_id"] for target in store.step_targets(state) if target["provider"] != "codex"]
+    )))
     return View(state, usages)
 
 
@@ -57,6 +67,20 @@ def _read_in_worker(
     # The server rewrites the setup when the user changes their time zone; reading it again costs about a millisecond.
     config.setup.cache_clear()
     return read(db_path, me, listing, warnings, checkouts, opened)
+
+
+def board(db_path: Path, listing: list[sessions.Session], now: datetime) -> list[dict[str, Any]]:
+    """The items of the page as the sweeper sees them, for the wake poll's stall check (sweeper.note_stalls)."""
+    conn = _read_only(db_path)
+    try:
+        return store.sweep_state(conn, listing, now)["items"]
+    finally:
+        conn.close()
+
+
+def _board_in_worker(db_path: Path, listing: list[sessions.Session], now: datetime) -> list[dict[str, Any]]:
+    config.setup.cache_clear()
+    return board(db_path, listing, now)
 
 
 def _configure(setup_path: Path, package: str, projects: Path, logs: multiprocessing.Queue) -> None:
@@ -97,6 +121,11 @@ class _ServerLog:
                       STOP_SECONDS)
 
 
+def _log_failed_warm_up(future: Future[Any]) -> None:
+    if not future.cancelled() and future.exception() is not None:
+        log.error("warming a page worker failed", exc_info=future.exception())
+
+
 class Pool:
     def __init__(self, setup_path: Path, package: str, projects: Path) -> None:
         context = multiprocessing.get_context("spawn")
@@ -112,7 +141,22 @@ class Pool:
         self, db_path: Path, me: str, listing: list[sessions.Session], warnings: list[str], checkouts: Path,
         opened: set[int],
     ) -> View:
-        future = self.executor.submit(_read_in_worker, db_path, me, listing, warnings, checkouts, opened)
+        return self._wait(self.executor.submit(_read_in_worker, db_path, me, listing, warnings, checkouts, opened))
+
+    def board(self, db_path: Path, listing: list[sessions.Session], now: datetime) -> list[dict[str, Any]]:
+        """`board` in a worker: reading it holds the server's interpreter lock, which the wake poll would otherwise
+        take from page refreshes every sweeper.WAKE_POLL_SECONDS."""
+        return self._wait(self.executor.submit(_board_in_worker, db_path, listing, now))
+
+    def warm(self, db_path: Path, checkouts: Path) -> list[Future[Any]]:
+        """Start both workers with a build each, so the first pages after a restart skip the workers' imports and
+        first-build costs. Returns at once; a failed warm-up is logged."""
+        futures = [self.executor.submit(_read_in_worker, db_path, "cockpit", [], [], checkouts, set()) for _ in range(2)]
+        for future in futures:
+            future.add_done_callback(_log_failed_warm_up)
+        return futures
+
+    def _wait(self, future: Future[Any]) -> Any:
         try:
             return future.result(timeout=READ_SECONDS)
         except TimeoutError as exc:

@@ -271,7 +271,8 @@ self.addEventListener("fetch", (event) => {
           const scope = `${user}-${response.headers.get("X-Cockpit-Offline-Until")}`;
           const old = await current();
           if (generation !== started) return response;
-          if (old !== scope) generation++;
+          // A tab opened while another saves this same sign-in, before its owner is stored, joins that save.
+          if (old !== scope && ![...preparing.keys()].some((key) => key.endsWith(`:${scope}`))) generation++;
           if (old && old !== scope) { allowSaved = false; await forget(); await tellForgotten(); }
         }
         return response;

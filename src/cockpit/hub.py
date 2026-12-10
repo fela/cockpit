@@ -167,6 +167,9 @@ CLAUDE_CALLBACK = "http://localhost:54545/callback?code={code}&state={state}\n"
 # or "Claude authentication successful!". Before saving, the logins print the same words without the "!", and a failed
 # save after that still exits 0.
 SIGNED_IN = "authentication successful!"
+# The line a login prints with the path of the account's file as it saved it: "Authentication saved to /…/claude-….json".
+# The file's name is the account's id in the hub's list.
+SAVED = re.compile(r"(?i)\bsaved to (\S+)")
 LONG_RUN = re.compile(r"[A-Za-z0-9_\-.~+/=]{20,}")
 # A long run of lower-case words joined by underscores, such as OAuth's `temporarily_unavailable`, alone or after a
 # log's `error=`, names an error.
@@ -183,6 +186,12 @@ def _iso(moment: datetime) -> str:
     if moment.tzinfo is not None:
         moment = moment.astimezone(UTC)
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _hub_time(text: str) -> datetime:
+    """A time the hub wrote, in UTC when it names no offset, so it compares with Cockpit's own times."""
+    moment = datetime.fromisoformat(text)
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
 
 
 class HubError(Exception):
@@ -202,10 +211,13 @@ def state_of(credential: dict[str, Any]) -> tuple[str, str | None]:
     errors, until the time given) or "signed_out" (its sign-in needs renewing). A hold the hub keeps on some models
     alone, such as a provider's ten-minute rate limit on one model, leaves the account working: the hub keeps sending
     it the other models, and held_models names the held ones. The hub's `quota_blocked` is true for such a hold too,
-    so it marks a rest only together with an account-wide hold or when the hub names no hold at all."""
+    so it marks a rest only together with an account-wide hold or when the hub names no hold at all.
+    A renewal the provider refused with `invalid_grant` means the stored renewal token is dead: the hub keeps retrying
+    it and calls the account resting, but only a new sign-in brings it back, so it counts as signed out."""
     if credential.get("disabled"):
         return "disabled", None
-    if credential.get("requires_sign_in"):
+    refresh_error = credential.get("refresh_error")
+    if credential.get("requires_sign_in") or (isinstance(refresh_error, dict) and refresh_error.get("code") == "invalid_grant"):
         return "signed_out", None
     holds = credential.get("cooldowns") or []
     account_ends = [each["retry_at"] for each in holds if each.get("scope") != "model" and each.get("retry_at")]
@@ -375,25 +387,31 @@ def claude_model_limits(signals: dict[str, str]) -> dict[str, dict[str, Any]]:
     return found
 
 
-def _records(credential: dict[str, Any]) -> list[tuple[dict[str, str], str]]:
+def _records(credential: dict[str, Any]) -> list[tuple[dict[str, str], datetime]]:
     """What the hub holds of the account's limit headers, oldest first: those of its last request (`quota`) and of its
     last request for each model (`model_quotas`), each as (the headers by lower-case name, when the provider sent
     them). A record without a time is one no request has filled."""
     records = [credential.get("quota") or {}, *(credential.get("model_quotas") or {}).values()]
-    timed = [(datetime.fromisoformat(each["observed_at"]), each) for each in records if each.get("observed_at")]
+    timed = [(_hub_time(each["observed_at"]), each) for each in records if each.get("observed_at")]
     timed.sort(key=lambda pair: pair[0])
-    return [({name.lower(): value for name, value in (each.get("signals") or {}).items()}, _iso(seen)) for seen, each in timed]
+    return [({name.lower(): value for name, value in (each.get("signals") or {}).items()}, seen) for seen, each in timed]
 
 
 def limits_now(credential: dict[str, Any], earlier: dict[str, Any], now: float) -> dict[str, Any]:
-    """The account's limits at `now`: {"windows": {usage.WINDOWS key: reading}, "models": {model name: reading}, "plan"},
-    each reading {used_percentage, resets_at, captured_at} with `captured_at` when the provider said it. `models` holds
-    a Claude account's weekly limits for one model alone, and `plan` the plan Codex named last ("" for none).
+    """The account's limits at `now`: {"windows": {usage.WINDOWS key: reading}, "models": {model name: reading}} with
+    the plan fields plan_seen keeps, each reading {used_percentage, resets_at, captured_at} with `captured_at` when the
+    provider said it. `models` holds a Claude account's weekly limits for one model alone. Codex names the plan with
+    each request, and the hub's renewed sign-in names it at `last_refresh`; a reading from before Codex named the
+    current plan after another one (`plan_at`) belongs to the plan before, such as a paid plan that ended, and is left
+    out.
     `earlier` is what this gave for the same account on the previous read ({} for none): a limit the hub's records no
     longer name keeps its earlier reading until it resets."""
     provider = credential.get("provider")
-    windows, models, plan = dict(earlier.get("windows") or {}), dict(earlier.get("models") or {}), earlier.get("plan") or ""
-    for signals, seen_at in _records(credential):
+    windows, models = dict(earlier.get("windows") or {}), dict(earlier.get("models") or {})
+    records = _records(credential)
+    said = [(seen, signals.get("x-codex-plan-type") or "") for signals, seen in records]
+    for signals, seen in records:
+        seen_at = _iso(seen)
         named = [(windows, codex_windows(signals) if provider == "codex" else claude_windows(signals))]
         if provider == "claude":
             named.append((models, claude_model_limits(signals)))
@@ -401,12 +419,35 @@ def limits_now(credential: dict[str, Any], earlier: dict[str, Any], now: float) 
             for key, reported in readings.items():
                 if key not in kept or kept[key]["captured_at"] <= seen_at:
                     kept[key] = reported | {"captured_at": seen_at}
-        plan = signals.get("x-codex-plan-type") or plan
+    claims, renewed_at = credential.get("id_token"), credential.get("last_refresh")
+    if provider == "codex" and isinstance(claims, dict) and renewed_at:
+        said.append((_hub_time(renewed_at), str(claims.get("plan_type") or "")))
+    plan = {field: earlier.get(field) or "" for field in PLAN_FIELDS}
+    for seen, name in sorted(said, key=lambda pair: pair[0]):
+        plan = plan_seen(plan, name, seen)
     return {
-        "windows": {key: each for key, each in windows.items() if each["resets_at"] > now},
+        "windows": {key: each for key, each in windows.items()
+                    if each["resets_at"] > now and each["captured_at"] >= plan["plan_at"]},
         "models": {model: each for model, each in models.items() if each["resets_at"] > now},
-        "plan": plan,
+        **plan,
     }
+
+
+PLAN_FIELDS = ("plan", "plan_at", "plan_said_at")
+
+
+def plan_seen(known: dict[str, Any], name: str, at: datetime) -> dict[str, str]:
+    """`known`'s PLAN_FIELDS after Codex named the plan `name` at `at`, by a request, a check or a renewed sign-in:
+    `plan` the plan it named last ("" for none), in lower case; `plan_said_at` when, to the microsecond; and `plan_at`
+    when it first named that plan after another one, to the second as readings' `captured_at` are ("" when it never
+    named another). A name no newer than `plan_said_at` was seen already or is out of date, and an empty one names
+    nothing. A sign-in can keep naming a plan that changed since, so a newer check naming the plan undoes the change."""
+    current = {field: known.get(field) or "" for field in PLAN_FIELDS}
+    if not name or (current["plan_said_at"] and at <= datetime.fromisoformat(current["plan_said_at"])):
+        return current
+    name = name.lower()
+    changed = current["plan"] and name != current["plan"]
+    return {"plan": name, "plan_at": _iso(at) if changed else current["plan_at"], "plan_said_at": at.isoformat()}
 
 
 def opus_week(limits: dict[str, Any], now: float, email: str) -> dict[str, Any]:
@@ -641,12 +682,14 @@ def callback_parts(address: str) -> tuple[str, str, str]:
 @dataclass
 class _Login:
     """One login running on the hub. `code` is the code Codex's login shows; `state` the state Claude's link carries,
-    which the address the user brings back must carry too, and `sent` the code of that address."""
+    which the address the user brings back must carry too, and `sent` the code of that address. `held` are the ids of
+    the accounts the hub held when the login started."""
 
     provider: str
     process: subprocess.Popen[str]
     timer: threading.Timer
     ends_at: str
+    held: frozenset[str]
     text: str = ""
     url: str = ""
     code: str = ""
@@ -715,6 +758,8 @@ class Hub:
         self._starting: set[str] = set()
         self._failures: dict[str, str] = {}
         self._finished: dict[str, str] = {}
+        # The account each provider's last finished sign-in saved: its id, and whether the hub held it before.
+        self._saved: dict[str, tuple[str, bool]] = {}
         # For each kind of read ("accounts", "service", "check <account>"), when its first failure to reach the hub
         # since it last worked came.
         self._unreached: dict[str, float] = {}
@@ -963,7 +1008,7 @@ class Hub:
                         log.warning("released a stale quota hold after the provider confirmed a reset for %s", key)
                     reset_seen = quota_held(credential) and (reset_seen or week_reset(known, found))
                     limits[key] = {"windows": known["windows"] | found["windows"], "models": known["models"] | found["models"],
-                                   "plan": found["plan"] or known["plan"]}
+                                   **plan_seen(known, found["plan"], now)}
                     db.kv_set(conn, LIMITS_KEY, limits)
                 checks[key] = {"at": _iso(now), "error": error, "week_reset": reset_seen}
                 db.kv_set(conn, LIMIT_CHECKS_KEY, checks)
@@ -1162,7 +1207,9 @@ class Hub:
         timer = threading.Timer(WAIT_SECONDS[provider] + KILL_GRACE_SECONDS, _stop, args=(process,))
         timer.daemon = True
         timer.start()
-        login = _Login(provider, process, timer, ends_at=_iso(now + timedelta(seconds=WAIT_SECONDS[provider])))
+        with self._lock:
+            held = frozenset(each["id"] for each in (self._read or {}).get("accounts") or [])
+        login = _Login(provider, process, timer, ends_at=_iso(now + timedelta(seconds=WAIT_SECONDS[provider])), held=held)
         linked = threading.Event()
         threading.Thread(target=self._follow, args=(login, linked), name=f"hub-sign-in-{provider}", daemon=True).start()
         linked.wait(LINK_TIMEOUT_SECONDS)
@@ -1197,6 +1244,9 @@ class Hub:
                 if login.signed:
                     self._failures[login.provider] = ""
                     self._finished[login.provider] = _iso(datetime.now(UTC))
+                    saved = SAVED.search(login.text)
+                    account_id = saved.group(1).rsplit("/", 1)[-1] if saved else ""
+                    self._saved[login.provider] = (account_id, account_id in login.held)
                     # The next read shows the new account.
                     self._read_started = 0.0
                     log.info("signed a %s account into the CLIProxyAPI hub from the page", login.provider)
@@ -1238,9 +1288,12 @@ class Hub:
 
     def sign_in_status(self, show_code: bool) -> dict[str, dict[str, Any]]:
         """For each provider: the sign-in under way, how the last one failed and when the last one finished. Only the
-        user's page gets the link, Codex's code and the failure; Claude's `checking` says the login has the address."""
+        user's page gets the link, Codex's code and the failure; Claude's `checking` says the login has the address.
+        `signed_in` is the account the last finished one saved, None before one: its `email`, "" until a read of the
+        hub lists the account, and `renewed`, whether the hub held that account already."""
         found = {}
         with self._lock:
+            emails = {each["id"]: each["email"] for each in (self._read or {}).get("accounts") or []}
             for provider in self._commands:
                 login = self._logins.get(provider)
                 waiting = None
@@ -1250,8 +1303,10 @@ class Hub:
                     waiting = {"url": login.url, "code": login.code, "ends_at": login.ends_at}
                 elif login is not None:
                     waiting = {"url": login.url, "ends_at": login.ends_at, "checking": login.checking}
+                saved = self._saved.get(provider) if show_code else None
                 found[provider] = {"waiting": waiting, "error": self._failures.get(provider, "") if show_code else "",
-                                   "finished_at": self._finished.get(provider)}
+                                   "finished_at": self._finished.get(provider),
+                                   "signed_in": saved and {"email": emails.get(saved[0], ""), "renewed": saved[1]}}
         return found
 
 

@@ -87,8 +87,21 @@ async function desktop(browser) {
   const text = await (await d.frame()).evaluate(() => document.body.innerText);
   pass("loads with steps", JSON.parse(start).queue.length > 0 && text.length > 200);
 
-  // Answer the first step: it goes to an invented agent.
-  await d.view.locator("button.answer", { hasText: "Merge it" }).click();
+  // The seeded briefing outscores the merge step and leads Next up, so the check opens the merge step from its row.
+  const merge = await d.p.evaluate(() => {
+    const s = window.__demoShell.state();
+    const item = (s.items || []).find((x) => x.title === "List sharing");
+    const step = s.queue.find((x) => x.item_id === item?.id);
+    return item && step ? { item: item.id, step: step.id } : null;
+  });
+  if (!merge) throw new Error("the seeded List sharing item has no queued step");
+  const openMerge = async () => {
+    await d.view.locator(`li[data-item="${merge.item}"] > button.side-row`).click();
+    return d.view.locator(`#next .next-card[data-step="${merge.step}"]:not(.motion-ghost)`);
+  };
+
+  // Answer the merge step: it goes to an invented agent.
+  await (await openMerge()).locator("button.answer", { hasText: "Merge it" }).click();
   await d.wait(800);
   pass("answer hands the step over", JSON.parse(await d.st()).agents.length > JSON.parse(start).agents.length);
 
@@ -118,9 +131,10 @@ async function desktop(browser) {
   await d.wait(2000);
 
   // An invented link shows a note instead of opening anything.
-  await d.view.locator("details:has(a[href*='pull/41']) > summary").first().click();
+  const mergeCard = await openMerge();
+  await mergeCard.locator("details:has(a[href*='pull/41']) > summary").first().click();
   await d.wait(400);
-  await d.view.locator("a", { hasText: "PR #41" }).first().click();
+  await mergeCard.locator("a", { hasText: "PR #41" }).first().click();
   await d.wait(800);
   pass("invented link stays put", /Demo link/.test(await d.toast()) && d.ctx.pages().length === 1, `"${await d.toast()}"`);
 
@@ -298,6 +312,12 @@ async function phone(browser) {
   const d = await open(browser, { mobile: true, viewport: { width: 390, height: 844 } });
   const widths = await (await d.frame()).evaluate(() => [document.documentElement.scrollWidth, innerWidth]);
   pass("phone has no sideways scroll", widths[0] <= widths[1], widths.join(" vs "));
+  const pricing = await d.p.evaluate(() => {
+    const s = window.__demoShell.state();
+    const item = (s.items || []).find((x) => x.title === "New pricing page");
+    return [...s.queue, ...s.ready_next].find((x) => x.item_id === item?.id)?.id ?? null;
+  });
+  const before = JSON.parse(await d.st()).agents;
   await d.view.getByRole("button", { name: /^Your items/ }).first().tap();
   await d.wait(800);
   await d.row("New pricing page").tap();
@@ -321,7 +341,9 @@ async function phone(browser) {
     await ship.tap();
     await d.wait(1500);
   }
-  pass("phone pick and ship by touch", Boolean(fig) && JSON.parse(await d.st()).agents.length > 0);
+  const after = JSON.parse(await d.st()).agents;
+  pass("phone pick and ship by touch", Boolean(fig) && pricing !== null && !before.includes(pricing) && after.includes(pricing),
+    JSON.stringify({ pricing, before, after }));
   pass("phone has no errors", d.errs.length === 0 && (await d.misses()).length === 0, d.errs.slice(0, 3).join(" ;; "));
   await d.ctx.close();
 }
@@ -335,12 +357,13 @@ async function phone(browser) {
     && ["===== prompt-editor.LICENSE.txt", "@codemirror/view", "MIT License", "===== LICENSE-inter.txt",
       "===== LICENSE-source-serif-4.txt", "SIL Open Font License"].every((t) => notices[1].includes(t)));
   const browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
-  try {
-    await desktop(browser);
-    await phone(browser);
-  } catch (e) {
-    failed++;
-    console.log("FAIL stopped early:", e.stack || e.message);
+  for (const part of [desktop, phone]) {
+    try {
+      await part(browser);
+    } catch (e) {
+      failed++;
+      console.log(`FAIL ${part.name} stopped early:`, e.stack || e.message);
+    }
   }
   await browser.close();
   console.log(failed ? `${failed} failed` : "all passed");

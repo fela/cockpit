@@ -363,3 +363,40 @@ def test_closing_a_snoozed_step_leaves_the_queue_as_it_is(world: World) -> None:
     assert filler["id"] in before[0] and before[1] == [first["id"], second["id"]]
     world.client.post(f"/api/steps/{steps[0]['id']}/dismiss", json={}, headers=world.user())
     assert queue_ids(world) == before
+
+
+def test_a_close_leaves_the_step_listed_second_on_top_when_a_waiting_step_ties_with_it(world: World) -> None:
+    # SPEC NEXT-16, RANK-19: of equal scores the step placed first leads, so an older step that takes the freed place
+    # joins below the steps already listed, and the step the list showed second leads after the close.
+    first = put_card(world, "n0", ask="Step 0", score=52)["step"]
+    tied = [put_card(world, f"n{n}", ask=f"Step {n}", score=50)["step"] for n in range(1, 4)]
+    older = put_card(world, "old", ask="Older step", score=50)["step"]
+    run_sql(world, "UPDATE steps SET queued_at = '2026-01-27T08:00:00Z' WHERE queued_at IS NOT NULL")
+    run_sql(world, "UPDATE steps SET created_at = '2026-01-20T08:00:00Z' WHERE id = ?", (older["id"],))
+    assert queue_ids(world) == ([first["id"], *(step["id"] for step in tied)], [older["id"]])
+    world.client.post(f"/api/steps/{first['id']}/done", json={}, headers=world.user())
+    assert queue_ids(world) == ([*(step["id"] for step in tied), older["id"]], [])
+
+
+def test_a_close_lets_in_no_waiting_step_that_would_lead(world: World) -> None:
+    # SPEC NEXT-16: a stronger step that waits while a sweep runs joins at the sweep's finish, not with the press, so
+    # the step the list showed second leads after the close; the weaker waiting step takes the freed place.
+    steps = [put_card(world, f"n{n}", ask=f"Step {n}", score=score)["step"] for n, score in enumerate((90, 80, 70, 60))]
+    sweep = start_sweep(world)
+    strong = put_card(world, "strong", ask="Strong step", score=85)["step"]
+    weak = put_card(world, "weak", ask="Weak step", score=55)["step"]
+    world.client.post(f"/api/steps/{steps[0]['id']}/done", json={}, headers=world.user())
+    assert queue_ids(world) == ([*(step["id"] for step in steps[1:]), weak["id"]], [strong["id"]])
+    finished = agent_client(world).post("/api/sweeps/finish", json={"sweep_id": sweep["id"], "summary": "Light: scores",
+                                                                     "error": ""}, headers=world.agent())
+    assert finished.status_code == 200, finished.text
+    assert queue_ids(world) == ([strong["id"], *(step["id"] for step in steps[1:])], [weak["id"]])
+
+
+def test_a_close_leaves_a_place_free_when_every_waiting_step_would_lead(world: World) -> None:
+    # The next fill gives it to the strongest waiting step (`store.fill_queue`, which the server runs on its round).
+    steps = [put_card(world, f"n{n}", ask=f"Step {n}", score=score)["step"] for n, score in enumerate((90, 80, 70, 60))]
+    start_sweep(world)
+    strong = put_card(world, "strong", ask="Strong step", score=85)["step"]
+    world.client.post(f"/api/steps/{steps[0]['id']}/done", json={}, headers=world.user())
+    assert queue_ids(world) == ([step["id"] for step in steps[1:]], [strong["id"]])

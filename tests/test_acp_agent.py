@@ -7,16 +7,19 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from cockpit import acp_agent, config, db, parts, safe_shell, server, store, sweeper
+from cockpit import acp_agent, config, db, parts, questions, safe_shell, server, store, sweeper
 from cockpit.acp_agent import PERMISSION_METHOD, AcpAgent, AcpError, Agents, agent_args, agent_env
 from tests.conftest import SESSION_A, make_session
 from tests.test_api import put_item, put_step
@@ -131,6 +134,16 @@ def test_a_session_streams_its_turn_into_the_log(gemini: AcpAgent, tmp_path: Pat
         conn.close()
     assert turn["reply"] == "Hello\n\nfrom the fake"
     assert "# Readme" not in stored and "README.md\"}" not in stored
+
+
+def test_a_question_before_a_tool_call_keeps_its_options_on_the_card(gemini, tmp_path, db_path):
+    sid = start(gemini, tmp_path, "[[SPLIT QUESTION]]", "default")
+    wait_until(lambda: idle(gemini, sid))
+    with closing(db.connect(db_path)) as conn:
+        questions.sync(conn, gemini.sessions(), datetime.now(UTC))
+        card = conn.execute("SELECT body FROM steps WHERE need LIKE ?", (f"question:{sid}:%",)).fetchone()
+    assert card is not None
+    assert card["body"] == "> Which export format?\n>\n> - CSV\n> - JSON"
 
 
 def test_a_permission_request_reaches_the_page_and_its_answer_the_agent(gemini: AcpAgent, tmp_path: Path, db_path: Path) -> None:
@@ -256,6 +269,48 @@ def test_an_edit_card_reads_no_file_outside_the_session_folder(tmp_path: Path) -
         notes.write_text("one\ntwo\n")
         assert acp_agent._diffs(agy_edit(str(notes), "two", "three"), str(work))[0]["diff"] == (
             f"--- {notes}\n+++ {notes}\n@@ -1,2 +1,2 @@\n one\n-two\n+three\n")
+
+
+def test_an_edit_card_tells_nothing_of_whether_a_file_outside_the_folder_exists(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    (tmp_path / "there").write_text("x\n")
+    (work / "out").symlink_to(tmp_path)
+    # A new file outside the folder, also through a link, reads alike whether or not a file is there; inside, a new
+    # file shows as one.
+    for path in (str(tmp_path / "there"), str(tmp_path / "missing"), str(work / "out" / "missing")):
+        write = {"content": [{"type": "diff", "path": path, "newText": "x\n"}]}
+        assert acp_agent._diffs(write, str(work))[0]["diff"] == f"--- {path}\n+++ {path}\n@@ -0,0 +1 @@\n+x\n"
+    new = str(work / "new.txt")
+    write = {"content": [{"type": "diff", "path": new, "newText": "x\n"}]}
+    assert acp_agent._diffs(write, str(work))[0]["diff"] == f"--- /dev/null\n+++ {new}\n@@ -0,0 +1 @@\n+x\n"
+    # A folder inside that became a link after the path was resolved tells nothing of what lies at its target.
+    (work / "sub").symlink_to(tmp_path / "empty", target_is_directory=True)
+    (tmp_path / "empty").mkdir()
+    assert acp_agent._missing(new) and not acp_agent._missing(str(work / "sub" / "new.txt"))
+
+
+def test_an_edit_card_reads_no_file_hard_linked_into_the_folder(tmp_path: Path) -> None:
+    work, secret = tmp_path / "work", tmp_path / "id_ed25519"
+    work.mkdir()
+    secret.write_text("PRIVATE KEY\n")
+    os.link(secret, work / "key")
+    edit = agy_edit(str(work / "key"), "KEY", "LOCK")
+    assert acp_agent._diffs(edit, str(work))[0]["diff"] == f"--- {work / 'key'}\n+++ {work / 'key'}\n@@ -1 +1 @@\n-KEY\n+LOCK\n"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists every folder")
+def test_an_edit_card_shows_the_lines_around_a_change_below_a_folder_it_cannot_list(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    (work / "hidden").mkdir(parents=True)
+    notes = work / "hidden" / "notes.txt"
+    notes.write_text("one\ntwo\n")
+    (work / "hidden").chmod(0o311)
+    try:
+        assert acp_agent._diffs(agy_edit(str(notes), "two", "three"), str(work))[0]["diff"] == (
+            f"--- {notes}\n+++ {notes}\n@@ -1,2 +1,2 @@\n one\n-two\n+three\n")
+    finally:
+        (work / "hidden").chmod(0o755)
 
 
 def test_an_edit_card_reads_nothing_through_a_folder_swapped_for_a_link(tmp_path: Path,
@@ -467,6 +522,56 @@ def test_an_agent_that_crashes_mid_turn_says_why(gemini: AcpAgent, tmp_path: Pat
     wait_until(lambda: idle(gemini, sid))
     session = gemini.lookup(sid)
     assert session.state == "failed" and "ended" in session.detail and "Error: out of memory" in session.detail
+
+
+@pytest.mark.parametrize("method", [
+    "initialize", "authenticate", "session/new", "session/load", "session/set_config_option", "session/set_mode",
+])
+def test_startup_crash_reason_reaches_the_failed_message_summary(tmp_path, monkeypatch, method):
+    connection = acp_agent.Connection([], {}, tmp_path, lambda *_: None, "Gemini", None)
+    crashed = 'Gemini ended: Error: could not read "/work/__init__.py"'
+
+    def send(method, params, on_answer):
+        on_answer({"error": {"message": f"Delivery uncertain: {crashed}"}})
+
+    monkeypatch.setattr(connection, "send", send)
+    with pytest.raises(AcpError, match="no prompt was sent") as error:
+        connection.request(method, {})
+    summary = store.failure_sentence({"new_cwd": str(tmp_path), "detail": str(error.value)}, {})
+    assert summary.endswith(f"{crashed}; no prompt was sent")
+
+
+@pytest.mark.parametrize("fails", ["silent", "broken"])
+def test_a_setup_request_that_times_out_or_breaks_says_no_prompt_was_sent(tmp_path, monkeypatch, fails):
+    connection = acp_agent.Connection([], {}, tmp_path, lambda *_: None, "Grok", None)
+
+    def send(method, params, on_answer):
+        if fails == "broken":
+            raise AcpError("Delivery uncertain: the connection to Grok broke")
+
+    monkeypatch.setattr(connection, "send", send)
+    with pytest.raises(AcpError, match="no prompt was sent$") as error:
+        connection.request("session/load", {}, timeout=0.01)
+    summary = store.failure_sentence({"new_cwd": None, "session_id": SESSION_A, "detail": str(error.value)}, {})
+    assert summary.startswith("The message to session 11111111 was not delivered: "), summary
+
+
+def test_a_prompt_whose_instruction_cannot_be_kept_leaves_the_session_free_for_a_retry(
+        gemini: AcpAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sid = start(gemini, tmp_path, "Say hello", "default")
+    wait_until(lambda: idle(gemini, sid))
+    add_part = gemini._add_part
+
+    def locked(session_id: str, part: dict) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(gemini, "_add_part", locked)
+    with pytest.raises(sqlite3.OperationalError):
+        gemini.send(sid, "first try", restart=False)
+    assert sid not in gemini._active and sid not in gemini._prompts
+    monkeypatch.setattr(gemini, "_add_part", add_part)
+    gemini.send(sid, "Say hello again", restart=False)
+    wait_until(lambda: idle(gemini, sid))
 
 
 def test_a_failed_prompts_late_answer_leaves_the_retry_running(gemini: AcpAgent, tmp_path: Path,
@@ -1102,6 +1207,21 @@ def test_a_link_into_a_hidden_home_folder_still_asks(tmp_path: Path) -> None:
     assert safe_shell.safe("cat plain", str(work), home)
     assert not safe_shell.safe("cat link", str(work), home)
     assert not safe_shell.safe("cat l*", str(work), home)
+
+
+def test_a_quoted_slash_after_a_tilde_is_checked_where_bash_reads(tmp_path: Path) -> None:
+    # Bash expands `~` only when an unquoted `/` or the word's end follows it; `~"/x"` names `./~/x`.
+    home = tmp_path / "home"
+    (home / ".hidden").mkdir(parents=True)
+    (home / ".hidden" / "token").write_text("x")
+    (home / "token").write_text("x")
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "~").symlink_to(home / ".hidden")
+    for command in ('cat ~"/token"', "cat ~'/token'", "cat ~\\/token", 'cat ~""/token'):
+        assert not safe_shell.safe(command, str(work), str(home)), command
+    assert safe_shell.safe("cat ~/token", str(work), str(home))
+    assert safe_shell.safe('cat ~/"token"', str(work), str(home))
 
 
 def test_a_glob_that_matches_an_option_still_asks(tmp_path: Path) -> None:

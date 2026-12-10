@@ -36,4 +36,5 @@ print("Claude authentication successful", flush=True)
 if code.startswith("unsaved"):
     print("Claude authentication failed: failed to save auth: disk full", flush=True)
     sys.exit(0)
-print("Claude authentication successful! Saved to claude-you@example.com.json", flush=True)
+print("Authentication saved to /var/lib/hub/auth/claude-you@example.com.json", flush=True)
+print("Claude authentication successful!", flush=True)

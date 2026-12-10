@@ -1,4 +1,4 @@
-// Run with PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node tests/browser/call_folder.cjs.
+// Run with node tests/browser/call_folder.cjs.
 // Uses the keyboard fixture's isolated database; never touches live work or real agents.
 //
 // PERM-26: at desktop and phone width, in light and dark,
@@ -14,7 +14,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 const { spawn } = require("node:child_process");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const root = path.resolve(__dirname, "../..");
 const work = workFolder("cockpit-call-folder-");
 const python = path.join(root, ".venv/bin/python");

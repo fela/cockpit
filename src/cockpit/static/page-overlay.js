@@ -515,10 +515,18 @@
     leaving.querySelector("iframe.page-overlay-next")?.remove();
     if (leaving.classList.contains("page-overlay-loading-page")) leaving.querySelector("iframe")?.remove();
     const to = wasBeside || !PHONE.matches ? "translateX(100%)" : "translateY(100%)";
+    // The link the page was opened from; a redraw may have drawn it anew on its card.
+    const from = opener, place = openerPlace;
+    const openedFrom = () => from && from.isConnected ? from : place && [...(cardIn(place.home, place.stepId)
+      ?.querySelectorAll(`a[href="${CSS.escape(place.href)}"]`) || [])].find((each) => each.getClientRects().length > 0);
     const gone = () => {
       if (leaving.open) leaving.close();
       leaving.remove();
       if (!dialog) document.documentElement.classList.remove("page-overlay-open");
+      // A modal layer (on a phone) keeps the keyboard from the main page until it closes, and the card may have
+      // been drawn anew during the slide away.
+      const link = dialog ? null : openedFrom();
+      if (link && keyboardInLayer(leaving)) link.focus({ preventScroll: true });
     };
     // The layer takes no more clicks while it slides away.
     leaving.inert = true;
@@ -532,11 +540,8 @@
     animate(leaving, [{ transform: "none" }, { transform: to }], OUT_MS).then(gone);
     layOut(false);
     beside = null;
-    // The keyboard goes back to the link the page was opened from, while the main page still has it; a redraw may
-    // have drawn that link anew on its card.
-    const link = opener && opener.isConnected ? opener : openerPlace && [...(cardIn(openerPlace.home, openerPlace.stepId)
-      ?.querySelectorAll(`a[href="${CSS.escape(openerPlace.href)}"]`) || [])].find((each) => each.getClientRects().length > 0);
-    if (link) link.focus({ preventScroll: true });
+    // The keyboard goes back to the link the page was opened from, while the main page still has it.
+    openedFrom()?.focus({ preventScroll: true });
     opener = null;
     openerPlace = null;
     if (back && pushed) {

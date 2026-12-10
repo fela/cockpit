@@ -15,6 +15,9 @@ const HUB_POLL_MS = 15e3;
 const NO_HUB_POLL_MS = 60e3;
 // While Cockpit's first reading of the hub is under way.
 const FIRST_READ_MS = 2e3;
+// While a sign-in waits for the user, and for the minute after one finished while its account's name has not come:
+// the card follows a sign-in finished on another page, and names the account, within seconds.
+const SIGN_IN_POLL_MS = 3e3;
 // A restart waits for its command and then for the hub to answer again (hub.py, RESTART_SECONDS and BACK_SECONDS).
 const RESTART_TRY_MS = 120e3;
 // The hub's ways of sharing requests among one provider's accounts.
@@ -26,10 +29,16 @@ const ROUTINGS = [
 
 // `hub`: Cockpit's last answer, undefined before the first, null on a machine without a hub. `loads` counts the reads
 // and the changes, so an answer that was asked for before a newer one is dropped. `busy` says in words which change
-// is on its way. `address`: what the user typed into the Claude sign-in's field so far. `none`: whether usage.js was
-// last told that the machine has no hub, undefined before the first answer.
+// is on its way. `none`: whether usage.js was last told that the machine has no hub, undefined before the first answer.
 // `unread`: Cockpit's last answer did not arrive, which the hub's red line says until one does.
-const hubUi = { hub: undefined, loads: 0, busy: "", address: "", none: undefined, unread: false };
+// The Claude sign-in's card: `address` is what its field holds, `sending` whether the page is sending it to the hub,
+// `refusal` what the hub, or the clipboard, last said against it, `sent` the addresses the page sent, which it
+// does not take from the clipboard a second time. All four belong to one sign-in, whose state is `attempt`
+// (freshAddress). `started`: for each provider, whether this page's
+// last sign-in came from Add account ("add") or an account's Sign in again ("again"). `finished`: for each provider,
+// when the last sign-in the user knows of finished: the one before the page loaded, then each whose card they closed.
+const hubUi = { hub: undefined, loads: 0, busy: "", none: undefined, unread: false,
+  address: "", sending: false, refusal: "", sent: new Set(), attempt: "", started: {}, finished: null };
 let hubTimer = null;
 
 function answered(response, data) {
@@ -55,9 +64,9 @@ function confirmDialog() {
 const drawn = {};
 function show(id, from, build) {
   const key = JSON.stringify(from);
-  if (drawn[id] === key) return;
+  if (drawn[id] === key) return false;
   const part = document.getElementById(id);
-  if (part.querySelector("details.menu[open]") || confirmDialog().open) return;
+  if (part.querySelector("details.menu[open]") || confirmDialog().open) return false;
   const focused = part.contains(document.activeElement) && document.activeElement;
   const account = focused && focused.closest(".hub-account");
   const control = account && (focused.matches(".hub-more > summary") ? ".hub-more > summary" : focused.matches(".hub-keys > button") ? ".hub-keys > button" : null);
@@ -69,6 +78,7 @@ function show(id, from, build) {
     const next = row && row.querySelector(control);
     (next && !next.disabled ? next : row && row.querySelector(".hub-more > summary"))?.focus({ preventScroll: true });
   }
+  return true;
 }
 
 function count(number) {
@@ -211,7 +221,7 @@ function mainKey(account, hub) {
   if (account.state === "signed_out" && account.provider in HUB_PROVIDERS && account.provider in hub.sign_in) {
     return key("Sign in again", `Starts a new ${hubProvider(account.provider)} sign-in`,
       Boolean(hubUi.busy) || signingIn(hub, account.provider),
-      () => startSignIn(account.provider));
+      () => startSignIn(account.provider, "again"));
   }
   return null;
 }
@@ -256,15 +266,21 @@ function renderAccountActions(hub) {
       h("summary", { class: "button small primary" }, Icons.icon("plus"), "Add account"),
       providers.map((provider) => ({
         icon: provider, text: `${hubProvider(provider)} account`, title: `Signs a ${hubProvider(provider)} account into the hub`,
-        disabled: Boolean(hubUi.busy) || signingIn(hub, provider), press: () => startSignIn(provider),
+        disabled: Boolean(hubUi.busy) || signingIn(hub, provider), press: () => startSignIn(provider, "add"),
       })));
   });
-  show("hub-sign-ins", [hub.error, hub.sign_in], () => {
+  const claude = hub.sign_in.claude && hub.sign_in.claude.waiting;
+  // A Claude sign-in started in another tab takes the place of the one this page knew.
+  if (claude && attemptState(claude) !== hubUi.attempt) freshAddress(attemptState(claude));
+  // The field keeps the focus through a redraw of its card, and takes it when the card shows and nothing else has it.
+  const typing = Boolean(document.activeElement && document.activeElement.matches(".hub-address"));
+  const drew = show("hub-sign-ins", [hub.error, hub.sign_in, hubUi.sending, hubUi.refusal, hubUi.finished, hubUi.started, Boolean(hubUi.busy)], () => {
     const open = hub.error ? [] : Object.keys(HUB_PROVIDERS)
-      .filter((provider) => hub.sign_in[provider] && (hub.sign_in[provider].waiting || hub.sign_in[provider].error));
+      .filter((provider) => hub.sign_in[provider] && signInShows(provider, hub.sign_in[provider]));
     return open.length ? h("div", { class: "cards hub-sign-ins" },
       open.map((provider) => signInCard(provider, hub.sign_in[provider]))) : [];
   });
+  if (drew) focusAddress(typing);
 }
 
 function renderAccountList(hub) {
@@ -327,35 +343,131 @@ function codexWaiting(waiting) {
     h("p", { class: "codex-sign-in-note", text: `Device-code sign-in must be on in ChatGPT's security settings. OpenAI signs in whichever account your browser has open. The code ends at ${clock(waiting.ends_at)}.` }));
 }
 
-function claudeWaiting(waiting) {
-  if (waiting.checking) return h("p", { class: "codex-sign-in-note", text: "The hub is checking the address from Claude's page." });
-  const field = h("input", { class: "field hub-address", type: "text", "data-credential": true, autocomplete: "off", spellcheck: "false",
-    "aria-label": "Address of the page Claude sent you to", placeholder: "http://localhost:…",
-    oninput: (event) => { hubUi.address = event.target.value; } });
-  field.value = hubUi.address;
-  return h("form", { class: "codex-sign-in", onsubmit: (event) => { event.preventDefault(); sendAddress(field.value.trim()); } },
-    h("p", { class: "codex-sign-in-note", text: "Sign in on Claude's page and press Authorize. Claude then sends you to a localhost page that does not load: paste its whole address here." }),
-    field,
-    h("div", { class: "codex-sign-in-keys" },
-      h("button", { class: "button primary", type: "submit" }, "Send the address to the hub"),
-      h("a", { class: "button ghost", href: waiting.url, target: "_blank", rel: "noopener noreferrer", text: "Open Claude's page again" })),
-    h("p", { class: "codex-sign-in-note", text: `The sign-in ends at ${clock(waiting.ends_at)}.` }));
+// The state in a text that is the address Claude's page ends on, whole or its query alone; "" for any other text.
+function callbackState(text) {
+  const address = text.trim();
+  if (!address || /\s/.test(address)) return "";
+  const query = new URLSearchParams(address.slice(address.indexOf("?") + 1).split("#")[0]);
+  return query.has("code") || query.has("error") ? query.get("state") || "" : "";
 }
 
-// A sign-in that waits for the user, or how the last one ended.
+// The state of a waiting Claude sign-in: its link carries it, and the address Claude sends the browser to repeats it.
+// "" on a page that is not the user's, which gets no link.
+function attemptState(waiting) {
+  return waiting.url ? new URL(waiting.url).searchParams.get("state") || "" : "";
+}
+
+// Whether a text is the address this very sign-in ends on. Only that one is sent without the user's Send: the
+// address of any other sign-in, Claude's or another service's, holds a code that is not Cockpit's to take.
+function ownAddress(text, waiting) {
+  const state = callbackState(text);
+  return state !== "" && state === attemptState(waiting);
+}
+
+// The field, what was said against its address and the addresses sent belong to one Claude sign-in, named by its
+// state: the next one, started here or in another tab, begins with none of them.
+function freshAddress(attempt) {
+  hubUi.attempt = attempt;
+  hubUi.address = "";
+  hubUi.refusal = "";
+  hubUi.sent = new Set();
+}
+
+// Claude's sign-in ends on a page of the user's own machine, which does not load: its address holds the code the hub
+// needs. Pasting that address sends it at once, in the field or anywhere else on the page; the key pastes it from the
+// clipboard, or sends what was typed. Any other paste stays in the field for the user to send. A refusal shows under
+// the field, the address still in it.
+function claudeWaiting(waiting) {
+  const checking = waiting.checking || hubUi.sending;
+  const key = h("button", { class: "button primary hub-address-key", type: "submit", disabled: checking },
+    checking ? "Checking…" : hubUi.address.trim() ? "Send" : "Paste");
+  const field = h("input", { class: "field hub-address", type: "text", "data-credential": true, autocomplete: "off", spellcheck: "false",
+    "aria-label": "Address of the page that did not load", placeholder: "http://localhost:54545/callback?code=…", readonly: checking,
+    oninput: (event) => {
+      hubUi.address = event.target.value;
+      key.textContent = hubUi.address.trim() ? "Send" : "Paste";
+    },
+    onpaste: (event) => {
+      const pasted = event.clipboardData.getData("text");
+      const waits = claudeWaits();
+      if (!waits || !ownAddress(pasted, waits)) return;
+      event.preventDefault();
+      sendAddress(pasted.trim());
+    } });
+  field.value = hubUi.address;
+  return h("form", { class: "hub-claude-sign-in", onsubmit: (event) => {
+    event.preventDefault();
+    if (field.value.trim()) sendAddress(field.value.trim());
+    else pasteAddress();
+  } },
+  h("ol", { class: "hub-steps" },
+    h("li", {}, "Authorize on ", h("a", { href: waiting.url, target: "_blank", rel: "noopener noreferrer", text: "Claude's page" })),
+    h("li", { text: "Copy the address of the page that does not load" }),
+    h("li", { text: "Paste it here" })),
+  h("div", { class: "hub-address-row" }, field, key),
+  checking ? h("p", { class: "codex-sign-in-note hub-checking", text: "The hub is checking the address" })
+    : hubUi.refusal ? h("p", { class: "codex-sign-in-note hub-refused", role: "alert", text: hubUi.refusal })
+      : h("p", { class: "codex-sign-in-note hub-ends", text: `Ends at ${clock(waiting.ends_at)}` }));
+}
+
+// The account a finished sign-in saved, until the user closes the card. Claude and OpenAI sign in whichever account
+// the browser has open, so the card names the account, and says so when the hub held it already.
+function signedInCard(provider, status) {
+  const account = status.signed_in || { email: "", renewed: false };
+  const who = account.email || `${hubProvider(provider)} account`;
+  return h("div", { class: "spend-card hub-sign-in hub-signed-in" },
+    h("div", { class: "hub-signed-in-head" },
+      Icons.icon("check"),
+      h("div", { class: "hub-account-who", text: `${who} ${account.renewed ? "is signed in again" : "is signed in"}` }),
+      h("button", { class: "button small ghost icon-only", type: "button", title: "Close", "aria-label": "Close",
+        onclick: () => {
+          hubUi.finished[provider] = status.finished_at;
+          renderHub();
+        } }, Icons.icon("x"))),
+    account.renewed && hubUi.started[provider] !== "again" && h("p", { class: "codex-sign-in-note",
+      text: `The hub held this account already. To add another, switch accounts on ${provider === "claude" ? "claude.ai" : "chatgpt.com"} first` }));
+}
+
+// A sign-in that waits for the user, one that just finished, or how the last one failed.
 function signInCard(provider, status) {
   const name = hubProvider(provider);
   const waiting = status.waiting;
+  if (waiting) {
+    return h("div", { class: "spend-card hub-sign-in" },
+      h("div", { class: "hub-account-who", text: `Signing in a ${name} account` }),
+      provider === "codex" ? codexWaiting(waiting) : claudeWaiting(waiting));
+  }
+  if (!status.error) return signedInCard(provider, status);
   return h("div", { class: "spend-card hub-sign-in" },
-    h("div", { class: "hub-account-who", text: `Signing in a ${name} account` }),
-    waiting ? (provider === "codex" ? codexWaiting(waiting) : claudeWaiting(waiting))
-      : h("p", { class: "hub-said", text: `The last ${name} sign-in ended: ${status.error}` }));
+    h("div", { class: "hub-account-who", text: `The ${name} sign-in ended` }),
+    h("p", { class: "codex-sign-in-note hub-refused", text: sentence(status.error) }),
+    h("div", { class: "codex-sign-in-keys" },
+      h("button", { class: "button primary", type: "button", disabled: Boolean(hubUi.busy), onclick: () => startSignIn(provider, hubUi.started[provider] || "add") }, "Start again")));
 }
 
-// Starts the hub's sign-in for a provider. Claude's page opens in a tab made at the press, which the browser lets
-// through; the link goes into it once the hub gave it. Codex's code then shows on its card.
-async function startSignIn(provider) {
+// Whether a provider's sign-in has a card: one waits, the last one failed, or one finished since the page loaded and
+// its card was not closed.
+function signInShows(provider, status) {
+  return Boolean(status.waiting || status.error || (status.finished_at && status.finished_at !== hubUi.finished[provider]));
+}
+
+function signInMoves(hub) {
+  return Object.entries(hub.sign_in).some(([provider, status]) => status.waiting
+    || (signInShows(provider, status) && !status.error && !(status.signed_in && status.signed_in.email)
+      && Date.now() - Date.parse(status.finished_at) < 60e3));
+}
+
+function sentence(words) {
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+// Starts the hub's sign-in for a provider: `how` is "add" from Add account and "again" from an account's Sign in
+// again. Claude's page opens in a tab made at the press, which the browser lets through; the link goes into it once
+// the hub gave it. Codex's code then shows on its card.
+async function startSignIn(provider, how) {
   const tab = provider === "claude" ? window.open("", "_blank") : null;
+  hubUi.started[provider] = how;
+  if (provider === "claude") freshAddress("");
   const data = await change(`Starting the ${hubProvider(provider)} sign-in`, `/api/hub/${provider}/sign-in`, {}, TRY_MS);
   if (!tab) return;
   if (!data) {
@@ -366,23 +478,111 @@ async function startSignIn(provider) {
   tab.location.href = data.url;
 }
 
+// The Claude sign-in that can take an address from this page: one with a link, which only the user's own page gets.
+function claudeWaits() {
+  const hub = hubUi.hub;
+  const waiting = hub && hub.accounts && !hub.error && hub.sign_in.claude && hub.sign_in.claude.waiting;
+  return waiting && waiting.url && !waiting.checking && !hubUi.sending ? waiting : null;
+}
+
 // The address Claude sent the browser to holds the sign-in's code, which works once: it is sent once from this page
 // and never kept in the browser's storage for a later try, the way other changes are.
 async function sendAddress(address) {
-  if (!address) return;
-  hubUi.busy = "Sending the address to the hub";
+  if (hubUi.sending) return;
+  hubUi.sending = true;
+  hubUi.address = address;
+  hubUi.sent.add(address);
+  hubUi.refusal = "";
+  hubUi.busy = "Checking the address";
   renderHub();
   try {
     const response = await fetch("/api/hub/claude/callback", jsonPost({ address }));
     answered(response, await answerJson(response));
     hubUi.address = "";
-    hubBanner("");
+    // The card keeps saying Checking until the read that shows the account signed in.
+    await loadHub();
   } catch (error) {
     logError("sending the hub the address from Claude's page", error);
-    hubBanner(`The hub did not take the address: ${error.message}`);
+    hubUi.refusal = sentence(error.message);
   }
+  hubUi.sending = false;
   hubUi.busy = "";
-  loadHub();
+  renderHub();
+  if (hubUi.refusal) loadHub();
+}
+
+// The key's paste: the browser asks the user before it lets the page read the clipboard.
+async function pasteAddress() {
+  let text;
+  try {
+    text = await navigator.clipboard.readText();
+  } catch (error) {
+    // The browser, or the user, kept the clipboard from the page: the keyboard's paste still works in the field.
+    hubUi.refusal = "The browser kept the clipboard: paste into the field";
+    renderHub();
+    return;
+  }
+  const waiting = claudeWaits();
+  if (!waiting) return;
+  if (ownAddress(text, waiting)) {
+    sendAddress(text.trim());
+    return;
+  }
+  hubUi.refusal = callbackState(text)
+    ? "The clipboard holds the address of another sign-in: open Claude's page from this card and copy the address it sends you to"
+    : "The clipboard holds no address from Claude: copy the address of the page that did not load";
+  renderHub();
+}
+
+// Back on the page with the address copied, a browser that already lets Cockpit read the clipboard needs no paste: the
+// page takes the address of this very sign-in from it. Any other browser, and any other clipboard, waits for the
+// user's paste.
+async function takeCopiedAddress() {
+  if (!claudeWaits() || !document.hasFocus()) return;
+  let text;
+  try {
+    if ((await navigator.permissions.query({ name: "clipboard-read" })).state !== "granted") return;
+    // The permission answers later too: the clipboard is read only on the page the user is still on.
+    if (!claudeWaits() || !document.hasFocus()) return;
+    text = await navigator.clipboard.readText();
+  } catch (error) {
+    // A browser without this permission, or one that keeps the clipboard from the page.
+    return;
+  }
+  // The clipboard answers later: by then the user may have left the page, or another sign-in may wait.
+  const waiting = claudeWaits();
+  if (!waiting || !document.hasFocus()) return;
+  // An address this page sent before stays the user's to send again: its code works once.
+  if (ownAddress(text, waiting) && !hubUi.sent.has(text.trim())) sendAddress(text.trim());
+}
+
+// The field takes the focus when nothing else on the page has it, or when it had it before its card was drawn again.
+function focusAddress(had) {
+  const field = document.querySelector(".hub-address:not([readonly])");
+  const active = document.activeElement;
+  if (field && (had || !active || active === document.body)) field.focus({ preventScroll: true });
+}
+
+function wireSignIn() {
+  // A paste anywhere on the page, outside a field, while Claude's sign-in waits.
+  document.addEventListener("paste", (event) => {
+    if (event.target.closest && event.target.closest("input, textarea, [contenteditable]")) return;
+    const waiting = claudeWaits();
+    if (!waiting) return;
+    const pasted = event.clipboardData ? event.clipboardData.getData("text") : "";
+    if (!ownAddress(pasted, waiting)) return;
+    event.preventDefault();
+    sendAddress(pasted.trim());
+  });
+  // Back from Claude's page, the field has the focus unless the user was typing in another one.
+  const back = () => {
+    if (document.visibilityState !== "visible") return;
+    const active = document.activeElement;
+    focusAddress(!(active && active.matches("input, textarea, select, [contenteditable]")));
+    takeCopiedAddress();
+  };
+  window.addEventListener("focus", back);
+  document.addEventListener("visibilitychange", back);
 }
 
 // The requests the hub answered with an error, when there are any, under the hub's service in its fold.
@@ -532,8 +732,12 @@ async function loadHub() {
     const data = await api("/api/hub");
     if (mine !== hubUi.loads) return;
     hubUi.hub = data.hub;
+    if (data.hub && !hubUi.finished) {
+      hubUi.finished = Object.fromEntries(Object.entries(data.hub.sign_in).map(([provider, status]) => [provider, status.finished_at]));
+    }
     if (data.hub === null) wait = NO_HUB_POLL_MS;
     else if (data.hub.accounts === null) wait = FIRST_READ_MS;
+    else if (signInMoves(data.hub)) wait = SIGN_IN_POLL_MS;
     if (hubUi.unread) hubBanner("");
     hubUi.unread = false;
     renderHub();
@@ -615,6 +819,7 @@ window.cockpitUsagePart = {
   ownsLimits: () => hubUi.hub !== null,
   start: () => {
     wireConfirm();
+    wireSignIn();
     loadHub();
   },
 };

@@ -162,6 +162,66 @@ def test_codex_plan_labels_identify_the_500_plan(plan, label):
     assert found["plan_label"] == "Pro $500"
 
 
+def five_hours(account: dict[str, Any]) -> int | None:
+    return next(each["used"] for each in account["windows"] if each["key"] == "five_hour")
+
+
+def test_a_codex_plan_that_ended_shows_without_the_old_plans_readings(fake_hub, tmp_path):
+    # The paid plan ended: the hub renewed the sign-in after the last request, and the sign-in now says free.
+    paid = CODEX_SEEN | {"signals": CODEX_SEEN["signals"] | {"X-Codex-Plan-Type": "promax"}}
+    ended = CODEX | {"quota": paid, "model_quotas": {"gpt-6.2-sol": paid},
+                     "id_token": {"plan_type": "free"}, "last_refresh": "2026-11-09T11:52:00.123456789Z"}
+    fake_hub.credentials = [ended]
+    fake_hub.relay_answers = {"1": (200, {"plan_type": "free", "rate_limit": None})}
+    found = reader(fake_hub, tmp_path)
+    [codex] = found.refresh(NOW)["accounts"]
+    assert (codex["plan"], codex["plan_label"], codex["limits_at"], codex["week"]["used"]) == ("free", "free", None, None)
+    # A request on the free plan naming no week leaves out the week the paid plan's record still names.
+    free = {"observed_at": "2026-11-09T12:10:00Z", "signals": {
+        "X-Codex-Plan-Type": "free", "X-Codex-Primary-Used-Percent": "5", "X-Codex-Primary-Window-Minutes": "300",
+        "X-Codex-Primary-Reset-At": str(int(NOW.timestamp()) + 3600)}}
+    fake_hub.credentials = [ended | {"quota": free}]
+    [codex] = found.refresh(at_minutes(10))["accounts"]
+    assert (codex["plan_label"], five_hours(codex), codex["week"]["used"]) == ("free", 5, None)
+    # A later renewal on the same plan keeps the free plan's readings.
+    fake_hub.credentials = [ended | {"quota": free, "last_refresh": "2026-11-09T12:20:00Z"}]
+    [codex] = found.refresh(at_minutes(20))["accounts"]
+    assert (codex["plan_label"], five_hours(codex)) == ("free", 5)
+
+
+def test_a_check_after_a_sign_in_naming_an_old_plan_gives_the_plan_back(fake_hub, tmp_path):
+    # The renewed sign-in still names the plan before the one the requests name; the check that follows wins.
+    fake_hub.credentials = [CODEX | {"quota": CODEX_SEEN, "last_refresh": "2026-11-09T11:55:00Z"}]
+    fake_hub.relay_answers = {"1": (200, CODEX_ANSWER)}
+    [codex] = reader(fake_hub, tmp_path).refresh(NOW)["accounts"]
+    assert len(fake_hub.relayed) == 1
+    assert (codex["plan_label"], codex["week"]["used"], codex["limits_at"]) == ("pro", 3, "2026-11-09T12:00:00Z")
+
+
+def test_a_request_and_a_renewal_in_one_second_go_in_the_order_they_came():
+    request = CODEX | {"quota": CODEX_SEEN, "id_token": {"plan_type": "free"}}
+    renewed_before = request | {"last_refresh": "2026-11-09T11:50:00.1Z"}
+    found = hub.account(renewed_before, hub.limits_now(renewed_before, {}, NOW.timestamp()), NOW.timestamp(), "")
+    assert (found["plan_label"], found["week"]["used"]) == ("pro", 40)
+    renewed_after = request | {"last_refresh": "2026-11-09T11:50:00.2Z"}
+    assert hub.limits_now(renewed_after, {}, NOW.timestamp())["plan"] == "free"
+
+
+def test_a_renewed_sign_in_on_the_same_plan_or_an_older_one_keeps_the_reading():
+    for renewed in ({"id_token": {"plan_type": "pro"}, "last_refresh": "2026-11-09T11:52:00Z"},
+                    {"id_token": {"plan_type": "Pro"}, "last_refresh": "2026-11-09T11:52:00Z"},
+                    {"id_token": {"plan_type": "free"}, "last_refresh": "2026-11-09T11:40:00Z"}):
+        kept = CODEX | {"quota": CODEX_SEEN} | renewed
+        found = hub.account(kept, hub.limits_now(kept, {}, NOW.timestamp()), NOW.timestamp(), "")
+        assert (found["plan_label"], found["week"]["used"]) == ("pro", 40)
+
+
+def test_a_request_time_without_an_offset_is_in_utc_beside_a_renewal():
+    request = CODEX | {"quota": CODEX_SEEN | {"observed_at": "2026-11-09T11:50:00"}, "id_token": {"plan_type": "free"}}
+    assert hub.limits_now(request | {"last_refresh": "2026-11-09T11:40:00Z"}, {}, NOW.timestamp())["plan"] == "pro"
+    assert hub.limits_now(request | {"last_refresh": "2026-11-09T11:52:00Z"}, {}, NOW.timestamp())["plan"] == "free"
+
+
 def test_a_weekly_limit_for_a_model_cockpit_cannot_name_is_logged_and_left_out(caplog):
     unnamed = CLAUDE_SEEN["signals"] | {"Anthropic-Ratelimit-Unified-7d_zz-Utilization": "0.2", "Anthropic-Ratelimit-Unified-7d_zz-Reset": "1"}
     cred = CLAUDE | {"quota": CLAUDE_SEEN | {"signals": unnamed}}
@@ -369,6 +429,9 @@ def test_a_claude_accounts_banked_reset_adds_no_room_to_its_week(monkeypatch):
 @pytest.mark.parametrize(("fields", "state"), [
     ({"disabled": True}, "disabled"),
     ({"requires_sign_in": True}, "signed_out"),
+    # A Claude account whose renewal token has expired.
+    ({"unavailable": True, "refresh_error": {"code": "invalid_grant", "http_status": 400}}, "signed_out"),
+    ({"unavailable": True, "refresh_error": {"code": "server_error", "http_status": 500}}, "cooling"),
     ({"unavailable": True, "next_retry_after": "2026-11-09T13:00:00Z"}, "cooling"),
     ({"quota_blocked": True}, "cooling"),
 ])
@@ -957,6 +1020,9 @@ def test_signing_in_shows_the_link_and_code_and_the_new_account(hub_world, fake_
     done = until(lambda: (found := hub_state(world, world.user()))["sign_in"]["codex"]["finished_at"] and found)
     assert done["sign_in"]["codex"]["waiting"] is None and done["sign_in"]["codex"]["error"] == ""
     until(lambda: [each["email"] for each in hub_state(world, world.user())["accounts"] or []] == ["me@example.com"])
+    # The page learns which account the sign-in saved, once a read lists it; an agent does not.
+    assert hub_state(world, world.user())["sign_in"]["codex"]["signed_in"] == {"email": "me@example.com", "renewed": False}
+    assert hub_state(world, world.agent())["sign_in"]["codex"]["signed_in"] is None
     assert "WXYZ-1234" not in caplog.text and KEY not in caplog.text
 
 
@@ -1038,8 +1104,22 @@ def test_claude_signs_in_with_the_address_its_page_sent_the_browser_to(hub_world
                              headers=world.user()).status_code == 200
     found = hub_state(world, world.user())["sign_in"]["claude"]
     assert found["waiting"] is None and found["error"] == "" and found["finished_at"]
+    assert found["signed_in"]["renewed"] is False
     until(lambda: [each["email"] for each in hub_state(world, world.user())["accounts"] or []] == ["you@example.com"])
+    assert hub_state(world, world.user())["sign_in"]["claude"]["signed_in"] == {"email": "you@example.com", "renewed": False}
+    assert hub_state(world, world.agent())["sign_in"]["claude"]["signed_in"] is None
     assert secret not in caplog.text and CLAUDE_STATE not in caplog.text
+
+
+def test_a_sign_in_that_saved_an_account_the_hub_held_already_says_so(hub_world, fake_hub):
+    world = hub_world
+    fake_hub.credentials = [CLAUDE]
+    until(lambda: hub_state(world, world.user())["accounts"])
+    assert hub_state(world, world.user())["sign_in"]["claude"]["signed_in"] is None
+    world.client.post("/api/hub/claude/sign-in", headers=world.user())
+    assert world.client.post("/api/hub/claude/callback", json={"address": callback("good-code")},
+                             headers=world.user()).status_code == 200
+    assert hub_state(world, world.user())["sign_in"]["claude"]["signed_in"] == {"email": "you@example.com", "renewed": True}
 
 
 def test_a_refused_claude_address_reports_the_hubs_words_without_the_code(hub_world):

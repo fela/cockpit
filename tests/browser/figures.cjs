@@ -28,7 +28,6 @@ const { workFolder } = require("./work.cjs");
 const zlib = require("node:zlib");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -45,7 +44,7 @@ const FULL = "<!doctype html><style>body{min-height:100vh}</style><p>One short l
 const GROW = `<!doctype html><style>html,body{height:100%;margin:0}</style><div id="grow" style="height:30px"></div>
 <script>setTimeout(() => { document.getElementById("grow").style.height = "240px"; }, 1500);</script>`;
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

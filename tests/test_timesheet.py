@@ -197,7 +197,7 @@ def test_progress_estimates_on_finished_items_are_checked_against_the_users_time
     assert timesheet.progress_check(conn, True) is None
 
 
-def test_the_bar_is_corrected_only_once_enough_estimates_are_checked(conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_correction_waits_for_enough_checked_estimates(conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
     conn.execute("UPDATE items SET stage = 'done', done_at = '2026-01-06T18:00:00Z' WHERE id = 1")
     _span(conn, 1, "2026-01-06T09:00:00Z", "2026-01-06T11:00:00Z")
     conn.execute(
@@ -206,11 +206,21 @@ def test_the_bar_is_corrected_only_once_enough_estimates_are_checked(conn: sqlit
     )
     check = {"items": 1, "estimates": 2, "median_gap": 30, "median_off": 30}
     assert timesheet.progress_check(conn, True) == check
-    assert timesheet.progress_correction(conn) is None
+    assert timesheet.progress_correction(check) is None
     monkeypatch.setattr(timesheet, "CORRECTION_FROM", {"estimates": 2, "items": 1})
-    assert timesheet.progress_correction(conn) == check
+    assert timesheet.progress_correction(check) == check
     monkeypatch.setattr(timesheet, "CORRECTION_FROM", {"estimates": 2, "items": 2})
-    assert timesheet.progress_correction(conn) is None
+    assert timesheet.progress_correction(check) is None
+
+
+def test_page_state_leaves_the_finished_history_unread(conn: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cockpit import store
+
+    def unread(*args: object) -> None:
+        raise AssertionError("the page has no use for the progress check; Your time reads it")
+
+    monkeypatch.setattr(timesheet, "progress_check", unread)
+    assert "progress_correction" not in store.page_state(conn, "user", [], [], tmp_path, set())
 
 
 def test_progress_check_reads_a_large_finished_history_in_a_few_queries(conn):

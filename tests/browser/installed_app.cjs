@@ -18,9 +18,8 @@ const http = require("node:http");
 const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const ROOT = path.resolve(__dirname, "..", "..");
 const PYTHON = path.join(ROOT, ".venv", "bin", "python");
@@ -46,8 +45,10 @@ function buildCopy(prefix, change) {
   return copy;
 }
 
-async function startServer(copy) {
-  const work = workFolder("cockpit-installed-");
+// A deploy keeps Cockpit's data folder, and the pages' offline store belongs to its database: a server on another
+// folder answers as another sign-in. The old server's cookie.json goes first, so only the new server's is read.
+async function startServer(copy, work) {
+  fs.rmSync(path.join(work, "cookie.json"), { force: true });
   const server = spawn(PYTHON, [path.join(copy, "tests", "browser", "serve_preview.py"), work], { stdio: ["ignore", "inherit", "inherit"] });
   server.unref();
   const file = path.join(work, "cookie.json");
@@ -129,7 +130,8 @@ async function main() {
   });
   const shots = workFolder("cockpit-installed-shots-");
   const front = await proxy();
-  let running = await startServer(before);
+  const dataFolder = workFolder("cockpit-installed-");
+  let running = await startServer(before, dataFolder);
   front.point(running.info.origin);
   let browser = null;
   try {
@@ -275,7 +277,7 @@ async function main() {
     for (const { place, page } of open_pages) {
       check(`${place} stays on screen while Cockpit restarts`, await page.evaluate(() => window.sameLoad === true), "it reloaded");
     }
-    running = await startServer(after);
+    running = await startServer(after, dataFolder);
     front.point(running.info.origin);
 
     for (const { place, page } of open_pages) {

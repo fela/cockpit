@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const root = path.resolve(__dirname, "../../src/cockpit/static");
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.BROWSER_EXECUTABLE });

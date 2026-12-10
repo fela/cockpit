@@ -1,7 +1,7 @@
 // Real-page slow polling and stale prefetched transcript recovery on a synthetic board.
 "use strict";
 const assert = require("node:assert/strict");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const { startPreview } = require("./work.cjs");
 
 async function main() {
