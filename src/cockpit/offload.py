@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
-from cockpit import config, db, page_errors
+from cockpit import agent_git, config, db, page_errors
 
 WRAPPER_NAME = "cockpit-offload"
 # The programs whose runs may go to the offload host: test runners, bun, npm, and node and Python scripts. A program
@@ -170,7 +170,7 @@ def _checkout(folder: Path) -> tuple[Path, Path] | None:
     """The checkout `folder` is in, and that checkout's main checkout."""
     try:
         result = subprocess.run(
-            ["git", "-C", str(folder), "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
+            [*agent_git.GIT, "-C", str(folder), "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
             capture_output=True, text=True, timeout=5, check=False,
         )  # fmt: skip
     except (OSError, subprocess.TimeoutExpired):
@@ -188,7 +188,7 @@ def _in_repository(folder: Path) -> bool:
     folder; True when git cannot tell."""
     try:
         result = subprocess.run(
-            ["git", "-C", str(folder), "rev-parse", "--git-dir"], capture_output=True, text=True, timeout=5, check=False
+            [*agent_git.GIT, "-C", str(folder), "rev-parse", "--git-dir"], capture_output=True, text=True, timeout=5, check=False
         )
     except (OSError, subprocess.TimeoutExpired):
         return True
@@ -201,10 +201,10 @@ def _holds_repositories(root: Path, main: bool) -> bool:
     out."""
     try:
         staged = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "-z", "--stage"], capture_output=True, timeout=30, check=False
+            [*agent_git.GIT, "-C", str(root), "ls-files", "-z", "--stage"], capture_output=True, timeout=30, check=False
         )
         others = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "-z", "--others", "--exclude-standard"],
+            [*agent_git.GIT, "-C", str(root), "ls-files", "-z", "--others", "--exclude-standard"],
             capture_output=True, timeout=30, check=False,
         )  # fmt: skip
     except (OSError, subprocess.TimeoutExpired):
@@ -513,7 +513,7 @@ def _hold(root: Path) -> IO[str]:
 def _left_here(root: Path) -> list[str]:
     """The git-ignored files and folders in `root` a copy leaves out, relative to `root`; folders end in /."""
     listed = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"],
+        [*agent_git.GIT, "-C", str(root), "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"],
         capture_output=True, timeout=120, check=False,
     )  # fmt: skip
     if listed.returncode != 0:
@@ -525,7 +525,7 @@ def _left_here(root: Path) -> list[str]:
 def _ignored(root: Path, names: list[str]) -> list[str]:
     """The names among `names`, relative to `root`, that git ignores in `root`."""
     checked = subprocess.run(
-        ["git", "-C", str(root), "check-ignore", "-z", "--stdin"],
+        [*agent_git.GIT, "-C", str(root), "check-ignore", "-z", "--stdin"],
         input=b"\0".join(os.fsencode(name) for name in names), capture_output=True, timeout=120, check=False,
     )  # fmt: skip
     if checked.returncode not in (0, 1):

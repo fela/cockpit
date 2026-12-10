@@ -1,9 +1,9 @@
 // Rendered marks on Search's groups, the responsive session slots on its rows, and Usage heading marks.
-// Run with the browser dependencies selected through PLAYWRIGHT_MODULE and BROWSER_EXECUTABLE.
+// Run with node tests/browser/marks_styles.cjs after scripts/install-playwright.sh (tests/browser/README.md).
 "use strict";
 
 const { startPreview } = require("./work.cjs");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const SESSION = "22222222-2222-4222-8222-222222222222";
 
 async function main() {

@@ -95,7 +95,7 @@ function initializeNavigation() {
   keepNavigationEnd();
   cockpitNavigation.entries.set(entry.id, entry);
   history.replaceState(navigationMetadata(entry), "");
-  if (restore) restoreNavigation(entry);
+  if (restore) restoreNavigation(entry, false);
 }
 
 function recordDestination(route, operation) {
@@ -157,7 +157,8 @@ function restoreNavigationScroll(entry) {
   requestAnimationFrame(apply);
 }
 
-async function restoreNavigation(entry) {
+// `moved` is true for Back and Forward, false for the entry a reload opens on.
+async function restoreNavigation(entry, moved) {
   const epoch = ++cockpitNavigation.epoch;
   cockpitNavigation.restoring = true;
   cockpitNavigation.current = entry;
@@ -167,9 +168,15 @@ async function restoreNavigation(entry) {
     cockpitNavigation.applying = true;
     try {
       closeCenter(false);
+      // Moving back to a phone's list keeps the card the user was just on picked. The pick this entry saved when the
+      // list was last left may be older: the row tapped then, or a card the user has since moved on from.
+      const keepPick = moved && entry.route.kind === "task" && base.screen === "list" && onPhone();
       setPhoneScreen(base.screen === "list", false);
-      showOnCard(base.itemId, base.warningKey);
-      if (base.sessionId) session = openSessionView(base.sessionId, base.sessionItem);
+      if (keepPick) showOnCard(selectedItem(), ui.warningOpen);
+      else {
+        showOnCard(base.itemId, base.warningKey);
+        if (base.sessionId) session = openSessionView(base.sessionId, base.sessionItem);
+      }
     } finally { cockpitNavigation.applying = false; }
     if (session) await session;
     if (cockpitNavigation.current !== entry || cockpitNavigation.epoch !== epoch) return;
@@ -242,8 +249,13 @@ function centerLayer() {
   if (center.layer) return center.layer;
   const title = h("h2", { class: "center-title" });
   const close = iconButton("x", "Close", { class: "button small ghost center-close", onclick: () => closeCenter(true) });
+  // On a phone the layer covers the bar's Feedback key, so the head holds one of its own.
+  const rail = document.getElementById("feedback-mode");
+  const feedback = h("button", { class: "button small ghost icon-only center-feedback", type: "button", "aria-label": "Feedback",
+    title: "Feedback: pick a part of the page, then add a to-do about it", onclick: () => rail.click() }, icon("pick"));
+  new MutationObserver(() => feedback.classList.toggle("on", rail.classList.contains("on"))).observe(rail, { attributes: true, attributeFilter: ["class"] });
   center.layer = h("section", { class: "center-layer", "aria-label": "Opened view", hidden: true },
-    h("header", { class: "center-head" }, navigationControls(), title, h("div", { class: "center-tools" }), offlineNoteKey(), close),
+    h("header", { class: "center-head" }, navigationControls(), title, h("div", { class: "center-tools" }), offlineNoteKey(), feedback, close),
     h("div", { class: "center-body" }));
   document.body.append(center.layer);
   return center.layer;
@@ -270,6 +282,14 @@ function showCenter(view, title) {
   window.renderOfflineStatus?.();
   renderNavigation();
   return { tools, body };
+}
+
+// An embedded view's Escape (center-frame.js) stops a running pick first, as the main page's does
+// (app.js), and otherwise closes the view.
+function frameEscape() {
+  if (ui.picking) stopPicking();
+  else if (ui.pick) closePick();
+  else closeCenter(true);
 }
 
 // `goBack` records an explicit Close/Escape; false hides the view during another navigation.
@@ -349,15 +369,15 @@ function wireCenter() {
     if (saved?.principal === cockpitNavigation.principal && saved.route) {
       const entry = cockpitNavigation.entries.get(saved.id) || { ...saved, state: { day: saved.route.day ?? null }, scroll: 0 };
       cockpitNavigation.entries.set(entry.id, entry);
-      restoreNavigation(entry);
+      restoreNavigation(entry, true);
     } else if (event.state?.cockpitScreen === "list" && cockpitNavigation.entries.has("phone-list")) {
       const entry = cockpitNavigation.entries.get("phone-list");
-      history.replaceState(navigationMetadata(entry), ""); restoreNavigation(entry);
+      history.replaceState(navigationMetadata(entry), ""); restoreNavigation(entry, true);
     } else closeCenter(false);
   }, true);
   addEventListener("message", (event) => {
     const data = event.data;
-    if (event.origin === location.origin && data?.cockpitCenter === "close") { closeCenter(true); return; }
+    if (event.origin === location.origin && data?.cockpitCenter === "close") { frameEscape(); return; }
     // A row of a helper page that names a task: the layer closes and the main page opens the task (app.js) once the
     // close's Back has come, so the task's address goes on the main page's own history entry.
     const page = center.layer?.querySelector("iframe.center-page");
@@ -370,7 +390,8 @@ function wireCenter() {
   addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || !center.layer || center.layer.hidden || event.defaultPrevented) return;
     if (event.target.closest?.("input, textarea, select, [contenteditable]")) return;
-    if (window.shownOfflineNote?.() || document.querySelector("details.menu[open], dialog[open]")) return;
+    // A pick started from the head's Feedback key takes Escape first, so Esc stops it and leaves the view open.
+    if (window.shownOfflineNote?.() || document.querySelector("details.menu[open], dialog[open], #pick-bar:not([hidden]), #pick-box:not([hidden])")) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     closeCenter(true);

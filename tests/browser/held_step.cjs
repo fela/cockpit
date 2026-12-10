@@ -1,9 +1,11 @@
-// A step the user opened or started answering keeps its place. On a synthetic database, with the seeded steps
-// snoozed, puts four steps, each on a normal item of its own and the first long, presses Next up without starting
-// its timer, opens the second step's row in the list on the left from the keyboard and types in its reply box.
-// Then urgent steps scored 95 arrive, each on an urgent item of its own: both steps keep their places on the page
-// and on the server, and Next up shows Resorted, whose press shows the urgent step first. Then the first step's
-// card, opened from its row, shows Resorted while urgent steps wait in Ready next, and its press takes one to Next up.
+// The step the user is on keeps its place, and the one they left gives way (SPEC NEXT-16). On a synthetic database,
+// with the seeded steps snoozed, puts four steps, each on a normal item of its own and the second long, presses Next
+// up without starting its timer, then opens the second step's row in the list on the left from the keyboard and
+// types in its reply box. Then urgent steps scored 95 arrive, each on an urgent item of its own: the second step
+// keeps its place on the page and on the server, the pressed first step gives way like the untouched ones, and Next
+// up stays on the second step and shows Resorted, whose press takes a waiting urgent step to Next up. Then the second
+// step's card, opened from its row, still holds its unsent reply and its place, shows Resorted while an urgent step
+// waits in Ready next, and its press takes that step to Next up.
 // Saves screenshots of Next up with Resorted (desktop light and dark, phone) to the work folder.
 //
 // Starts serve_preview.py (this checkout's Cockpit on a synthetic database; README.md says what it needs) and drives
@@ -18,10 +20,9 @@ const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -52,15 +53,15 @@ async function main() {
     // One normal item per step: an item shows one card at a time (SPEC NEXT-55).
     const asks = [["Batch job order", "Change the batch job order?"], ["Export fix", "Merge the export fix?"],
       ["Export result", "Read the export result"], ["Reply to Alex", "Reply to Alex?"]];
-    // The first step is long once its details are open, so the page scrolls past its card's top for the Resorted
-    // checks below.
+    // The second step, the one the user ends up on, is long once its details are open, so the page scrolls past its
+    // card's top for the Resorted checks below.
     const paragraph = "The nightly run and the export share one queue, so the order decides which finishes first. ";
     const long = { details: [1, 2, 3].map((n) => ({ title: `Run ${n} of the batch job`, body: paragraph.repeat(20) })) };
     const steps = [];
     for (const [n, [title, ask]] of asks.entries()) {
       const key = `note:held-step-${stamp}-${n}`;
       await call(AGENT, "PUT", "/api/items", { key, title, stage: "building", sessions: [SESSION_B] });
-      steps.push((await call(AGENT, "POST", "/api/steps", { item_key: key, need: `n${n}`, ask, ...(n === 0 ? long : {}),
+      steps.push((await call(AGENT, "POST", "/api/steps", { item_key: key, need: `n${n}`, ask, ...(n === 1 ? long : {}),
         session_id: SESSION_B, score: 60 - 10 * n })).step);
     }
     const queued = async () => (await call(user, "GET", "/api/state")).queue.map((step) => step.id);
@@ -79,6 +80,8 @@ async function main() {
     await page.locator("#next .ask").click();
     const timer = await page.evaluate(() => Boolean(ui.state.timer));
     check("pressing Next up starts no timer", !timer, "a timer runs");
+    const heldByPress = await page.evaluate((id) => ui.placed.has(id), steps[0].id);
+    check("pressing Next up holds its step's place", heldByPress, `placed ${await page.evaluate(() => [...ui.placed.keys()].join(","))}`);
     // Opening the second step's row in the list on the left from the keyboard (J to it, O to open) holds it too;
     // moving the highlight alone does not.
     let highlighted = false;
@@ -110,8 +113,9 @@ async function main() {
       urgent.push((await call(AGENT, "POST", "/api/steps", { item_key: urgentKey, need: `u${n}`, ask: `Restore the reminder date? (${n})`, session_id: SESSION_B, score: 95 })).step);
     }
     const queue = await queued();
-    check("the pressed and the answered step keep their places on the server", queue.includes(steps[0].id) && queue.includes(steps[1].id), queue.join(","));
-    check("the steps the user did not touch gave way", !queue.includes(steps[2].id) && !queue.includes(steps[3].id), queue.join(","));
+    check("the answered step, the one the user is on, keeps its place on the server", queue.includes(steps[1].id), queue.join(","));
+    check("the pressed step the user left and the steps they did not touch gave way",
+      [steps[0], steps[2], steps[3]].every((step) => !queue.includes(step.id)), queue.join(","));
 
     // Back on Next up, the page redraws once a poll brought all four urgent steps.
     await page.evaluate(() => selectItem(null));
@@ -119,16 +123,17 @@ async function main() {
       urgent.map((step) => step.id), { timeout: 20e3 });
     const resorted = "#next > .next-card > .resorted-pin > .reorder.resorted";
     const shown = await page.waitForFunction((id) => ui.next && ui.next.id === id && document.querySelector("#next > .next-card > .resorted-pin > .reorder.resorted"),
-      steps[0].id, { timeout: 20e3 }).then(() => true, () => false);
-    check("Next up stays the pressed step and shows Resorted", shown,
+      steps[1].id, { timeout: 20e3 }).then(() => true, () => false);
+    check("Next up stays the answered step and shows Resorted", shown,
       await page.evaluate(() => `order ${ui.order.join(",")}; state ${ui.state.queue.map((s) => s.id).join(",")}; placed ${[...ui.placed].join(";")}; active ${document.activeElement && document.activeElement.dataset.key}`));
     const words = shown ? await page.locator(resorted).evaluate((el) => `${el.getAttribute("aria-label")}|${el.innerText.trim()}`) : "";
     check("the key is the arrows icon, named Resorted", words.startsWith("Resorted:") && words.endsWith("|"), words);
     const tip = shown ? await page.locator(resorted).evaluate((el) => el.getAttribute("title") || el.dataset.tip || "") : "";
     check("its tooltip names the stronger step and its score", tip.includes("Reminder dates missing") && tip.includes("score 95"),
       `${tip} | ${await page.evaluate(() => JSON.stringify({ first: ui.state.queue[0].item, ids: ui.state.queue.map((s) => s.id) }))}`);
-    const order = await page.evaluate(() => ui.order);
-    check("the answered step keeps its place under Next up", order[1] === steps[1].id, order.join(","));
+    const shownQueue = await page.evaluate(() => ({ order: ui.order, placed: [...ui.placed.keys()] }));
+    check("the page shows the server's queue, without the pressed step the user left", !shownQueue.placed.includes(steps[0].id)
+      && [...shownQueue.order].sort().join(",") === [...queue].sort().join(","), `${JSON.stringify(shownQueue)} vs ${queue.join(",")}`);
     const look = shown ? await page.locator(resorted).evaluate((el) => [getComputedStyle(el).color,
       getComputedStyle(document.querySelector("#next .info-mark") || document.body).color]) : ["", ""];
     check("Resorted is orange, unlike the grey marks beside it", look[0] !== "" && look[0] !== look[1], look.join(" vs "));
@@ -192,7 +197,7 @@ async function main() {
       check("at phone width a tap on Resorted's centre reaches it", hit === "key", hit);
       check("at phone width nothing on Next up runs past its edge", wide.page <= 0 && wide.over.length === 0, JSON.stringify(wide));
       await page.setViewportSize({ width: 1280, height: 900 });
-      // Two urgent steps wait in Ready next while the two opened steps hold their places: the press takes one.
+      // An urgent step waits in Ready next while the answered step holds its place: the press takes it.
       const urgentIds = urgent.map((step) => step.id);
       const waitingIds = await page.evaluate((ids) => ui.state.ready_next.map((s) => s.id).filter((id) => ids.includes(id)), urgentIds);
       await page.locator(resorted).click({ noWaitAfter: true, timeout: 15e3 });
@@ -201,20 +206,20 @@ async function main() {
       check("a press on Resorted takes a waiting urgent step to Next up", first && waitingIds.length > 0,
         `order ${await page.evaluate(() => ui.order.join(","))}; waiting ${waitingIds}; urgent ${urgentIds}`);
       const after = await queued();
-      check("the pressed step stays in the queue after Resorted", after.includes(steps[0].id), after.join(","));
+      check("the answered step, holding its unsent reply, stays in the queue after Resorted", after.includes(steps[1].id), after.join(","));
 
-      // The first opened step still holds its place, and an urgent step waits in Ready next. Opening that
-      // step's row in the list on the left shows its card with Resorted, and its press takes the waiting urgent
-      // step to Next up.
-      await page.locator(`#sidebar li.side-item[data-step="${steps[0].id}"] .side-row`).click();
-      await page.locator(`#next .next-card[data-step="${steps[0].id}"]`).waitFor();
+      // The answered step still holds its place by its unsent reply, and the urgent step the take pushed out waits in
+      // Ready next. Opening the answered step's row in the list on the left shows its card with Resorted, and its press
+      // takes the waiting urgent step to Next up.
+      await page.locator(`#sidebar li.side-item[data-step="${steps[1].id}"] .side-row`).click();
+      await page.locator(`#next .next-card[data-step="${steps[1].id}"]`).waitFor();
       const rowKey = resorted;
       const rowShown = await page.waitForSelector(rowKey, { timeout: 15e3 }).then(() => true, () => false);
-      check("with urgent work waiting in Ready next, the opened step's card shows Resorted", rowShown,
+      check("with urgent work waiting in Ready next, the answered step's card shows Resorted", rowShown,
         await page.evaluate(() => `order ${ui.order.join(",")}; ready ${ui.state.ready_next.map((s) => s.id).join(",")}; placed ${[...ui.placed].join(";")}`));
       if (rowShown) {
+        const waiting = await page.evaluate((ids) => drawn(ui.state).ready_next.map((s) => s.id).filter((id) => ids.includes(id)), urgentIds);
         await page.locator(rowKey).click({ noWaitAfter: true, timeout: 15e3 });
-        const waiting = await page.evaluate((ids) => ui.state.ready_next.map((s) => s.id).filter((id) => ids.includes(id)), urgentIds);
         const took = await page.waitForFunction((ids) => ids.includes(ui.order[0]), waiting, { timeout: 5000 }).then(() => true, () => false);
         check("its press takes the waiting urgent step to Next up", took && waiting.length > 0,
           `order ${await page.evaluate(() => ui.order.join(","))}; waiting ${waiting}`);

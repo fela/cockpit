@@ -10,7 +10,6 @@ const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -20,7 +19,7 @@ const SESSION_A = "11111111-1111-4111-8111-111111111111";
 const SESSION_B = "22222222-2222-4222-8222-222222222222";
 const AGENT = { authorization: `Bearer ${"t".repeat(40)}`, "x-cockpit-as": "sidebar-fit-test", "content-type": "application/json" };
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -126,6 +125,9 @@ async function main() {
           await page.reload({ timeout: 90000 });
           await page.unroute(held);
         } else {
+          // A page hidden ends the Undo and its outbox sends the release from the next page (errors.js), so the release
+          // is held here, as when Cockpit cannot be reached: the server keeps the message for a minute.
+          await context.route("**/api/messages/*/release", () => {});
           await page.reload({ timeout: 90000 });
           // The item's card says what its session is doing, with Take back; the item shows from its row.
           await page.locator(`#sidebar li[data-item="${answer.step.item_id}"]`).first().waitFor({ state: "attached", timeout: 90000 });
@@ -146,6 +148,7 @@ async function main() {
         const toastText = await page.locator("#toast .toast-text").textContent();
         const said = how === "left" ? "Taken back from the page you left" : "Taken back. Your message was not sent";
         check(`${width}, Take back from the ${how}: the message was not sent`, toastText.startsWith(said), toastText);
+        if (how === "reload") await context.unroute("**/api/messages/*/release");
         // That notice has said its part; on a phone it would sit over the bar's Undo of the next Send.
         await page.evaluate(() => hideToast());
       }

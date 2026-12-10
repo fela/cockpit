@@ -57,8 +57,14 @@ def test_two_live_copies_show_on_the_page_and_log_an_error(caplog: pytest.LogCap
     warnings: list[str] = []
     with caplog.at_level(logging.ERROR):
         sessions.merge([[copy("personal", at(60), pid=7)], [copy("work", at(5), pid=8)]], {}, warnings)
-    assert len(warnings) == 1 and "more than one Claude account" in warnings[0]
-    assert "runs on more than one Claude account" in caplog.text
+    assert len(warnings) == 1 and "runs in 2 processes at once, on the personal and work accounts" in warnings[0]
+    assert "runs in 2 processes at once, on the personal and work accounts" in caplog.text
+
+
+def test_two_live_copies_on_one_account_name_it_once() -> None:
+    warnings: list[str] = []
+    sessions.merge([[copy("personal", at(60), pid=7), copy("personal", at(5), pid=8)]], {}, warnings)
+    assert len(warnings) == 1 and warnings[0].endswith("runs in 2 processes at once, on the personal account")
 
 
 def test_one_failing_account_keeps_its_last_list_and_the_others_list(

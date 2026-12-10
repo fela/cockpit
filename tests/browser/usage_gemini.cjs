@@ -19,10 +19,9 @@ const { workFolder, startPreview, fullState, screenshotRedrawn } = require("./wo
 const { LOW_MACHINE } = require("./machine_fixture.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const HOUR = 3600e3;
 

@@ -221,7 +221,7 @@ check("usage keeps a refused account choice on show when the figures then fail t
     sendAction: async () => ({ response: { ok: false, status: 400 }, data: { detail: "no such account" } }),
     api: async () => { throw new Error("Cockpit is restarting"); }, Loading: { failed: noop },
     clearTimeout: noop, setTimeout: noop, timer: null, POLL_MS: 0, COUNTING_MS: 0,
-    document: { querySelector: () => layout, getElementById: () => ({ addEventListener: noop, replaceChildren: (...children) => { shown = children; } }) },
+    document: { addEventListener: noop, querySelector: () => layout, getElementById: () => ({ addEventListener: noop, replaceChildren: (...children) => { shown = children; } }) },
     ui: { data: null, loads: 0, period: "week", shownPeriod: "week", lineOn: false } });
   w.run(part("usage.js", "let preferring =", "// The weekly resets inside the period"));
   w.run(part("usage.js", "function showBanners(line)", "function linkTo("));
@@ -260,6 +260,54 @@ check("the spec page drops its failed-read banner once a read of the unchanged f
     await w.run("load()");
     assert.deepEqual(shown.banner, [], `${view}: the failed-read banner stayed after a good read`);
   }
+});
+
+// Cancel keeps an Edit all draft; reopening it after a newer version arrives must not send it as based on that version.
+check("a reopened Edit all draft saves against the version it was written on", () => {
+  for (const typed of [true, false]) {
+    let opened = null;
+    const w = world({ render: noop, closeMenus: noop, focusSoon: noop, load: noop,
+      document: { getElementById: () => ({ addEventListener: (type, handler) => { opened = handler; } }) },
+      ui: { spec: { version: "v1", text: "old" }, drafts: new Map(), editing: null, commenting: null,
+        allVersion: null, latestVersion: null, moved: false } });
+    w.run(part("spec.js", "function closeAll()", "function closeMenus()"));
+    w.run(part("spec.js", 'document.getElementById("edit-all").addEventListener', 'document.getElementById("doc")'));
+    opened();
+    w.context.ui.drafts.set("edit:all", typed ? "My edit to v1" : "old");
+    w.run("closeAll()");
+    w.context.ui.spec = { version: "v2", text: "agent edit" };
+    opened();
+    const ui = w.context.ui;
+    if (typed) {
+      assert.equal(ui.allVersion, "v1", "the old draft would save as based on the newer version");
+      assert.equal(ui.moved, true);
+      assert.equal(ui.latestVersion, "v2");
+    } else {
+      assert.equal(ui.allVersion, "v2");
+      assert.equal(ui.drafts.has("edit:all"), false, "an untouched editor reopened on the old text");
+      assert.equal(ui.moved, false);
+    }
+  }
+});
+
+// A Reload starts the page's memory afresh, so the kept draft has to bring its version back with it.
+check("an Edit all draft kept through a Reload reopens on the version it was written on", () => {
+  let opened = null;
+  const spec = { version: "v1", text: "old", blocks: [] };
+  const w = world({ render: noop, closeMenus: noop, focusSoon: noop,
+    document: { getElementById: () => ({ addEventListener: (type, handler) => { opened = handler; } }) },
+    ui: { spec, drafts: new Map(), orphans: [], editing: null, commenting: null, allVersion: null, latestVersion: null, moved: false,
+      held: { drafts: [["edit:all", "My edit to v1"]], bases: {}, editing: null, commenting: null, commentSince: null,
+        allVersion: "v1", orphans: [] } } });
+  w.run(part("spec.js", "function placeHeld(spec)", "function renderBanner()"));
+  w.run(part("spec.js", 'document.getElementById("edit-all").addEventListener', 'document.getElementById("doc")'));
+  w.run("placeHeld(ui.spec)");
+  const ui = w.context.ui;
+  assert.equal(ui.drafts.get("edit:all"), "My edit to v1");
+  assert.equal(ui.allVersion, "v1", "the restored draft lost the version it was written on");
+  opened();
+  assert.equal(ui.moved, false, "an unchanged spec was reported as changed");
+  assert.equal(ui.allVersion, "v1");
 });
 
 check("duplicate Delete shares one request, including across column redraws", async () => {

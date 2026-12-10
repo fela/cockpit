@@ -58,6 +58,7 @@ def _run(projects_dir: Path, saved: Path, output: Connection) -> None:
     root.setLevel(logging.INFO)
     index = _PublishingIndex(projects_dir, output)
     saved_at: float | None = None
+    saved_version: int | None = None
     try:
         index.load(saved, datetime.now(UTC))
         while True:
@@ -73,9 +74,13 @@ def _run(projects_dir: Path, saved: Path, output: Connection) -> None:
             else:
                 output.send(("ready", index.ready_at))
                 log.info("Claude use counted in %.1f s", time.monotonic() - started)
-                if saved_at is None or time.monotonic() - saved_at >= spend.SAVE_SECONDS:
+                if index._version != saved_version and (
+                    saved_at is None or time.monotonic() - saved_at >= spend.SAVE_SECONDS
+                ):
                     saved_at = time.monotonic()
-                    spend.save_timed(index.save, saved, "Claude")
+                    version = index._version
+                    if spend.save_timed(index.save, saved, "Claude"):
+                        saved_version = version
             time.sleep(spend.REFRESH_SECONDS)
     except (BrokenPipeError, EOFError):
         pass  # The web server closed its end of the private pipe.

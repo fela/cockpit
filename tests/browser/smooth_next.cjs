@@ -18,7 +18,6 @@ const { workFolder } = require("./work.cjs");
 const zlib = require("node:zlib");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 const ROOT = path.resolve(__dirname, "..", "..");
 const PYTHON = path.join(ROOT, ".venv", "bin", "python");
@@ -30,7 +29,7 @@ const CHART = `<!doctype html><style>body{margin:8px;font:14px sans-serif}.bar{h
 <h3>Exports by week</h3>${[20, 40, 60, 80, 100].map((width) => `<div class="bar" style="width:${width * 2}px"></div>`).join("")}
 <div style="height:100px"></div>`;
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function harnessUp(work, server) {

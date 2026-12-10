@@ -14,13 +14,12 @@ const path = require("node:path");
 const { startPreview } = require("./work.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
 // The harness's agent token (tests/conftest.py).
 const AGENT = { authorization: `Bearer ${"t".repeat(40)}`, "x-cockpit-as": "history-test", "content-type": "application/json" };
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

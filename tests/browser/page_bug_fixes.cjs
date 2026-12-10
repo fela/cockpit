@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { workFolder } = require("./work.cjs");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const root = path.resolve(__dirname, "../..");
 const work = workFolder("cockpit-page-bugs-");
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

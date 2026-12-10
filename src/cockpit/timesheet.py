@@ -176,7 +176,7 @@ def report(conn: sqlite3.Connection, days: int, now: datetime, zone: ZoneInfo) -
         ],
         "progress": progress,
         "progress_before": progress_check(conn, False),
-        "progress_correction": _correction(progress),
+        "progress_correction": progress_correction(progress),
         "input_since": db.kv_get(conn, "input_minutes_since"),
     }
 
@@ -207,11 +207,12 @@ def stretches(conn: sqlite3.Connection, day: date, now: datetime, zone: ZoneInfo
         )
         for sent in [_time(row["created_at"])]
     ], start, end)), timed)
+    # Input on either side of the day joins its stretches as in `report`; clipping keeps only the day's part of them.
     minutes = [
         datetime.strptime(row["minute"], MINUTE_FORMAT).replace(tzinfo=UTC)
         for row in conn.execute(
-            "SELECT minute FROM input_minutes WHERE minute >= ? AND minute < ?",
-            ((start - ACTIVE_GAP).strftime(MINUTE_FORMAT), end.strftime(MINUTE_FORMAT)),
+            "SELECT minute FROM input_minutes WHERE minute >= ? AND minute <= ?",
+            ((start - ACTIVE_GAP).strftime(MINUTE_FORMAT), (end + ACTIVE_GAP).strftime(MINUTE_FORMAT)),
         )
     ]
     active = _without(_without(_merged(_clipped(active_stretches(minutes), start, end)), timed), writing)
@@ -307,13 +308,9 @@ def progress_check(conn: sqlite3.Connection, of_user_time: bool) -> dict[str, An
     }
 
 
-def progress_correction(conn: sqlite3.Connection) -> dict[str, Any] | None:
-    """The check of the estimates of the user's time, once it holds enough of them (CORRECTION_FROM) for the page
-    to take their typical gap off each step's progress; None before."""
-    return _correction(progress_check(conn, True))
-
-
-def _correction(check: dict[str, Any] | None) -> dict[str, Any] | None:
+def progress_correction(check: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The check of the estimates of the user's time, once it holds enough of them (CORRECTION_FROM) to correct
+    by; None before."""
     if check is None or any(check[key] < least for key, least in CORRECTION_FROM.items()):
         return None
     return check

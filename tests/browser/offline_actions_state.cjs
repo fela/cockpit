@@ -90,8 +90,13 @@ async function until(check) { for (let n = 0; n < 30 && !check(); n++) await tic
     disconnected.navigator.onLine = true;
     disconnected.events.dispatchEvent(new Event("online"));
     await handoff;
-    assert.deepEqual(disconnected.calls.map(({ url }) => url), ["/api/offline/session", "/api/steps/9/hand-off"]);
-    assert.equal(disconnected.calls[1].options.headers["x-cockpit-action"], action);
+    // The online listener and the read retry can each check the sign-in, and how many
+    // checks overlap depends on the runtime's timing; the hand-off must still go once.
+    const urls = disconnected.calls.map(({ url }) => url);
+    assert.equal(urls[0], "/api/offline/session");
+    assert.deepEqual(urls.filter((url) => url !== "/api/offline/session"), ["/api/steps/9/hand-off"]);
+    assert.equal(disconnected.calls.at(-1).url, "/api/steps/9/hand-off");
+    assert.equal(disconnected.calls.at(-1).options.headers["x-cockpit-action"], action);
     assert.equal(disconnected.values.size, 0);
   }
   console.log("pass: an action pressed offline waits for sign-in verification and sends once on reconnect");
@@ -113,7 +118,8 @@ async function until(check) { for (let n = 0; n < 30 && !check(); n++) await tic
   interrupted.navigator.onLine = true;
   interrupted.events.dispatchEvent(new Event("online"));
   await refused;
-  assert.deepEqual(interrupted.calls.map(({ url }) => url), ["/api/offline/session", "/api/offline/session"]);
+  assert.ok(interrupted.calls.length >= 2);
+  assert.ok(interrupted.calls.every(({ url }) => url === "/api/offline/session"));
   assert.equal(interrupted.values.size, 0);
   console.log("pass: a second disconnect during verification requires a new check before sending");
 

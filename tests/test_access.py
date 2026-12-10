@@ -54,6 +54,14 @@ def test_the_main_page_names_its_files_with_the_build_so_a_reload_asks_for_none_
     assert world.client.get("/static/app.js").headers["cache-control"] == "no-cache"
 
 
+def test_helper_pages_name_their_files_with_the_build_so_a_reload_gets_the_new_ones(world: World) -> None:
+    # The offline worker keeps each /static/ address it has seen, so an address without the tag keeps its old file.
+    tag = re.search(r'src="/static/app.js\?v=([^"]+)"', world.client.get("/").text)[1]
+    for path in ("/spec", "/briefing", "/usage", "/server", "/pages"):
+        files = re.findall(r'(?:href|src)="(/static/[^"]+)"', world.client.get(path).text)
+        assert files and all(file.endswith(f"?v={tag}") for file in files), (path, files)
+
+
 def id_token(claims: dict) -> str:
     payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
     return f"header.{payload}.signature"
@@ -119,6 +127,7 @@ def test_every_page_has_the_look_and_its_marks() -> None:
         text = page.read_text()
         assert '<link rel="stylesheet" href="/static/marks.css">' in text, page.name
         assert '<link rel="stylesheet" href="/static/look.css">' in text, page.name
+        assert '<link rel="stylesheet" href="/static/titlebar.css">' in text, page.name
         assert '<script src="/static/icons.js"></script>' in text, page.name
 
 

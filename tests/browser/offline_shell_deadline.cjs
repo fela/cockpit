@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { gzipSync } = require("node:zlib");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 
 const worker = fs.readFileSync(process.env.OFFLINE_WORKER_SOURCE
   || path.join(__dirname, "../../src/cockpit/static/offline-worker.js"), "utf8");

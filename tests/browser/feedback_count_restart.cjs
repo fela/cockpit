@@ -12,9 +12,8 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { workFolder } = require("./work.cjs");
 
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const root = path.resolve(__dirname, "../..");
 const work = workFolder("cockpit-feedback-count-");

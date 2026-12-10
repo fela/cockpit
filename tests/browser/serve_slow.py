@@ -354,6 +354,7 @@ def serve(work: Path) -> None:
         short_id_to_uuid=lambda account, short_id: SESSION_A if short_id == SESSION_A[:8] else SESSION_B,
         pick=lambda: (config.ACCOUNTS[0], "the only account in use"),
         listed=cache.get,
+        checkouts_dir=work / "checkouts",
     )
     sidechat.ask_copy = fake_copy
     snooze_words.read = fake_snooze_read

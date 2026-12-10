@@ -69,6 +69,22 @@ def test_a_session_on_an_open_item_stays(world: World, tmp_path: Path) -> None:
     assert world.runner.calls == [] and _rows(world) == []
 
 
+def test_the_poll_judges_only_sessions_no_open_item_holds_and_removed_ones(
+    world: World, tmp_path: Path, monkeypatch
+) -> None:
+    session = _finished(world, tmp_path)
+    run_sql(world, "UPDATE items SET stage = 'building' WHERE key = ?", (ITEM,))
+    loose = make_session(SESSION_B, pid=None, state="done", cwd=str(tmp_path))
+    removed = replace(session, removed_at="2026-01-27T00:00:00Z")
+    judged: list[str] = []
+    monkeypatch.setattr(removals, "keeps", lambda conn, session, pinned, busy: judged.append(session.session_id))
+    world.cache.sessions = [session, loose]
+    assert _due(world) == [SESSION_B] and judged == [SESSION_B]
+    judged.clear()
+    world.cache.sessions = [removed]
+    assert _due(world) == [SESSION_A] and judged == [SESSION_A]
+
+
 def test_an_archived_item_counts_as_closed(world: World, tmp_path: Path) -> None:
     _finished(world, tmp_path)
     run_sql(world, "UPDATE items SET stage = 'building', archived = 1 WHERE key = ?", (ITEM,))
@@ -325,3 +341,37 @@ def test_a_running_codex_session_or_a_fresh_restore_keeps_the_worktree_also_for_
         conn.close()
     world.cache.sessions = [record]
     assert _due(world) == []
+
+
+RESTARTING = "couldn't remove {} — the background service may be restarting. Try again in a moment."
+
+
+def test_a_removal_while_claudes_background_service_restarts_is_asked_again_next_poll(
+    world: World, tmp_path: Path
+) -> None:
+    _finished(world, tmp_path)
+    world.runner.returncode, world.runner.output = 1, RESTARTING.format(SESSION_A[:8])
+    world.deliverer.remove(SESSION_A, set)
+    [row] = _rows(world)
+    assert row["removed_at"] is None and row["refusal"] is None
+    assert _due(world) == [SESSION_A]
+    world.runner.returncode, world.runner.output = 0, ""
+    world.deliverer.remove(SESSION_A, set)
+    assert _rows(world)[0]["removed_at"]
+
+
+def test_a_copy_on_another_account_left_while_the_service_restarts_is_asked_again_next_poll(
+    world: World, tmp_path: Path
+) -> None:
+    session = _finished(world, tmp_path)
+    world.deliverer.remove(SESSION_A, set)
+    (config.ACCOUNTS[0].jobs / session.id).joinpath("state.json").unlink()
+    work = config.ACCOUNTS[1]
+    (work.jobs / session.id).mkdir(parents=True)
+    (work.jobs / session.id / "state.json").write_text(json.dumps({"respawnFlags": ["--name", "old"]}))
+    [record] = removals.listed(world.db_path)
+    world.cache.sessions = [record]
+    world.runner.returncode, world.runner.output = 1, RESTARTING.format(session.id)
+    world.deliverer.remove(SESSION_A, set)
+    assert _rows(world)[0]["refusal"] is None
+    assert _due(world) == [SESSION_A]

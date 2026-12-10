@@ -1,21 +1,25 @@
 "use strict";
 const assert = require("node:assert/strict"), fs = require("node:fs"), path = require("node:path"), vm = require("node:vm");
 const owner = "a".repeat(64), until = Math.floor(Date.now() / 1000) + 3600;
-const listeners = {}, timers = new Map(), messages = [], errors = [], warnings = [], storage = new Map();
+const listeners = {}, documentListeners = {}, timers = new Map(), messages = [], errors = [], warnings = [], storage = new Map();
 let now = 0, timerId = 0, registered = 0, outdated = false, runningVersion = "page-build", sessionLookupFails = false;
-let proxyRefusals = 0;
+let proxyRefusals = 0, registerFails = 0;
 const request = (result) => {
   const found = {};
   queueMicrotask(() => { found.result = result; found.onsuccess?.(); });
   return found;
 };
 const context = vm.createContext({
-  document: { documentElement: { dataset: { offlineUser: owner, offlineUntil: String(until) } }, readyState: "complete", querySelector: () => ({ content: "page-build" }), addEventListener() {} },
+  document: { documentElement: { dataset: { offlineUser: owner, offlineUntil: String(until) } }, readyState: "complete", querySelector: () => ({ content: "page-build" }),
+    visibilityState: "visible", addEventListener(name, fn) { documentListeners[name] = fn; } },
   navigator: { onLine: true, serviceWorker: { ready: Promise.resolve({ active: { postMessage(data, ports) { messages.push({ data, port: ports[0] }); } } }),
-    async register() { registered++; }, addEventListener() {} } },
+    async register() {
+      registered++;
+      if (registerFails > 0) { registerFails--; throw new Error("Failed to register a ServiceWorker: the script could not be fetched"); }
+    }, addEventListener() {} } },
   location: { origin: "https://cockpit.test", href: "https://cockpit.test/" },
   localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: (key) => storage.delete(key) },
-  indexedDB: { open: () => request({ transaction: () => ({ objectStore: () => ({ getAll: () => request([]) }) }), close() {} }), deleteDatabase: () => request(undefined) },
+  indexedDB: { open: () => request({ transaction: () => ({ objectStore: () => ({ getAll: () => request([]), count: () => request(0) }) }), close() {} }), deleteDatabase: () => request(undefined) },
   fetch: async () => {
     if (proxyRefusals > 0) {
       proxyRefusals--;
@@ -163,6 +167,26 @@ function advance(ms) {
   assert.equal(warnings.length, 0);
   assert.equal(timers.size, 0);
   console.log("pass: transport failures retry with capped backoff, pause offline, and stop on recovery or a deploy");
+  errors.length = 0;
+  registered = 0;
+  registerFails = 1;
+  listeners.online(); await tick();
+  assert.equal(registered, 1);
+  assert.match(errors.shift()?.message ?? "", /Failed to register/);
+  assert.match(context.CockpitOffline.status().error, /Failed to register/);
+  context.document.visibilityState = "hidden";
+  documentListeners.visibilitychange(); await tick();
+  assert.equal(registered, 1, "A hidden page waits until it is looked at again");
+  context.document.visibilityState = "visible";
+  documentListeners.visibilitychange(); await tick();
+  assert.equal(registered, 2, "Coming back to the page tries the failed registration again");
+  messages.shift().port.postMessage({ ok: true }); await tick();
+  assert.equal(context.CockpitOffline.status().shellReady, true);
+  assert.equal(context.CockpitOffline.status().error, null, "The success clears the failure it replaces");
+  documentListeners.visibilitychange(); await tick();
+  assert.equal(registered, 2, "A prepared page does not register again on each visit");
+  assert.equal(errors.length, 0);
+  console.log("pass: a failed registration is tried again when the page is looked at again, and success clears its message");
   listeners.online(); await tick();
   await context.CockpitOffline.forget();
   messages.shift().port.postMessage({ ok: true }); await tick();

@@ -168,6 +168,17 @@ def test_writes_to_a_merged_task_go_to_the_task_it_joined(world: World) -> None:
     assert world.client.put("/api/items", json={"key": SIDE, "priority": "low"}, headers=world.user()).status_code == 200
 
 
+def test_writes_to_an_item_merged_twice_go_to_the_last_task(world: World) -> None:
+    main, side, _, _ = _two_tasks(world)
+    last = _put_item(world, "note:monthly-reminder", "Monthly reminder")
+    _step(world, "note:monthly-reminder", "review", "send the monthly reminder?")
+    assert _merge(world).status_code == 200
+    assert _merge(world, side=MAIN, into="note:monthly-reminder").status_code == 200
+    assert _merged_into(world, side["id"]) == last["id"] and _merged_into(world, main["id"]) == last["id"]
+    step = _put_step(world, SIDE, "decide:day", "Monday or Tuesday?")
+    assert step.status_code == 409 and f"Put this on item {last['id']}" in step.json()["detail"]
+
+
 def test_an_item_cannot_merge_into_itself_or_from_a_closed_task(world: World) -> None:
     main, _, _, _ = _two_tasks(world)
     itself = _merge(world, side=MAIN, into=str(main["id"]))

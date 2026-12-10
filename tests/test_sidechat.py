@@ -124,6 +124,24 @@ def test_a_session_not_on_this_machine_is_refused(world: World, asked) -> None:
     assert response.status_code == 404
 
 
+def test_asks_without_an_answer_skip_the_mention_map(world: World, monkeypatch) -> None:
+    def fails(session: Session, text: str) -> tuple[str, dict]:
+        raise sidechat.SideChatError("no answer")
+
+    monkeypatch.setattr(sidechat, "ask_copy", fails)
+    item = put_item(world, sessions=[SESSION_A])
+    ask(world, item["id"], "hi")
+    wait_for_answers()
+    built = []
+    monkeypatch.setattr(store, "mention_refs", lambda conn: built.append(conn))
+    conn = db.connect(world.db_path)
+    try:
+        assert [chat["answer_html"] for chat in sidechat.recent(conn, datetime.now(UTC))] == [""]
+    finally:
+        conn.close()
+    assert built == []
+
+
 def test_a_failed_copy_shows_why(world: World, monkeypatch) -> None:
     def fails(session: Session, text: str) -> tuple[str, dict]:
         raise sidechat.SideChatError("the copy gave no answer within 10 minutes")

@@ -68,8 +68,8 @@ CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # interpreters require a literal argument naming the script or action; for eval require an exact rule.
 # A WebFetch wildcard needs two plain labels.
 # So Bash(./*), Bash(bash:*), Bash(python3 *), Bash(python3 -u *), Bash(env python3 *), Edit(../**), Grep(./**), Read(~) and
-# WebFetch(domain:*) allow too much; Bash(git status:*), Bash(python3 scripts/x.py *), Bash(python3 -c "print(1)"),
-# Edit(./src/**), Read(**/*.md) and WebFetch(domain:*.example.com) are fine.
+# WebFetch(domain:*) allow too much; Bash(git status:*), Bash(python3 scripts/x.py *), Bash(python3 "my dir/x.py" *),
+# Bash(python3 -c "print(1)"), Edit(./src/**), Read(**/*.md) and WebFetch(domain:*.example.com) are fine.
 NEEDS_PATTERN = frozenset({"Bash", "PowerShell", "Edit", "Write", "MultiEdit", "NotebookEdit"})
 PATH_RULE_TOOLS = frozenset({"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Glob", "Grep"})
 COMMAND_TOOLS = frozenset({"Bash", "PowerShell"})
@@ -77,13 +77,17 @@ RUNS_NEXT = frozenset({"env", "sudo", "xargs", "exec", "nice", "timeout", "nohup
 INTERPRETS_CODE = frozenset({"bash", "sh", "zsh", "dash", "fish", "pwsh", "node", "bun", "deno", "perl", "ruby"})
 PYTHON_COMMAND = re.compile(r"python(?:[0-9]+(?:\.[0-9]+)*)?")
 TIMEOUT_DURATION = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)[smhd]?")
-COMMAND_WORD = re.compile(r"""(?:[-\w./+~@%]|'[-\w./+~@%]*'|"[-\w./+~@%]*"|\\[-\w./+~@%])+""", re.ASCII)
+COMMAND_WORD = re.compile(r"""(?:[-\w./+~@%:]|'[-\w./+~@%: ]*'|"[-\w./+~@%: ]*"|\\[-\w./+~@%: ])+""", re.ASCII)
 WORD_QUOTES = re.compile(r"""['"\\]""")
 # JavaScript's white space, so this check agrees with the same check written in JavaScript.
 JS_SPACE = "\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 JS_TRIM = re.compile(rf"\A[{JS_SPACE}]+|[{JS_SPACE}]+\Z")
 BROAD_START = re.compile(rf"[{JS_SPACE}:/~]*(\*|\Z)")
-WORD_BREAK = re.compile(rf"[{JS_SPACE}:]+")
+# A rule's words: a space or tab ends a word, except inside quotes or after a backslash, as in "my dir/x.py". A ":"
+# stays in its word as it does in bash, so x.py:part* is one script name with a wildcard in it.
+RULE_WORD = re.compile(r"""(?:'[^']*'|"[^"]*"|\\[\s\S]|[^ \t])+""")
+# Claude Code's older prefix form: a rule ending in :* means the same as one ending in " *".
+OLD_PREFIX_END = re.compile(r":\*\Z")
 TOO_BROAD = ("that rule allows too much: give the tool a pattern that starts with what it allows, such as"
              " Bash(git status:*) or Edit(~/project/**)")
 
@@ -175,7 +179,7 @@ def _literal_command_word(word: str) -> str:
 def _command_rule_too_broad(pattern: str) -> bool:
     if not re.search(r"[*?]", pattern):
         return False
-    words = iter(WORD_BREAK.split(JS_TRIM.sub("", pattern)))
+    words = iter(RULE_WORD.findall(OLD_PREFIX_END.sub(" *", pattern)))
     name = _literal_command_word(next(words, "")).rsplit("/", 1)[-1]
     while name in RUNS_NEXT:
         if name == "timeout" and not TIMEOUT_DURATION.fullmatch(next(words, "")):
@@ -477,6 +481,8 @@ INEXACT = ("$", "*", "`", "<<", "\n")
 LEADING_KEYWORDS = re.compile(r"^(?:(?:if|then|else|elif|do|while|until|!|\{)\s+)*")
 LEADING_ASSIGNMENT = re.compile(r"""[A-Za-z_]\w*=(?:'[^']*'|"[^"]*"|[^\s'"])*\s""")
 TRAILING_REDIRECT = re.compile(r"""(?:\s+\d*(?:>>?|>&|&>>?|<)\s*(?:'[^']*'|"[^"]*"|[^\s'"<>|&;]+))+\s*$""")
+# A command's words as its text writes them: a space, a tab or a shell operator such as > ends a word outside quotes.
+COMMAND_TEXT_WORD = re.compile(r"""(?:'[^']*'|"[^"]*"|\\[\s\S]|[^ \t<>|&;()])+""")
 
 # What a call changes, for the card (SPEC PERM-3): an edit's text, or what a script the call runs says it does.
 SCRIPT_SUFFIXES = frozenset({".py", ".sh", ".bash", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl"})
@@ -664,17 +670,21 @@ def _command_rules(text: str, words: list[str]) -> list[dict[str, str]]:
         return exact
     runner = next((runner for runner in RUNNERS if tuple(words[: len(runner)]) == runner), ())
     program, rest = (words[len(runner)], words[len(runner) + 1 :]) if len(words) > len(runner) else ("", [])
-    prefix = " ".join([*runner, program])
-    script = None
-    if Path(program).name in INTERPRETERS and rest and not rest[0].startswith("-"):
-        script, rest = f"{prefix} {rest[0]}", rest[1:]
+    script_words = None
+    # A word after an interpreter is a script when it names a file; `deno eval` and `bun run` run what follows.
+    if re.sub(r"[0-9]+(?:\.[0-9]+)*t?$", "", Path(program).name) in INTERPRETERS:
+        if not rest or rest[0].startswith("-") or not ("/" in rest[0] or Path(rest[0]).suffix):
+            return exact
+        script_words, rest = len(runner) + 2, rest[1:]
     elif "/" in program and (program.startswith("./") or Path(program).suffix in SCRIPT_SUFFIXES):
-        script = prefix
-    if script is not None:
+        script_words = len(runner) + 1
+    if script_words is not None:
         if exact:
             exact[0]["covers"] = "only this exact command, with whatever the script holds when it runs"
-        wider = [{"rule": f"Bash({_escaped(script)} *)", "covers": "this script with any arguments, whatever it holds when it runs"}]
-        return exact + (wider if rest and not any(mark in script for mark in INEXACT) else [])
+        script = _written(text, words, script_words)
+        if not rest or script is None or any(mark in script for mark in INEXACT):
+            return exact
+        return exact + [{"rule": f"Bash({_escaped(script)} *)", "covers": "this script with any arguments, whatever it holds when it runs"}]
     if program not in SUBCOMMAND_PROGRAMS or (program == "gh" and rest[:1] == ["api"]):
         return exact
     subcommands = []
@@ -682,10 +692,22 @@ def _command_rules(text: str, words: list[str]) -> list[dict[str, str]]:
         if not SUBCOMMAND.fullmatch(word):
             break
         subcommands.append(word)
+    starts = [_written(text, words, len(runner) + 1 + depth) for depth in range(len(subcommands), 0, -1)]
     return exact + [
-        {"rule": f"Bash({' '.join([prefix, *subcommands[:depth]])} *)", "covers": f"every command that starts with {' '.join([prefix, *subcommands[:depth]])}"}
-        for depth in range(len(subcommands), 0, -1)
+        {"rule": f"Bash({_escaped(start)} *)", "covers": f"every command that starts with {start}"}
+        for start in starts if start is not None
     ]
+
+
+def _written(text: str, words: list[str], count: int) -> str | None:
+    """The command's first `count` words as its text writes them, quotes and backslashes kept; None when its text
+    does not split into those words. Claude Code matches a rule against the command's text, so
+    Bash(python3 my dir/x.py *) does not match python3 "my dir/x.py" a."""
+    written = COMMAND_TEXT_WORD.findall(text)[:count]
+    start = " ".join(written)
+    if len(written) < count or _command_words(start) != [words[:count]]:
+        return None
+    return start
 
 
 def _escaped(text: str) -> str:
@@ -1452,7 +1474,7 @@ def report(
         # The same call in another folder is another call: its card names the folder it runs in (PERM-26).
         if kind == "denied":
             existing = conn.execute(
-                "SELECT id FROM permission_requests WHERE kind = 'denied' AND state = 'open'"
+                "SELECT id FROM permission_requests WHERE kind = 'denied' AND state = 'open' AND withdrawn_at IS NULL"
                 " AND session_id = ? AND cwd = ? AND tool_name = ? AND tool_input = ?",
                 (session_id, cwd, tool_name, text),
             ).fetchone()
@@ -2741,14 +2763,17 @@ def allow_step(
             )
         session_id = store.target_session(conn, step["item_id"], step_id)
         store.check_seen_target(step_id, session_id, seen_session)
-        rule, _ = add_rule(conn, settings_path, wanted["list"], wanted["rule"])
+        rule = check_rule(wanted["list"], wanted["rule"])
         conn.execute("UPDATE steps SET permission_allowed_at = ? WHERE id = ?", (db.now_iso(), step_id))
         text = (
             f"{user_name()} pressed Allow on step {step_id}: {_effect(rule, wanted['list'], None)}. Your session reloads"
             " the rules by itself, so go ahead with the work the step asked about."
         )
         target = {"session_id": session_id} if session_id is not None else {"session_id": None, **new_session}
-        return store.hand_off(conn, step_id, "cockpit", text, target, checkouts_dir, "allowed")
+        message = store.hand_off(conn, step_id, "cockpit", text, target, checkouts_dir, "allowed")
+        # Last, so a hand-off that fails rolls back with no rule in the settings file, which no rollback undoes.
+        add_rule(conn, settings_path, wanted["list"], rule)
+        return message
 
 
 def tell(conn: sqlite3.Connection, checkouts_dir: Path, request_id: int, text: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -2760,7 +2785,10 @@ def tell(conn: sqlite3.Connection, checkouts_dir: Path, request_id: int, text: s
     if request["kind"] != "denied":
         raise store.Invalid("a dialog waits for its answer in the session; allow or deny it")
     with db.transaction(conn):
-        if taken_back(get_request(conn, request_id)):
+        current = get_request(conn, request_id)
+        if current["message_id"] is not None:
+            raise store.Conflict(f"permission request {request_id} was answered meanwhile")
+        if taken_back(current):
             _close_taken_back(conn, request_id, None, None)
         elif conn.execute(
             "UPDATE permission_requests SET state = 'answered', resolved_at = ? WHERE id = ? AND state = 'open'",

@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from cockpit import accounts, config
+from cockpit import accounts, agent_git, config
 from cockpit.config import Account, user_name
 
 log = logging.getLogger(__name__)
@@ -307,16 +307,17 @@ def _newest_transcript(session_id: str, max_age: float) -> tuple[Path, os.stat_r
 def _tail_entries(session_id: str, size: int) -> list[Any]:
     """The entries in the last `size` bytes of the session's transcript, newest first; [] without one."""
     newest = _newest_transcript(session_id, TRANSCRIPTS_SECONDS)
-    return [] if newest is None else _read_tail(newest[0], size) or []
+    entries = None if newest is None else _read_tail(newest[0], size)
+    return [] if entries is None else list(entries)
 
 
 # _tail_answer's answers by (derive, session id): (transcript, its size, its modification time in ns, answer). Every
 # sweeper poll asks each listed session's last message and login stop, and a transcript unchanged since the last poll
 # gives the same answer; decoding its tail again would repeat work for nothing.
-_tail_answers: dict[tuple[Callable[[list[Any]], Any], str], tuple[str, int, int, Any]] = {}
+_tail_answers: dict[tuple[Callable[[Iterable[Any]], Any], str], tuple[str, int, int, Any]] = {}
 
 
-def _tail_answer(session_id: str, size: int, derive: Callable[[list[Any]], Any]) -> Any:
+def _tail_answer(session_id: str, size: int, derive: Callable[[Iterable[Any]], Any]) -> Any:
     """`derive` of the entries in the last `size` bytes of the session's transcript, newest first ([] without one),
     kept until the transcript changes. A failed read (_read_tail logged it) is not kept, so the next ask reads again."""
     newest = _newest_transcript(session_id, TRANSCRIPTS_SECONDS)
@@ -335,8 +336,33 @@ def _tail_answer(session_id: str, size: int, derive: Callable[[list[Any]], Any])
     return answer
 
 
-def _read_tail(path: Path, size: int) -> list[Any] | None:
-    """The entries in the last `size` bytes of the transcript at `path`, newest first; None when it cannot be read."""
+class TailEntries:
+    """A transcript tail's entries, newest first, each decoded the first time a reader reaches it. The usage and
+    last-message readers stop at the newest few entries of a tail that holds many, and decoding a whole tail is slow,
+    once per working session on every page build. Iterating again reuses the decoded ones."""
+
+    def __init__(self, lines: list[str]) -> None:
+        self._lines = lines  # oldest first; the newest line not yet decoded is last
+        self._decoded: list[Any] = []
+
+    def __iter__(self) -> Iterator[Any]:
+        index = 0
+        while True:
+            if index < len(self._decoded):
+                yield self._decoded[index]
+                index += 1
+            elif self._lines:
+                try:
+                    self._decoded.append(json.loads(self._lines.pop()))
+                except ValueError:
+                    continue  # the first line of a tail read is usually cut
+            else:
+                return
+
+
+def _read_tail(path: Path, size: int) -> TailEntries | None:
+    """The entries in the last `size` bytes of the transcript at `path`, newest first, decoded as they are read;
+    None when it cannot be read."""
     try:
         with path.open("rb") as handle:
             handle.seek(0, 2)
@@ -345,13 +371,7 @@ def _read_tail(path: Path, size: int) -> list[Any] | None:
     except OSError as exc:
         log.error("could not read %s: %s", path, exc)
         return None
-    entries = []
-    for line in reversed(tail.split("\n")):
-        try:
-            entries.append(json.loads(line))
-        except ValueError:
-            continue  # the first line of a tail read is usually cut
-    return entries
+    return TailEntries(tail.split("\n"))
 
 
 def last_message(session_id: str) -> str:
@@ -359,7 +379,7 @@ def last_message(session_id: str) -> str:
     return _tail_answer(session_id, TRANSCRIPT_TAIL_BYTES, _last_message_in)
 
 
-def _last_message_in(entries: list[Any]) -> str:
+def _last_message_in(entries: Iterable[Any]) -> str:
     # One message can span several entries that share its id, one per content block.
     parts: list[str] = []
     message_id = None
@@ -378,7 +398,7 @@ def last_model(session_id: str) -> str:
     return transcript_usage(session_id).model
 
 
-def _model_of(entries: list[Any]) -> str:
+def _model_of(entries: Iterable[Any]) -> str:
     for entry in entries:
         if isinstance(entry, dict) and entry.get("type") == "assistant" and isinstance(entry.get("message"), dict):
             cooldown = COOLDOWN.search(_assistant_text(entry)[1])
@@ -398,7 +418,7 @@ def last_effort(session_id: str) -> str:
     return transcript_usage(session_id).effort
 
 
-def _effort_of(entries: list[Any]) -> str:
+def _effort_of(entries: Iterable[Any]) -> str:
     for entry in entries:
         if isinstance(entry, dict) and entry.get("type") == "assistant" and not entry.get("isSidechain"):
             effort = _text(entry.get("effort")) or _text(entry.get("perTurnEffort"))
@@ -682,18 +702,19 @@ def session_log(session_id: str) -> dict[str, Any]:
             _session_logs.move_to_end(session_id)
             return {"parts": kept[3], "total": kept[4]}
     size = TRANSCRIPT_TAIL_BYTES
-    entries = _read_tail(path, size)
+    tail = _read_tail(path, size)
     # A failed read (_read_tail logged it) shows what the other reads found, and is not kept, so the next ask reads again.
-    read_all = entries is not None
-    entries = entries or []
+    read_all = tail is not None
+    entries = [] if tail is None else list(tail)
     while True:
         parts = _log_parts(entries)
         if len(parts) >= SESSION_LOG_PARTS or size >= INSTRUCTION_SEARCH_BYTES:
             break
-        widened = _read_tail(path, size * 4)
-        if widened is None:
+        tail = _read_tail(path, size * 4)
+        if tail is None:
             read_all = False
             break
+        widened = list(tail)
         if len(widened) == len(entries):
             break
         entries = widened
@@ -826,7 +847,7 @@ def _skill_version(folder: str, loaded_at: str, text: str) -> str:
     real = Path(folder).resolve()
     if real.is_dir():
         found = subprocess.run(
-            ["git", "-C", str(real), "log", "-1", "--format=%h", f"--before={loaded_at}", "--", "."],
+            [*agent_git.GIT, "-C", str(real), "log", "-1", "--format=%h", f"--before={loaded_at}", "--", "."],
             capture_output=True, text=True, timeout=10, check=False,
         )
         if found.returncode == 0 and found.stdout.strip():
@@ -1031,7 +1052,7 @@ def last_answer(session_id: str, since: datetime) -> tuple[datetime, bool] | Non
     return answer if answer is not None and answer[0] > since else None
 
 
-def _limit_stop_of(entries: list[Any]) -> LimitStop | None:
+def _limit_stop_of(entries: Iterable[Any]) -> LimitStop | None:
     for entry in entries:
         if isinstance(entry, dict) and entry.get("type") == "assistant":
             if entry.get("error") != "rate_limit":
@@ -1049,7 +1070,7 @@ def _limit_stop_of(entries: list[Any]) -> LimitStop | None:
     return None
 
 
-def _cooldown_streak(entries: list[Any]) -> tuple[int, bool]:
+def _cooldown_streak(entries: Iterable[Any]) -> tuple[int, bool]:
     """Distinct failures of the latest cooling model, and of the account's plain rate limit, which names no model;
     and whether a success or the cap ends the search. Before any cooldown names a model, any model's success ends
     it."""
@@ -1074,7 +1095,7 @@ def _cooldown_streak(entries: list[Any]) -> tuple[int, bool]:
     return len(stops), False
 
 
-def _answer_of(entries: list[Any]) -> tuple[datetime, bool] | None:
+def _answer_of(entries: Iterable[Any]) -> tuple[datetime, bool] | None:
     for entry in entries:
         if not isinstance(entry, dict) or entry.get("type") != "assistant":
             continue
@@ -1102,7 +1123,7 @@ def login_stop(session_id: str) -> datetime | None:
     return _tail_answer(session_id, LOGIN_STOP_TAIL_BYTES, _login_stop_in)
 
 
-def _login_stop_in(entries: list[Any]) -> datetime | None:
+def _login_stop_in(entries: Iterable[Any]) -> datetime | None:
     for entry in entries:
         if isinstance(entry, dict) and entry.get("type") == "assistant":
             if entry.get("error") != "authentication_failed" or "Login expired" not in _assistant_text(entry)[1]:
@@ -1514,9 +1535,10 @@ def merge(lists: list[list[Session]], moved: dict[str, Move], warnings: list[str
     for session_id, copies in by_id.items():
         alive = [copy for copy in copies if copy.alive]
         if len(alive) > 1:
-            accounts_named = ", ".join(copy.account for copy in alive)
-            log.error("session %s runs on more than one Claude account: %s", session_id, accounts_named)
-            warnings.append(f"Session {copies[0].id} runs on more than one Claude account at once: {accounts_named}")
+            names = sorted({copy.account for copy in alive})
+            where = f"the {' and '.join(names)} account{'s' if len(names) > 1 else ''}"
+            log.error("session %s runs in %d processes at once, on %s", session_id, len(alive), where)
+            warnings.append(f"Session {copies[0].id} runs in {len(alive)} processes at once, on {where}")
         session = max(alive or copies, key=lambda copy: copy.updated_at)
         move = moved.get(session_id)
         if move is not None and move.account != session.account and move.at > session.updated_at:
@@ -1588,6 +1610,8 @@ class Listing:
     warnings: list[str]
     account_problems: list[accounts.Problem]
     failed: frozenset[str]
+    # When the listing started, as db.now_iso(): a session resumed after it may still be listed as stopped.
+    started_at: str
 
 
 class SessionCache:
@@ -1621,7 +1645,7 @@ class SessionCache:
         self._refreshing = False
         self._lists: dict[str, list[Session]] = {}
         self._account_problems: list[accounts.Problem] = []
-        self._last = Listing([], [], [], frozenset())
+        self._last = Listing([], [], [], frozenset(), "")
 
     def get(self) -> list[Session]:
         return self.snapshot(wait=False).sessions
@@ -1683,6 +1707,7 @@ class SessionCache:
     def _list(self) -> None:
         """One listing of every account; the caller holds `_listing`."""
         started = time.monotonic()
+        started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         warnings: list[str] = []
         problems = accounts.link_problems(self._accounts)
         if problems and problems != self._account_problems:
@@ -1704,6 +1729,6 @@ class SessionCache:
         merged = with_removed(merge(list(lists.values()), moved, warnings), self._removed(), moved)
         with self._lock:
             self._lists = lists
-            self._last = Listing(merged, warnings, problems, frozenset(failed))
+            self._last = Listing(merged, warnings, problems, frozenset(failed), started_at)
             self._started = started
             self._finished = time.monotonic()

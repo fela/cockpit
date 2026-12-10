@@ -1,4 +1,4 @@
-// Run with PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node tests/browser/settled_card.cjs. Uses the keyboard
+// Run with node tests/browser/settled_card.cjs. Uses the keyboard
 // fixture's isolated database; never touches live work or real agents.  PERM-23: at desktop and phone width, - a
 // dialog shows at once as a row in the list, below a newer one, and its card on Next up has Run and it counts in
 // Blocked; - once the hook sees it close in its session, its open card is marked closed, with nothing to press, its
@@ -11,7 +11,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 const { spawn, spawnSync } = require("node:child_process");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const root = path.resolve(__dirname, "../..");
 const work = workFolder("cockpit-settled-card-");
 const python = path.join(root, ".venv/bin/python");

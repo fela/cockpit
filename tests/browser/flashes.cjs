@@ -1,4 +1,4 @@
-// Run with PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node tests/browser/flashes.cjs. Uses the keyboard
+// Run with node tests/browser/flashes.cjs. Uses the keyboard
 // fixture's isolated database; never touches live work or real agents.  PERM-24: - a refusal that shows as a row in
 // Your queue and is withdrawn by its session within a minute is noted, with what took it away; - so is one already
 // there when the page loaded: it came into view then; - one the user pressed in before it went is not; - a step that
@@ -10,7 +10,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 const { spawn, spawnSync } = require("node:child_process");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const root = path.resolve(__dirname, "../..");
 const work = workFolder("cockpit-flashes-");
 const python = path.join(root, ".venv/bin/python");

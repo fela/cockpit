@@ -139,6 +139,8 @@
     mail: `${softRect(1.75, 3.25, 12.5, 9.5, 1.5)}<path d="M2.5 4.5L8 8.75l5.5-4.25"/>`,
     chart: `<path d="M2 13.5h12M4.5 11V8M8 11V3.5M11.5 11V6"/>`,
     hourglass: `<path d="M4 2h8M4 14h8M5.25 2v1.75L8 8l2.75-4.25V2M5.25 14v-1.75L8 8l2.75 4.25V14"/>`,
+    // Work kept for later (SPEC VIEW-33).
+    bookmark: `${soft("M4.25 2.25h7.5v11.5L8 10.75l-3.75 3z")}`,
     lifebuoy: `<circle cx="8" cy="8" r="6"/><circle cx="8" cy="8" r="2.5"/><path d="M3.8 3.8l2.4 2.4M9.8 9.8l2.4 2.4M12.2 3.8L9.8 6.2M6.2 9.8l-2.4 2.4"/>`,
     // A step useful only until a time (SPEC NEXT-60): a stopwatch with its crown and side button.
     timer: `${softRing(8, 9, 5.25)}<path d="M6.5 1.75h3M8 1.75v2M12.1 4.9l1.05-1.05M8 9V6.25"/>`,

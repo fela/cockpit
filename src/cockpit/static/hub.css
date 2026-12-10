@@ -45,11 +45,30 @@
 /* Signing in. */
 #hub-add-account { margin-left: auto; }
 .spend-layout > #hub-sign-ins:empty { display: none; }
-/* A sign-in card holds a code, a wide button and a typed address, so it takes at least 360px, two to a row at most. */
+/* A sign-in card holds a code, a wide button and a pasted address, so it takes at least 360px, two to a row at most. */
 .cards.hub-sign-ins { margin-top: 8px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr)); }
 .hub-sign-in, :root .hub-sign-in { gap: 8px; padding: 12px; }
 .hub-sign-in .codex-sign-in-note { margin: 0; }
-.hub-address { width: 100%; font-family: var(--mono); }
+/* Claude's sign-in: three steps, then the field with its key beside it, then one line that says where it stands. */
+.hub-claude-sign-in { display: grid; gap: 8px; margin: 0; }
+/* The numbers start at the card's own left edge, under its title. */
+.hub-steps { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; counter-reset: hub-step; color: var(--text-2); }
+.hub-steps > li { position: relative; padding-left: 20px; counter-increment: hub-step; }
+.hub-steps > li::before { content: counter(hub-step) "."; position: absolute; left: 0; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.hub-address-row { display: flex; gap: 8px; }
+.hub-address { flex: 1; min-width: 0; height: 30px; font-family: var(--mono); }
+.hub-address[readonly] { color: var(--text-3); }
+/* The key keeps one width through Paste, Send and Checking…, so the field beside it never moves. */
+/* Wide enough for its longest word, Checking…, so the field keeps its width through the sign-in. */
+.hub-address-key { flex: none; min-width: 112px; white-space: nowrap; }
+.hub-sign-in .hub-checking { color: var(--working); }
+.hub-sign-in .hub-refused { color: var(--fail); overflow-wrap: anywhere; }
+.hub-sign-in .hub-ends { color: var(--text-3); }
+/* A finished sign-in: a green check, the account, and the key that closes the card at the end of the line. */
+.hub-signed-in-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.hub-signed-in-head > svg { flex: none; color: var(--ok); }
+.hub-signed-in-head > .hub-account-who { flex: 1; white-space: normal; overflow-wrap: anywhere; }
+.hub-signed-in-head > button { flex: none; }
 
 /* The hub's service: a name and its value on each row. */
 .hub-service { display: grid; gap: 12px; margin: 0; }
@@ -76,6 +95,10 @@
 
 @media (max-width: 640px) {
   .hub-add > summary, .hub-add .menu-list button { min-height: 44px; }
+  .hub-address { height: 44px; font-size: 16px; }
+  .hub-address-key, .hub-sign-in .codex-sign-in-keys .button { min-height: 44px; }
+  .hub-signed-in-head > button { min-width: 44px; min-height: 44px; }
+  .hub-steps a { display: inline-block; padding: 12px 0; margin: -12px 0; }
   .hub-read { margin-left: 0; }
   .hub-service-row { grid-template-columns: minmax(0, 1fr); }
 }

@@ -44,6 +44,9 @@
   ];
   // The places with a G key, for G then that key, the hint it shows and the help.
   const destinations = places.filter((place) => place.key);
+  // The Cockpit page's feedback action (app.js), as feedback.js gives it on a helper page.
+  const helperFeedback = { id: "feedback", title: "Feedback on part of the page", words: "feedback bug report pick", keys: ["F"],
+    about: "Pick a part of the page and say what should change", click: "Feedback button", run: () => window.CockpitFeedback.start() };
   // Words that mean the same to a reader, so "config" finds Settings and "cost" finds Usage: a fixed place or action
   // with one of a group's words in its title or words is found by the others too.
   const SYNONYMS = [
@@ -269,7 +272,8 @@
         id: `helper:${page.path}`, title: page.title, subtitle: "Go to", mark: page.mark, words: page.words, about: page.about,
         click: `Logo menu › ${page.title}`, run: () => navigate(page.path),
       })),
-      ...(bridge.actions?.() || []).map((action) => fixed({ subtitle: "Action", mark: "bolt", ...action })),
+      // A helper page has no app.js to give actions; its feedback.js gives the one it has.
+      ...(bridge.actions?.() || (window.CockpitFeedback ? [helperFeedback] : [])).map((action) => fixed({ subtitle: "Action", mark: "bolt", ...action })),
       // The actions on the step in Next up rank by their own words only, so Enter on a search such as "next up"
       // never marks the step done.
       ...(bridge.stepActions?.() || []).map((action) => ({ subtitle: "Action", mark: "bolt", ...action })),
@@ -513,7 +517,7 @@
       const label = el("span", { class: "command-label" });
       // Cockpit's own work carries the Cockpit tag (SPEC UI-43) in the mark's place.
       const cockpit = Icons.cockpitTag(command.project);
-      const mark = kind === "session" ? el("span", { class: `dot ${command.state}` })
+      const mark = kind === "session" ? el("span", { class: `dot ${command.state}`, title: bridge.stateWords?.(command.state) || command.state })
         : cockpit ? cockpit
         : kind === "other" && command.mark ? Icons.icon(command.mark) : el("span", { class: "command-mark" });
       if (mark !== cockpit) mark.setAttribute("aria-hidden", "true");

@@ -2,7 +2,8 @@
 
 The steps the user took to the top lead, newest take first (SPEC NEXT-36); every other open, unsnoozed step
 follows by the sweeper's score, its judgement using the configured inbox factors.
-Ties go to the oldest step. The code adds no ranking rules of its own (SPEC RANK-18), but for one the user asked
+Of two steps with one score, the one that has held its place in the queue longer leads, so a step that takes a
+freed place joins below the steps already there (SPEC RANK-19); then the oldest step. The code adds no ranking rules of its own (SPEC RANK-18), but for one the user asked
 for: a step that is useful only until a time leads the queue while that time runs (SPEC NEXT-60).
 """
 
@@ -72,9 +73,15 @@ def order(steps: list[dict[str, Any]], items: dict[int, dict[str, Any]], now: da
         shown = step | {"item": items[step["item_id"]]}
         until = parse_time(step.get("snoozed_until"))
         (snoozed if until is not None and until > now else queue).append(shown)
-    queue.sort(key=lambda step: (-step["score"], step["created_at"], step["id"]))
-    # The sort is stable, so the steps the user did not take keep their score order.
-    queue.sort(key=lambda step: step["taken_at"] if taken(step) else "", reverse=True)
-    queue.sort(key=lambda step: expiry_rank(step, now))
     snoozed.sort(key=lambda step: step["snoozed_until"])
-    return {"queue": queue, "snoozed": snoozed}
+    return {"queue": ranked(queue, now), "snoozed": snoozed}
+
+
+def ranked(steps: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
+    """The steps in queue order. A step without a place sorts as if placed before every other, which matters only
+    within ready next, where none has one."""
+    ordered = sorted(steps, key=lambda step: (-step["score"], step["queued_at"] or "", step["created_at"], step["id"]))
+    # The sort is stable, so the steps the user did not take keep their score order.
+    ordered.sort(key=lambda step: step["taken_at"] if taken(step) else "", reverse=True)
+    ordered.sort(key=lambda step: expiry_rank(step, now))
+    return ordered

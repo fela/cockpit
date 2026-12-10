@@ -106,3 +106,19 @@ def test_another_reply_advances_to_the_version_it_answered(world: World, monkeyp
     put_step(world, body="The export is updated.")
     with db.connect(world.db_path) as conn:
         assert store._round_starts(conn, [step_id]) == {step_id: "2026-11-12T11:00:00Z"}
+
+
+def test_reply_rounds_read_messages_by_step(world: World, monkeypatch) -> None:
+    """The page reads reply rounds for every open step on each refresh, so the read looks up each step's messages
+    instead of every message in a sent state. SQLite chose the state index on a larger board."""
+    step_id = replied_step(world, monkeypatch)
+    put_step(world, body="The original layout is restored.")
+    with db.connect(world.db_path) as conn:
+        queries: list[str] = []
+        conn.set_trace_callback(queries.append)
+        unknown = list(range(step_id + 1, step_id + 20))
+        assert store._round_starts(conn, [step_id, *unknown]) == {step_id: "2026-11-12T10:00:00Z"}
+        conn.set_trace_callback(None)
+        query = next(query for query in queries if "FROM messages m" in query)
+        plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
+    assert any("SEARCH m USING INDEX messages_step" in line for line in plan), plan

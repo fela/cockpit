@@ -346,6 +346,15 @@ async function chooseAccess(page, access) {
   else if (!wasShared) await handOver(saved);
 }
 
+// Each Add or Remove sends the whole list, so changes wait their turn: a quick second one starts from the list the
+// first saved instead of the list from before it. A failed change still rejects to its own caller.
+let peopleChange = Promise.resolve();
+function changePeople(change) {
+  const run = peopleChange.then(change);
+  peopleChange = run.catch(() => {});
+  return run;
+}
+
 async function addPerson(page, input) {
   const email = input.value.trim().toLowerCase();
   if (!PERSON.test(email)) {
@@ -436,8 +445,8 @@ function shareMenu(page) {
   input.value = share.typed;
   const panel = listed && h("div", { class: "share-people", role: "group", "aria-label": "People it is shared with" },
     people.map((email) => h("div", { class: "share-person" }, icon("person"), h("span", { class: "share-email", text: email, title: email }),
-      h("button", { type: "button", class: "share-remove", "aria-label": `Remove ${email}`, title: "Remove", onclick: () => removePerson(page, email) }, icon("x")))),
-    h("form", { class: "share-add", novalidate: true, onsubmit: (event) => { event.preventDefault(); addPerson(page, input); } },
+      h("button", { type: "button", class: "share-remove", "aria-label": `Remove ${email}`, title: "Remove", onclick: () => changePeople(() => removePerson(page, email)) }, icon("x")))),
+    h("form", { class: "share-add", novalidate: true, onsubmit: (event) => { event.preventDefault(); changePeople(() => addPerson(page, input)); } },
       input, h("button", { type: "submit", class: "button small", "data-head": "share-add" }, "Add")),
     h("p", { class: "menu-note", text: "They sign in with Google to open it." }));
   const links = page.public && page.public_url && [
@@ -1172,7 +1181,6 @@ addEventListener("cockpit:choice", (event) => {
   clearTimeout(choiceTimer);
   if (ok) choiceTimer = setTimeout(() => { choiceNote = null; renderPreview(); }, 4000);
   loadState().then(renderPreview);
-  if (ok && beside) parent.postMessage({ cockpitOverlay: "changed" }, location.origin);
 });
 document.getElementById("pages-find").addEventListener("input", renderList);
 addEventListener("popstate", showChosen);

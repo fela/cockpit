@@ -32,8 +32,12 @@ def shared(row: dict[str, Any]) -> bool:
     return row["config"].get("authorization_source") == "claude"
 
 
-def signin_error(provider: str) -> GatewayError:
-    return GatewayError(f"{provider} uses Claude authorization; sign in through the existing Cockpit connector sign-in card")
+class SigninNeeded(GatewayError):
+    """The connector waits for a sign-in, which its sign-in card asks for; a state, not a fault to report."""
+
+
+def signin_error(provider: str) -> SigninNeeded:
+    return SigninNeeded(f"{provider} uses Claude authorization; sign in through the existing Cockpit connector sign-in card")
 
 
 def _profile(account: Account) -> dict[str, Any]:
@@ -105,12 +109,17 @@ def source(provider: str, binding: dict[str, Any]) -> tuple[Account, dict[str, A
     server, key = _server(account, provider, name)
     if key != binding.get("credential_key") or _fingerprint(server) != binding.get("server_fingerprint"):
         raise GatewayError("The shared Claude server configuration changed; share it again explicitly")
-    entries = _json(account.folder / ".credentials.json").get("mcpOAuth")
-    entry = entries.get(key) if isinstance(entries, dict) else None
-    if not isinstance(entry, dict):
+    entries = _json(account.folder / ".credentials.json").get("mcpOAuth", {})
+    if not isinstance(entries, dict) or not isinstance(entries.get(key, {}), dict):
+        raise GatewayError("The Claude authorization has invalid metadata")
+    entry = entries.get(key)
+    if entry is None:
         raise signin_error(provider)
     if entry.get("serverName") != name or entry.get("serverUrl") != PROVIDERS[provider]:
         raise GatewayError("The Claude authorization does not match the shared server identity")
+    if entry.get("accessToken") == "" and "refreshToken" not in entry and type(entry.get("expiresAt")) is int and entry["expiresAt"] == 0:
+        # Claude Code keeps a signed-out connector's entry with an empty token, no renewal token and expiry 0.
+        raise signin_error(provider)
     for field in ("clientId", "accessToken"):
         value = entry.get(field)
         if not isinstance(value, str) or not value.strip() or any(ord(char) < 33 or ord(char) == 127 for char in value):
@@ -202,9 +211,13 @@ def access_token(store: Store, provider: str, row: dict[str, Any], require_shari
             account, entry, fingerprint = source(provider, binding)
             if entry["expiresAt"] / 1000 <= time.time() + RENEW_BEFORE:
                 raise GatewayError("Claude connector check returned no usable renewed authorization")
+        except SigninNeeded:
+            raise
         except GatewayError:
             try:
                 _, _, fingerprint = source(provider, binding)
+            except SigninNeeded:
+                raise
             except GatewayError:
                 pass
             # This records no token. An unknown native outcome must not trigger another immediate refresh.

@@ -185,3 +185,26 @@ def test_a_request_whose_explanation_failed_shows_with_nothing_to_read(world: Wo
 def test_patterns_need_a_window(world: World) -> None:
     assert world.client.get("/api/patterns").status_code == 400
     assert world.client.get("/api/patterns?days=91").status_code == 400
+
+
+def test_refusals_that_differ_only_in_their_numbers_show_as_one_repeat(world: World) -> None:
+    put_card(world, "decide")
+    agent = TestClient(world.client.app, base_url=ORIGIN)
+    for words in (81, 82, 82):
+        body = {"item_key": "note:decide", "need": "decide", "body": " ".join(["word"] * words)}
+        assert agent.post("/api/steps", json=body, headers=world.agent()).status_code == 400
+    repeats = world.client.get("/api/patterns?days=1").json()["repeats"]
+    assert [line for line in repeats if "refused" in line] == [
+        "3 writes by agents to POST /api/steps refused: body is N words; the limit is 80: keep the result, the answers to"
+        " the user's questions and what the press does, and mov"]
+
+
+def test_a_refusal_quoting_a_letter_n_is_not_grouped_with_one_quoting_a_number(world: World) -> None:
+    agent = TestClient(world.client.app, base_url=ORIGIN)
+    for sent in ("N", "5", "5", "5"):
+        body = {"key": "note:x", "title": "X", "links": [sent]}
+        assert agent.put("/api/items", json=body, headers=world.agent()).status_code == 400
+    repeats = world.client.get("/api/patterns?days=1").json()["repeats"]
+    assert [line for line in repeats if "refused" in line] == [
+        '3 writes by agents to PUT /api/items refused: links: each entry is an object, {"label": "...", "url":'
+        ' "https://..."}; got "5"']

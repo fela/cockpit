@@ -19,9 +19,8 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 function parse(argv) {
   const [work, out, ...rest] = argv;

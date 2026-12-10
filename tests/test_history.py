@@ -104,6 +104,34 @@ def test_turns_are_read_once_each_with_the_reply_that_ended_them(world: World, t
     ]
 
 
+def test_a_read_resumes_at_the_reply_waiting_for_its_turn_or_else_after_the_last_whole_line(
+    world: World, transcripts: Path
+) -> None:
+    conn = connect(world)
+
+    def offset() -> int:
+        return conn.execute("SELECT offset FROM transcript_reads").fetchone()[0]
+
+    tool_call = {"type": "assistant", "isSidechain": False,
+                 "message": {"id": "m0", "role": "assistant", "stop_reason": "tool_use", "content": []}}
+    path = transcript(transcripts, tool_call, tool_call)
+    history.read_turns(conn, SESSION_A, path)
+    assert offset() == path.stat().st_size
+    reply_at = path.stat().st_size
+    transcript(transcripts, reply("2026-01-15T10:00:00.000Z", "Part one", "m1"),
+               reply("2026-01-15T10:00:00.000Z", "Part two", "m1"))
+    with path.open("a") as handle:
+        handle.write('{"type":"system"')
+    assert history.read_turns(conn, SESSION_A, path) == 0
+    assert offset() == reply_at
+    with path.open("a") as handle:
+        handle.write("}\n")
+    transcript(transcripts, turn("2026-01-15T10:00:01.000Z", 1_000))
+    assert history.read_turns(conn, SESSION_A, path) == 1
+    assert offset() == path.stat().st_size
+    assert conn.execute("SELECT reply FROM session_turns").fetchone()[0] == "Part one\n\nPart two"
+
+
 def test_a_reply_past_the_limit_says_where_it_was_cut(world: World, transcripts: Path) -> None:
     conn = connect(world)
     path = transcript(transcripts, reply("2026-01-15T10:00:00.000Z", "a" * (history.REPLY_CHARS + 5), "m1"),
@@ -451,6 +479,26 @@ def test_a_story_the_model_corrects_is_kept_on_the_first_try(
     assert [line["at"] for line in story["lines"]] == ["2026-01-15T09:00:00Z", "2026-01-15T10:00:00Z"]
 
 
+def test_a_story_time_without_its_colon_is_kept(world: World) -> None:
+    item = put_item(world)
+    step = put_step(world)["step"]
+    conn = connect(world)
+    message(conn, item["id"], step["id"], "Why is this needed?", "2026-01-15T09:00:00Z")
+    message(conn, item["id"], step["id"], "Merge it", "2026-01-15T10:00:00Z")
+    history.item_history(conn, item["id"], NOW, set())
+    reply = (
+        "Summary: You reviewed the work.\n2026-01-15 09:00: You asked why it was needed.\n"
+        "2026-01-15 1000: You asked to merge it."
+    )
+
+    assert history.summarize_next(conn, lambda kind, text: reply) is not None
+    story = history.item_history(conn, item["id"], NOW, set())["story"]
+    assert story["lines"] == [
+        {"at": "2026-01-15T09:00:00Z", "text": "You asked why it was needed."},
+        {"at": "2026-01-15T10:00:00Z", "text": "You asked to merge it."},
+    ]
+
+
 @pytest.mark.parametrize(("reply", "error"), [
     ("15 Jan: You asked why it is needed.\n2026-01-15 10:00: You asked to merge it.",
      "a line of the story has no time first: 15 Jan"),
@@ -466,6 +514,10 @@ def test_a_story_the_model_corrects_is_kept_on_the_first_try(
      "a line of the story has no time first: 15 Jan 10:00"),
     ("Summary: You reviewed the work.\nYou asked why it was needed.\nCorrection — using times from the input:\n"
      "2026-01-15 10:00: You asked to merge it.", "a line of the story has no time first: You asked why"),
+    ("Summary: You reviewed the work.\n2026-01-15 0960: You asked why it was needed.\n"
+     "2026-01-15 10:00: You asked to merge it.", "a line of the story has no time first: 2026-01-15 0960"),
+    ("Summary: You reviewed the work.\n2026-01-15 900: You asked why it was needed.\n"
+     "2026-01-15 10:00: You asked to merge it.", "a line of the story has no time first: 2026-01-15 900"),
     ("Summary: You reviewed the work.\nSummary: You reviewed it again.\n2026-01-15 10:00: You asked to merge it.",
      "the story has more than one summary line"),
 ])
@@ -538,22 +590,42 @@ def test_a_failed_summary_keeps_its_error_until_the_retry_wait_has_passed_since_
     assert (record["summary"], record["failed"]) == ("Plans a Weekend list in Tasks", None)
 
 
-def test_a_failed_summary_ends_the_pass_and_the_other_texts_wait_for_the_next(world: World) -> None:
+def test_a_failed_summary_ends_the_pass_and_the_other_texts_wait_for_the_next(world: World, caplog) -> None:
     # During an outage each pass spends its tries on one text, not on every text that waits.
     conn = connect(world)
     history.goals_summary(conn, ["finish list sharing and reminder settings"])
     history.goals_summary(conn, ["finish list sharing", "reminder settings and reviews"])
     asked: list[str] = []
 
-    def out_of_usage(kind: str, text: str) -> str:
+    def out_of_usage(account: config.Account, kind: str, text: str) -> str:
         asked.append(text)
         raise history.SummaryError("both accounts are at their limit")
 
-    with pytest.raises(history.SummaryError, match="both accounts are at their limit"):
-        while history.summarize_next(conn, out_of_usage) is not None:
-            pass
+    # The pass ends without raising, so the server loop adds no second error for the same failure.
+    with caplog.at_level("WARNING"):
+        assert history.summarize_waiting(conn, lambda: config.ACCOUNTS[0], out_of_usage, None, lambda: NOW) is None
     assert len(asked) == history.ATTEMPTS
+    # Only the last failed try is an error, which the page lists.
+    assert [record.levelname for record in caplog.records] == ["WARNING"] * (history.ATTEMPTS - 1) + ["ERROR"]
     assert conn.execute("SELECT COUNT(*) FROM summaries WHERE summary IS NULL AND failed IS NULL").fetchone()[0] == 1
+
+
+def test_a_failed_try_the_next_recovers_only_warns(world: World, caplog) -> None:
+    # The page lists every error, so a lone timeout the retry recovers stays off it.
+    conn = connect(world)
+    history.goals_summary(conn, ["finish list sharing and reminder settings"])
+    replies = iter([history.SummaryError("claude gave no answer within 120 seconds"), "list sharing"])
+
+    def flaky(kind: str, text: str) -> str:
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    with caplog.at_level("WARNING", logger="cockpit.history"):
+        assert history.summarize_next(conn, flaky) is not None
+    assert [record.levelname for record in caplog.records] == ["WARNING"]
+    assert conn.execute("SELECT summary FROM summaries").fetchone()[0] == "list sharing"
 
 
 def test_the_time_between_counts_each_moment_once_strongest_first() -> None:

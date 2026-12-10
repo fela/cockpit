@@ -126,6 +126,41 @@ def stopped_asking(session: Session) -> bool:
     )
 
 
+def reply_question(messages: list[str]) -> str:
+    """Use the final question, including a preceding part when the reply ends with its supporting material."""
+    reply = "\n\n".join(messages)
+    if not reply or not asks_in(reply):
+        return ""
+    if len(messages) == 1:
+        return reply
+
+    starts = [0]
+    for message in messages[:-1]:
+        starts.append(starts[-1] + len(LINE_BREAK.findall(message)) + 2)
+    tokens = MARKDOWN.parse(reply)
+    supporting = [token.map for token in tokens if token.type in SUPPORTING and token.map is not None]
+    safe = [index for index, line in enumerate(starts)
+            if not any(begin < line < end for begin, end in supporting)]
+    last = len(messages) - 1
+    if last in safe and asks_in(messages[-1]):
+        return messages[-1]
+
+    # A final prose update can resolve earlier requests. Only a list or supporting Markdown can extend a question,
+    # including a block left with no words of its own, as `asks_in` counts it.
+    allowed = (*SUPPORTING, "bullet_list_open", "ordered_list_open")
+    lines = ["" if any(begin <= number < end for begin, end in supporting) else line
+             for number, line in enumerate(LINE_BREAK.split(reply))]
+    if any(token.level == 0 and token.map and token.map[0] >= starts[-1] and token.type not in allowed
+           and any(line.strip(" \t>") for line in lines[token.map[0]:token.map[1]])
+           for token in tokens):
+        return ""
+    for start in reversed(safe[:-1] if last in safe else safe):
+        suffix = "\n\n".join(messages[start:])
+        if asks_in(suffix):
+            return suffix
+    return ""
+
+
 def asks_in(text: str) -> bool:
     """The message asks the user something: its last line of prose, or an item of a list that ends the message
     (such as numbered questions) or the line before that list, ends in a question mark, or a line says what input

@@ -9,6 +9,10 @@
 // A page framed from Cockpit's own origin, such as Usage in the center layer, is part of the page the user sees:
 // a pick goes into it (`at`), Wider steps out of it to its frame, and boxes are compared in this page's
 // coordinates (`box`). Each element is measured with its own page's window.
+//
+// A page framed from another origin cannot be read. Once bridged
+// (`bridge`), it lists the parts it shows on request, and the picker draws a stand-in over the frame for each: an
+// unseen element of this page in that part's box, nested as the parts are, which the picker treats as any part.
 const Pick = (() => {
   const isSvg = (el) => el.namespaceURI === "http://www.w3.org/2000/svg";
   const css = (el) => el.ownerDocument.defaultView.getComputedStyle(el);
@@ -16,6 +20,121 @@ const Pick = (() => {
   // The frame showing the page `el` is in; null for an element of this page, and for one of a framed page the
   // frame has since left (its page has no window any more).
   const frameOf = (el) => (el.ownerDocument === document ? null : el.ownerDocument.defaultView?.frameElement || null);
+
+  // Bridged frames from another origin: each frame's origin, its mirror (the layer over it holding the stand-ins),
+  // when it was last asked for its parts, and its page's path from the last answer. A frame that leaves the page goes
+  // with it.
+  const bridges = new WeakMap();
+  const bridgedFrames = () => [...document.querySelectorAll("iframe")].filter((frame) => bridges.has(frame));
+  const mirrors = new WeakMap();
+  function bridge(frame, origin) {
+    const mirror = document.createElement("div");
+    mirror.className = "pick-mirror";
+    mirror.setAttribute("aria-hidden", "true");
+    mirrors.set(mirror, frame);
+    const b = { origin, mirror, asked: 0, path: null };
+    bridges.set(frame, b);
+    // A new page in the frame has parts of its own: the old page's are dropped, and while picking it is asked for its
+    // own. A page that answered before its load event (an image still loading) is asked again.
+    frame.addEventListener("load", () => {
+      mirror.replaceChildren();
+      b.asked = 0;
+      b.path = null;
+      if (document.body.classList.contains("picking")) ask(frame);
+    });
+  }
+  const standIn = (el) => el.classList?.contains("pick-standin") || false;
+  const isMirror = (el) => mirrors.has(el);
+  // The bridged frame a stand-in stands over.
+  const standInFrame = (el) => mirrors.get(el.closest(".pick-mirror"));
+
+  // Asks a bridged frame for its parts, at most once each ASK_MS: the answer redraws the stand-ins (drawMirror).
+  // Asked as the pointer comes over the frame, and for every frame as picking starts, so a tap finds them ready.
+  const ASK_MS = 500;
+  function ask(frame) {
+    const b = bridges.get(frame);
+    if (!b || performance.now() - b.asked < ASK_MS) return;
+    b.asked = performance.now();
+    frame.contentWindow?.postMessage({ cockpitPick: "parts" }, b.origin);
+  }
+  function askFramed() {
+    for (const frame of bridgedFrames()) ask(frame);
+  }
+
+  // A bridged page's answer: its path and parts, checked before any is drawn; a malformed answer is logged and left.
+  addEventListener("message", (event) => {
+    if (event.data?.cockpitPick !== "parts") return;
+    const frame = bridgedFrames().find((one) => one.contentWindow === event.source);
+    const b = frame && bridges.get(frame);
+    if (!b || event.origin !== b.origin) return;
+    const parts = checkedParts(event.data);
+    if (!parts) {
+      console.error("The framed page's parts for the feedback picker are malformed", event.origin, event.data);
+      return;
+    }
+    b.path = event.data.path;
+    drawMirror(frame, b.mirror, parts);
+    dispatchEvent(new Event("pick:framed-parts"));
+  });
+
+  const PARTS_LIMIT = 600;
+  const KIND = /^[\w-]+( [\w-]+)*$/;
+  function checkedParts(data) {
+    if (typeof data.path !== "string" || data.path.length > 100 || !Array.isArray(data.parts) || data.parts.length > PARTS_LIMIT) return null;
+    const keys = new Set();
+    for (const part of data.parts) {
+      if (!part || typeof part !== "object") return null;
+      const box = part.box;
+      const ok = typeof part.key === "string" && part.key.length <= 1000 && !keys.has(part.key)
+        && (part.parent === null || keys.has(part.parent))
+        && box && ["x", "y", "w", "h"].every((name) => Number.isFinite(box[name])) && box.w >= 0 && box.h >= 0
+        && typeof part.kind === "string" && part.kind.length <= 200 && KIND.test(part.kind)
+        && typeof part.words === "string" && part.words.length <= 2000
+        && typeof part.detail === "string" && part.detail.length <= 1500;
+      if (!ok) return null;
+      keys.add(part.key);
+    }
+    return data.parts;
+  }
+
+  // Lays the mirror over the frame's page and keeps one stand-in per part, by its key, so a part the user picked
+  // stays the same element across answers. Each sits in the part around it, as the parts are nested.
+  function drawMirror(frame, mirror, parts) {
+    if (mirror.previousElementSibling !== frame) frame.after(mirror);
+    for (const [name, value] of [["left", frame.offsetLeft + frame.clientLeft], ["top", frame.offsetTop + frame.clientTop],
+      ["width", frame.clientWidth], ["height", frame.clientHeight]]) mirror.style.setProperty(name, `${value}px`);
+    const old = new Map([...mirror.querySelectorAll(".pick-standin")].map((el) => [el.dataset.framedKey, el]));
+    const made = new Map();
+    for (const part of parts) {
+      const el = old.get(part.key) || document.createElement("div");
+      old.delete(part.key);
+      const kept = [...el.classList].filter((name) => name.startsWith("pick-") && name !== "pick-standin");
+      el.className = ["pick-standin", ...part.kind.split(" ").map((name) => `framed-${name}`), ...kept].join(" ");
+      el.dataset.framedKey = part.key;
+      el.dataset.words = part.words;
+      el.dataset.detail = part.detail;
+      const up = part.parent === null ? null : made.get(part.parent);
+      const at = up ? up.box : { x: 0, y: 0 };
+      for (const [name, value] of [["left", part.box.x - at.x], ["top", part.box.y - at.y], ["width", part.box.w], ["height", part.box.h]]) {
+        el.style.setProperty(name, `${value}px`);
+      }
+      (up ? up.el : mirror).append(el);
+      made.set(part.key, { el, box: part.box });
+    }
+    for (const el of old.values()) el.remove();
+  }
+
+  // The deepest stand-in under a point, the last drawn where two overlap, as the page draws the later one on top.
+  // A part can stick out of the part around it, as a popup menu does, so every part is searched.
+  function standInAt(holder, x, y) {
+    for (const el of [...holder.children].reverse()) {
+      const inner = standInAt(el, x, y);
+      if (inner) return inner;
+      const r = el.getBoundingClientRect();
+      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return el;
+    }
+    return null;
+  }
 
   // Whether `el` is still on the page the user sees: in its page, and that page still shown by every frame it is in.
   function alive(el) {
@@ -60,7 +179,8 @@ const Pick = (() => {
       trails.set(el, trail(el));
       return el;
     }
-    const was = trails.get(el);
+    // A stand-in keeps its element while its part is listed, so one that left the page is gone.
+    const was = !standIn(el) && trails.get(el);
     if (!was || !was.doc.defaultView) return null;
     let node = was.id ? was.doc.getElementById(was.id) : was.doc.body;
     for (const [kind, index, name] of was.way) {
@@ -73,12 +193,13 @@ const Pick = (() => {
   // The element around `el`: its parent, short of its page's body, past which a framed page leads out to its frame.
   function parent(el) {
     const up = el.parentElement;
+    if (up && isMirror(up)) return mirrors.get(up);
     return up && up !== el.ownerDocument.body ? up : frameOf(el);
   }
 
   // Whether `el` holds `inner`, through the frames `inner` is in.
   function holds(el, inner) {
-    for (let node = inner; node; node = frameOf(node)) if (el.contains(node)) return true;
+    for (let node = inner; node; node = frameOf(node) || (standIn(node) ? standInFrame(node) : null)) if (el.contains(node)) return true;
     return false;
   }
 
@@ -119,6 +240,8 @@ const Pick = (() => {
   // line, such as bold or code, belongs to its line, and what a button or link holds belongs to it unless the page
   // names it: a session's state dot or a chip in a row stays a part of its own, as before.
   function isPart(el, pickable) {
+    if (standIn(el)) return true;
+    if (isMirror(el)) return false;
     if (el.matches(pickable)) return true;
     if (el.parentElement?.closest("button, a, summary")) return false;
     if (isSvg(el)) return svgPart(el);
@@ -160,6 +283,12 @@ const Pick = (() => {
     if (stack.length === 0) return null;
     const under = passedAt(stack[0], x, y) || stack[0];
     if (under.closest(controls)) return null;
+    const bridged = page === document && bridges.get(under);
+    if (bridged) {
+      ask(under);
+      const inner = standInAt(bridged.mirror, x, y);
+      if (inner) return inner;
+    }
     const framed = framedPage(under);
     if (framed) {
       const r = under.getBoundingClientRect();
@@ -216,6 +345,7 @@ const Pick = (() => {
   // The nearest sibling on one side that is or holds a part with a box to see.
   function neighbour(el, side, pickable) {
     for (let next = el[side]; next; next = next[side]) {
+      if (isMirror(next)) continue;
       const part = firstPart(next, pickable);
       if (part && part.getClientRects().length) return part;
     }
@@ -225,7 +355,8 @@ const Pick = (() => {
   // The element itself when it is a part, else the first part inside it, in the page's order.
   function firstPart(el, pickable) {
     if (isPart(el, pickable)) return el;
-    const walker = el.ownerDocument.createTreeWalker(el, NodeFilter.SHOW_ELEMENT);
+    const walker = el.ownerDocument.createTreeWalker(el, NodeFilter.SHOW_ELEMENT,
+      (node) => (isMirror(node) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT));
     for (let node = walker.nextNode(); node; node = walker.nextNode()) if (isPart(node, pickable)) return node;
     return null;
   }
@@ -269,17 +400,20 @@ const Pick = (() => {
     return null;
   }
 
-  // The elements directly inside `el`; a frame from Cockpit's own origin holds its page's body.
+  // The elements directly inside `el`; a frame from Cockpit's own origin holds its page's body, and a bridged one its
+  // stand-ins.
   function kids(el) {
+    const b = bridges.get(el);
+    if (b) return [...b.mirror.children];
     const framed = framedPage(el);
-    return framed ? [...framed.body.children] : [...el.children];
+    return framed ? [...framed.body.children] : [...el.children].filter((child) => !isMirror(child));
   }
 
   // A group the eye sees as one: a block, not inside a control, that lays out two or more things side by side or
   // one under another, such as a row of keys or a heading over its text. A group has no fill or border of its own
   // (that would make it a part), only the room around what it holds.
   function isGroup(el) {
-    if (isSvg(el) || el.parentElement?.closest("button, a, summary") || el === el.ownerDocument.body) return false;
+    if (isSvg(el) || isMirror(el) || el.parentElement?.closest("button, a, summary") || el === el.ownerDocument.body) return false;
     const display = css(el).display;
     if (display === "inline" || display === "contents" || display === "none") return false;
     let things = 0;
@@ -539,6 +673,7 @@ const Pick = (() => {
 
   // What the part says: the words the user sees on it, else an input's value or placeholder, else its label.
   function words(el) {
+    if (standIn(el)) return el.dataset.words;
     const text = el.matches("input, textarea, select") ? ((!secret(el) && el.value) || el.placeholder || "") : seenText(el);
     return text || el.getAttribute("aria-label") || el.title || el.dataset.tip || "";
   }
@@ -552,7 +687,7 @@ const Pick = (() => {
   const SKIP = /^(transition|animation|anchor-name|position-anchor|view-transition|cursor|pointer-events)/;
   const VOID = /^(input|img|br|hr|textarea|select|iframe|video|audio|canvas|svg|embed|object|meter|progress)$/;
   function copy(el, width, height) {
-    if (el === document.body) return null;
+    if (el === document.body || standIn(el)) return null;
     const box = el.getBoundingClientRect();
     if (!box.width || !box.height) return null;
     const scale = Math.max(0.25, Math.min(1, width / box.width, height / box.height));
@@ -573,7 +708,7 @@ const Pick = (() => {
       }
       const rect = original.getBoundingClientRect();
       const outside = rect.width > 0 && rect.height > 0 && !overlaps(rect, corner);
-      if (original !== el && (!shown(original) || outside)) {
+      if (original !== el && (!shown(original) || outside || isMirror(original))) {
         hidden.add(original);
         const target = clones[twins.get(original)];
         target.replaceChildren();
@@ -660,7 +795,10 @@ const Pick = (() => {
   }
 
   // The path of the framed page an element is in, such as "/usage"; null for an element of this page.
-  const framedPath = (el) => (el.ownerDocument === document ? null : el.ownerDocument.location.pathname);
+  function framedPath(el) {
+    if (standIn(el)) return bridges.get(standInFrame(el))?.path ?? null;
+    return el.ownerDocument === document ? null : el.ownerDocument.location.pathname;
+  }
 
   // While picking, a part that acts on a press or on the pointer coming over it does neither: the press, the
   // double click and the pointer's arrival reach none of the page's own handlers, so a calendar event does not
@@ -711,6 +849,13 @@ const Pick = (() => {
     const shape = `window ${innerWidth}×${innerHeight}, ${theme} theme`;
     const address = `page ${location.pathname}${location.search}${location.hash}`;
     if (el === document.body) return `the whole page · ${address} · ${shape}`;
+    if (standIn(el)) {
+      const r = box(el);
+      const text = [el.dataset.detail, `in the framed page ${framedPath(el)}`,
+        `at ${Math.round(r.left)},${Math.round(r.top)} size ${Math.round(r.right - r.left)}×${Math.round(r.bottom - r.top)} in a ${shape}`,
+        `framed by ${describe(standInFrame(el))}`].join(" · ");
+      return text.length > DESCRIBE_LIMIT ? `${text.slice(0, DESCRIBE_LIMIT - 1)}…` : text;
+    }
     const classes = (node, most) => [...node.classList].filter((name) => !name.startsWith("pick-")).slice(0, most)
       .map((name) => `.${CSS.escape(name)}`).join("");
     const pieces = [`${el.localName}${el.id ? `#${CSS.escape(el.id)}` : ""}${classes(el, 4)}`];
@@ -918,6 +1063,6 @@ const Pick = (() => {
 
   return {
     at, of, guesses, wider, narrower, toward, siblings, step, reveal, alive, now, words, describe, copy, ground, framedPath,
-    holdPage, mark, dock,
+    holdPage, mark, dock, bridge, askFramed,
   };
 })();

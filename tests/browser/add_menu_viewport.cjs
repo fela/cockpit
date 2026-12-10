@@ -1,12 +1,12 @@
 // Add menus follow the available viewport, keeping their details ancestry and final options reachable.
 // Uses synthetic records only. Pass an old static directory to prove the regression without replacing source.
-// PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/add_menu_viewport.cjs [old-static-dir]
+// node tests/browser/add_menu_viewport.cjs [old-static-dir]
 "use strict";
 
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const { startPreview, fullState } = require("./work.cjs");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const oldStatic = process.argv[2];
 const fields = ["priority", "provider", "model", "effort", "speed", "account", "ways"];
 const select = (field) => field === "ways" ? "#add-box .add-ways" : `#add-box .start-pick:has(> summary[data-key="add:new:${field}"])`;
@@ -24,6 +24,9 @@ function offers(state) {
   state.default_provider = "claude";
   state.session_options = { claude: choices, codex: choices };
   state.session_accounts = Array.from({ length: 36 }, (_, i) => ({ name: `Account ${i + 1}`, letter: "A" }));
+  // Picks follow the user between devices (NEXT-67): without this, the previous scenario's Codex pick reaches the
+  // next one through Cockpit and hides Account, which shows for Claude only.
+  delete state.drafts;
   return state;
 }
 

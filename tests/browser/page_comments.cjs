@@ -31,7 +31,6 @@ const os = require("node:os");
 const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 const ROOT = path.resolve(__dirname, "..", "..");
 const PYTHON = path.join(ROOT, ".venv", "bin", "python");
@@ -50,7 +49,7 @@ const REPORT = (extra) => `<!doctype html><html><head><style>body{font:16px/1.5 
   if (event.key === "Enter" || event.key === " ") { event.preventDefault(); window.reran = (window.reran || 0) + 1; } });</script>
 ${extra}</body></html>`;
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function main() {

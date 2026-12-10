@@ -9,7 +9,6 @@ const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -20,7 +19,7 @@ const AGENT = { authorization: `Bearer ${"t".repeat(40)}`, "x-cockpit-as": "idle
 const BODY = "Idle veil test body: the whole step shows at once.";
 const REPORT = `<!doctype html><html><body><h1>Idle veil report</h1>${"<p>A line of the report.</p>".repeat(40)}</body></html>`;
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -281,8 +280,8 @@ async function main() {
         check(`${width}: Return to the other page's question runs the timer on`, back && back.step_id === id, JSON.stringify(back));
       }
 
-      // The same after more than an hour: the question is not asked here, and the next input answers it with Return,
-      // also while Cockpit's whole state is slow to come.
+      // The same after more than an hour: the question is not asked here, and the input that brings the user back
+      // answers it with Return, also while Cockpit's whole state is slow to come.
       {
         const counted = (await user("GET", "/api/state")).input.count;
         await page.waitForFunction((count) => ui.state.input.count >= count && ui.state.timer, counted);
@@ -303,13 +302,10 @@ async function main() {
         await page.clock.setSystemTime(now + 2 * 60 * 60 * 1000);
         await page.mouse.move(160, 540);
         await page.clock.resume();
-        const learned = await page.waitForFunction(() => ui.timerCheck && ui.timerCheck.answer.away && !ui.gap)
-          .then(() => true, () => false);
-        await page.mouse.move(180, 560);
         const resumed = await timerUntil((timer) => timer && timer.step_id === id);
-        check(`${width}: after more than an hour the next input answers the other page's question with Return`,
-          Boolean(elsewhere.away) && learned && resumed && resumed.step_id === id && !(await box(page).count()),
-          `asked ${JSON.stringify(elsewhere.away)}, learned ${learned}, timer ${JSON.stringify(resumed)}`);
+        check(`${width}: after more than an hour the input that brings the user back answers the other page's question with Return`,
+          Boolean(elsewhere.away) && resumed && resumed.step_id === id && !(await box(page).count()),
+          `asked ${JSON.stringify(elsewhere.away)}, timer ${JSON.stringify(resumed)}`);
         releaseState();
         await page.unrouteAll({ behavior: "wait" });
         back = resumed || back;

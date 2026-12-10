@@ -13,14 +13,15 @@ IDLE_LISTED_SECONDS = 60 * 60
 # Stalled agent work (SPEC SWEEP-20) is listed by priority, then the longest stalled first.
 STALL_ORDER = {"urgent": 0, "high": 1, "normal": 2, "low": 3}
 # The waiting work unchanged this long is listed for the sweeper's review (SPEC SWEEP-21), at most WAITING_REVIEW_MAX
-# of it, the longest unchanged first.
+# of it, the longest unchanged first. Work waiting on a command of a quiet-busy session is left out: the quiet list
+# already shows that session, and the sweep fixes it there (SPEC SWEEP-33).
 WAITING_REVIEW_AFTER_HOURS = 24
 WAITING_REVIEW_MAX = 10
 
 # The fields of an item and of a session that the lists print, which is all the board sends of them.
 ITEM_FIELDS = (
     "id", "key", "title", "priority", "stage", "group", "ball", "archived", "untriaged", "sessions", "related_sessions",
-    "summary", "stalled_since", "last_agent_message_at", "updated_at", "tip", "tip_at",
+    "summary", "stalled_since", "last_agent_message_at", "updated_at", "tip", "tip_at", "wait",
 )
 SESSION_FIELDS = (
     "id", "session_id", "name", "state", "alive", "close_refusal", "updated_at", "in_flight", "pid", "busy_with",
@@ -74,11 +75,15 @@ def unmoved(items: list[dict[str, Any]], snoozed: list[dict[str, Any]]) -> list[
     )
 
 
-def waiting_review(items: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
+def waiting_review(items: list[dict[str, Any]], sessions: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
+    quiet_sessions = {session["session_id"] for session in quiet(sessions)}
     return sorted(
         (
             item for item in items
-            if item["group"] == "waiting" and not item["archived"]
+            # Later is work no one moves that Waiting held before (SPEC VIEW-33); old notes there still get a look.
+            if item["group"] in ("waiting", "later") and not item["archived"]
+            # An older server's board sends no wait; such an item stays listed, as before.
+            and not (item.get("wait") == "command" and quiet_sessions & set(item["related_sessions"]))
             and (now - rank.parse_time(item["updated_at"])).total_seconds() >= WAITING_REVIEW_AFTER_HOURS * 3600  # ty: ignore[unsupported-operator]
         ),
         key=lambda item: item["updated_at"],
@@ -92,7 +97,7 @@ def board_part(state: dict[str, Any], now: datetime) -> dict[str, Any]:
     listed_sessions = idle(sessions, now) + quiet(sessions)
     shown_sessions = {session["session_id"] for session in listed_sessions}
     listed_items = (
-        untriaged(items) + stalled(items) + unmoved(items, state["snoozed"]) + waiting_review(items, now)
+        untriaged(items) + stalled(items) + unmoved(items, state["snoozed"]) + waiting_review(items, sessions, now)
         + [item for item in items if shown_sessions & set(item["related_sessions"])]
     )
     shown_items = {item["id"] for item in listed_items}

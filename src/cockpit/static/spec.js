@@ -566,6 +566,8 @@ function focusSoon(key) {
 }
 
 function closeAll() {
+  // Writing left as it opened is no draft, so the next Edit opens on the newest text.
+  if (ui.editing === "all" && ui.drafts.get("edit:all") === ui.spec.text) ui.drafts.delete("edit:all");
   ui.editing = null;
   ui.commenting = null;
   if (ui.moved) { ui.fingerprint = ""; load(); }
@@ -983,8 +985,10 @@ function placeHeld(spec) {
   const lost = new Set();
   for (const [key, value] of drafts) {
     if (key === "edit:all") {
-      if (editing === "all" || spec.version === allVersion) ui.drafts.set(key, value);
-      else ui.orphans.push(value);
+      if (editing === "all" || spec.version === allVersion) {
+        ui.drafts.set(key, value);
+        ui.allVersion = allVersion;
+      } else ui.orphans.push(value);
       continue;
     }
     const [kind, blockKey] = draftParts(key);
@@ -1172,7 +1176,12 @@ document.getElementById("edit-all").addEventListener("click", () => {
   closeMenus();
   ui.editing = "all";
   ui.commenting = null;
-  ui.allVersion = ui.spec.version;
+  // A kept draft saves against the version it was written on, so the server refuses it over newer text.
+  if (!ui.drafts.has("edit:all")) ui.allVersion = ui.spec.version;
+  else if (ui.allVersion !== ui.spec.version) {
+    ui.moved = true;
+    ui.latestVersion = ui.spec.version;
+  }
   render();
   focusSoon("edit:all");
 });

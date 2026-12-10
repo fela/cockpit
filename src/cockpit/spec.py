@@ -25,7 +25,7 @@ import subprocess
 import threading
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from cockpit import render, store
@@ -70,11 +70,14 @@ class Doc:
     clean: bool
     # Where the file's relative links lead: a skill's links to its other files open them on the page.
     links: render.DocLinks
+    # A skill's file: its skills folder and name, so an edit checks again after the pull that it is still a file
+    # the page shows. None for the spec.
+    skill: tuple[str, str] | None
 
 
 def spec_doc(repo: Path, branch: str) -> Doc:
     """The spec, synced on `branch`, the one Cockpit deploys; "" (deploy turned off) commits only."""
-    return Doc(repo, SPEC_FILE, "spec:", "the spec", "Spec", branch or None, True, render.DocLinks("", ()))
+    return Doc(repo, SPEC_FILE, "spec:", "the spec", "Spec", branch or None, True, render.DocLinks("", ()), None)
 
 
 def skill_doc(repo: Path, folder: str, branch: str, name: str, file: str) -> Doc:
@@ -88,24 +91,33 @@ def skill_doc(repo: Path, folder: str, branch: str, name: str, file: str) -> Doc
     files = skill_files(repo, folder, name) if SKILL_FILE.fullmatch(file) else []
     if file not in files:
         raise store.NotFound(f"the {name} skill has no file {file}")
+    if not _without_links(repo, f"{folder}/{name}/{file}"):
+        raise store.NotFound(f"{file} of the {name} skill is a link, or lies in a folder that is one")
     links = render.DocLinks(posixpath.dirname(file), tuple((other, skill_page(name, other)) for other in files))
     if file == "SKILL.md":
-        return Doc(repo, f"{folder}/{name}/{file}", f"skill:{name}:", f"the {name} skill", name, branch, False, links)
+        return Doc(repo, f"{folder}/{name}/{file}", f"skill:{name}:", f"the {name} skill", name, branch, False, links, (folder, name))
     return Doc(
-        repo, f"{folder}/{name}/{file}", f"skill:{name}/{file}:", f"{file} of the {name} skill", f"{name}/{file}", branch, False, links
+        repo, f"{folder}/{name}/{file}", f"skill:{name}/{file}:", f"{file} of the {name} skill", f"{name}/{file}", branch, False, links,
+        (folder, name),
     )
+
+
+def _without_links(repo: Path, path: str) -> bool:
+    """Whether `path` in the checkout `repo`, a skill's file, has no link in it, so reading or writing it stays in
+    the checkout: a commit could make SKILL.md, or a folder above a file, a link to a file elsewhere, or a loop."""
+    parts = PurePosixPath(path).parts
+    return ".." not in parts and not any(repo.joinpath(*parts[:end]).is_symlink() for end in range(1, len(parts) + 1))
 
 
 def skill_files(repo: Path, folder: str, name: str) -> list[str]:
     """The files of skill `name` the page shows: "SKILL.md", then its references, in its references/ folder and
-    the folders below it, by path. A reference that is a link to a file outside the references/ folder is left out,
-    and so is every reference when references/ is itself a link."""
+    the folders below it, by path. A reference that is a link, or lies in a folder that is one, is left out, as the
+    page would not open it."""
     skill = repo / folder / name
-    inside = skill.resolve() / "references"
     found = (
         path.relative_to(skill).as_posix()
         for path in sorted((skill / "references").rglob("*.md"))
-        if path.is_file() and path.resolve().is_relative_to(inside)
+        if path.is_file() and _without_links(repo, f"{folder}/{name}/{path.relative_to(skill).as_posix()}")
     )
     return ["SKILL.md", *(file for file in found if SKILL_FILE.fullmatch(file))]
 
@@ -117,12 +129,15 @@ def skill_page(name: str, file: str) -> str:
 
 def skills(repo: Path, folder: str) -> list[dict[str, Any]]:
     """The user's skills in `folder` of the skills checkout by name, each with the description from its
-    frontmatter and its length in words."""
+    frontmatter and its length in words. A skill whose SKILL.md is a link, or lies in a folder that is one, is left
+    out, as the page would not open it."""
     where = repo / folder
     if not where.is_dir():
         raise store.NotFound(f"no skills at {where}")
     found = []
     for path in sorted(where.glob("*/SKILL.md")):
+        if not _without_links(repo, f"{folder}/{path.parent.name}/SKILL.md"):
+            continue
         text = path.read_text()
         head = text.split("\n---", 1)[0] if text.startswith("---\n") else ""
         found.append({"name": path.parent.name, "description": frontmatter_description(head), "words": len(text.split())})
@@ -374,6 +389,12 @@ def _sync(doc: Doc) -> None:
     if branch != doc.branch:
         raise store.Conflict(f"{doc.repo} is on {_shown(branch)}, not {doc.branch}; switch it back to edit {doc.name}")
     _pull(doc)
+    # The pull may have made the file, or a folder above it, a link that leads out of the skill.
+    if doc.skill is not None:
+        folder, name = doc.skill
+        if (not _without_links(doc.repo, doc.file)
+                or doc.file.removeprefix(f"{folder}/{name}/") not in skill_files(doc.repo, folder, name)):
+            raise store.Conflict(f"{doc.name} is no longer a file of the skill since the pull; reload the page")
 
 
 def _pull(doc: Doc) -> None:
@@ -445,7 +466,10 @@ def _save(doc: Doc, before: str, after: str, message: str) -> dict[str, Any]:
         return {"version": version(before), "changed": False, "committed": True, "pushed": False, "commit_error": ""}
     path = doc.repo / doc.file
     temporary = path.with_name(f".{path.name}.cockpit-tmp")
-    temporary.write_text(after)
+    # Made new, so a link left in its place cannot send the text elsewhere.
+    temporary.unlink(missing_ok=True)
+    with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666), "w") as file:
+        file.write(after)
     os.replace(temporary, path)
     error = _commit(doc, message)
     # With deploy turned off (no branch) the commit stays in the checkout.
@@ -460,17 +484,19 @@ def _commit(doc: Doc, message: str) -> str | None:
     """
     ok, error = _git(doc.repo, ["commit", "-q", "-m", message, "--", doc.file])
     if ok and doc.branch is not None:
-        # Another session can push between the pull and the push; the push is refused, and the commit would stay
+        # _sync pulled just before the edit, so the push goes first: each pull costs two round trips to the remote.
+        # Another session can push between that pull and this push; the push is refused, and the commit would stay
         # in the checkout, split from the remote, until the next edit. Pulling again puts it back on top.
-        for _ in range(PUSH_TRIES):
+        ok, error = _git(doc.repo, ["push", "-q", "origin", f"HEAD:{doc.branch}"])
+        for _ in range(PUSH_TRIES - 1):
+            if ok:
+                break
             try:
                 _pull(doc)
             except store.Conflict as exc:
                 ok, error = False, str(exc)
                 break
             ok, error = _git(doc.repo, ["push", "-q", "origin", f"HEAD:{doc.branch}"])
-            if ok:
-                break
         if not ok:
             _, sha = _git(doc.repo, ["rev-parse", "--short", "HEAD"])
             error = f"{doc.name} was committed in {doc.repo} as {sha} but not pushed to {doc.branch}: {error}"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -200,6 +201,26 @@ def test_run_on_a_step_with_no_session_starts_one_that_gets_the_output(world: Wo
     # A page that still shows no session is now out of date: the step has one.
     stale = world.client.post(f"/api/steps/{step['id']}/run", json=seen | new_start(world), headers=world.user())
     assert stale.status_code == 409
+
+
+def test_the_page_reads_the_newest_run_of_the_steps_it_shows_and_no_others(world: World, tmp_path: Path) -> None:
+    put_item(world, key="gh:example-org/app#10")
+    command = {"run": "true", "cwd": str(tmp_path), "explain": "Does nothing."}
+    shown = step_put(world, ask="Run it", command=command).json()["step"]
+    put_item(world, key="gh:example-org/app#11")
+    other = step_put(world, item_key="gh:example-org/app#11", ask="Run that", command=command).json()["step"]
+    conn = db.connect(world.db_path)
+    try:
+        insert = "INSERT INTO command_runs (step_id, session_id, command_text, cwd, started_at) VALUES (?, NULL, 'true', ?, ?)"
+        older, newest = (conn.execute(insert, (shown["id"], str(tmp_path), db.now_iso())).lastrowid for _ in range(2))
+        conn.execute(insert, (other["id"], str(tmp_path), db.now_iso()))
+        assert older < newest
+        assert {step_id: run["id"] for step_id, run in store.latest_runs(conn, [shown["id"]]).items()} == {
+            shown["id"]: newest
+        }
+    finally:
+        conn.close()
+    assert state_step(world, shown["id"])["run"]["id"] == newest
 
 
 def test_a_run_whose_new_session_never_started_keeps_its_result_on_the_card(
@@ -550,6 +571,19 @@ def test_allow_on_a_step_with_no_session_starts_one_with_the_news(world: World) 
     assert sent["text"].startswith(f"Sam pressed Allow on step {step['id']}")
     assert message(world, sent["id"])["session_id"] == SESSION_B
     assert [entry["id"] for entry in world.client.get("/api/state").json()["with_agents"]] == [step["id"]]
+
+
+def test_allow_refused_for_a_removed_checkout_adds_no_rule(world: World) -> None:
+    put_item(world, key="gh:example-org/app#10")
+    wanted = {"list": "allow", "rule": "Bash(ls build *)"}
+    step = step_put(world, ask="Let the session list build files", permission=wanted).json()["step"]
+    shutil.rmtree(world.checkout)
+    refused = world.client.post(
+        f"/api/steps/{step['id']}/allow", json=wanted | {"session_id": None} | new_start(world), headers=world.user()
+    )
+    assert refused.status_code == 400, refused.text
+    assert "Bash(ls build *)" not in world.claude_settings.read_text()
+    assert state_step(world, step["id"])["permission_allowed_at"] is None
 
 
 def test_allow_is_final_once_the_session_returns_the_step(world: World) -> None:

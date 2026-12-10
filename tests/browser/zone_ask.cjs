@@ -6,7 +6,7 @@
 const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs"), path = require("node:path"), assert = require("node:assert/strict");
 const { workFolder } = require("./work.cjs");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const work = workFolder("cockpit-zone-ask-");
 const python = path.join(__dirname, "../../.venv/bin/python");
 const server = spawn(python, [path.join(__dirname, "serve_preview.py"), work], { stdio: ["ignore", "ignore", "inherit"] });

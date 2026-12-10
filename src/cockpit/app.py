@@ -253,9 +253,10 @@ FIGURE_SIZE_SCRIPT = (
 # view. A `#` link (`#below`, a screen's address such as `#/runs` in a page that draws its screens from the address
 # after `#`, a bare `#` or `#top` Home link) changes the page's address in place when it differs, with no history
 # entry, so the browser's Back closes a page open over Cockpit (SPEC NEXT-47) in one press and the page's own
-# `hashchange` handler draws that screen, also when the page has an element of that id. It then moves to the spot the
-# link names, or to the top for `#` and `#top`. A download still downloads, and a page's own
-# script that handles a click first keeps it. A link in an SVG chart (`href` or `xlink:href`) opens too.
+# `hashchange` handler draws that screen, also when the page has an element of that id. The browser then moves to the
+# spot the link names, or to the top for `#` and `#top`; when the address already ends in that `#` part, or the spot
+# is a named element other than a link (a form field), the browser would not move, so the script does. A download still downloads, and a page's own script that handles a click first
+# keeps it. A link in an SVG chart (`href` or `xlink:href`) opens too.
 FIGURE_LINK_SCRIPT = (
     "<script>addEventListener('click', (event) => { const link = event.target.closest && event.target.closest('a[*|href]'); "
     "if (!link || event.defaultPrevented || link.hasAttribute('download')) return; "
@@ -263,8 +264,9 @@ FIGURE_LINK_SCRIPT = (
     "if (/^\\s*javascript:/i.test(href)) return; "
     "if (href.startsWith('#')) { event.preventDefault(); let id = href.slice(1); try { id = decodeURIComponent(id); } catch {} "
     "const target = id && (document.getElementById(id) || document.getElementsByName(id)[0]); "
-    "if (href !== (location.hash || '#')) location.replace(href); "
-    "if (target) target.scrollIntoView(); else if (!id || id.toLowerCase() === 'top') scrollTo(0, 0); return; } "
+    "const moved = href !== (location.hash || '#'); if (moved) location.replace(href); "
+    "if (target && !(moved && (target.id === id || target.localName === 'a'))) target.scrollIntoView(); "
+    "else if (!moved && !target && (!id || id.toLowerCase() === 'top')) scrollTo(0, 0); return; } "
     "link.setAttribute('target', '_blank'); link.setAttribute('rel', 'noopener'); });</script>"
 )
 
@@ -350,7 +352,8 @@ class Settings:
 
 # Request bodies. Fields left out of an upsert keep their stored value.
 SessionId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")]
-Url = Annotated[str, StringConstraints(pattern=r"^https?://\S+$", max_length=2000)]
+URL_PATTERN = r"^https?://\S+$"
+Url = Annotated[str, StringConstraints(pattern=URL_PATTERN, max_length=2000)]
 Text = Annotated[str, StringConstraints(max_length=20000)]
 Line = Annotated[str, StringConstraints(max_length=300)]
 # A model, effort or account name as config.SESSION_OPTIONS and config.ACCOUNTS spell them.
@@ -1374,15 +1377,53 @@ def _error(status: int, detail: str) -> JSONResponse:
     return JSONResponse({"detail": detail}, status_code=status)
 
 
-def _validation_detail(exc: RequestValidationError) -> str:
+def _sent(value: Any) -> str:
+    return json.dumps(value, default=str)[:80]
+
+
+def _validation_detail(exc: RequestValidationError, route: str) -> str:
+    """The refusal of a body that fails its model, worded so an agent's next try succeeds: the limit, what it sent
+    and what to send. `route` is the method and path template, such as "PUT /api/items"."""
+    errors = [(".".join(str(part) for part in error["loc"] if part != "body"), error) for error in exc.errors()]
+    # An item put that names the item by its number rather than its key; the agent read it from `cockpit get`.
+    keyless = route == "PUT /api/items" and any(where == "key" and error["type"] == "missing" for where, error in errors)
+    number = next(
+        (where for where, error in errors
+         if keyless and where in ("item_id", "id") and error["type"] == "extra_forbidden"),
+        None,
+    )
     parts = []
-    for error in exc.errors():
-        where = ".".join(str(part) for part in error["loc"] if part != "body")
-        if error["type"] == "extra_forbidden" and where == "agent_summary":
+    lists_told = set()
+    for where, error in errors:
+        kind, value = error["type"], error.get("input")
+        loc = [part for part in error["loc"] if part != "body"]
+        if kind == "extra_forbidden" and where == "agent_summary":
             # Agents read agent_summary in the state and send it back; Cockpit fills it from their summary.
             parts.append("agent_summary: Cockpit sets this field; send summary instead")
-            continue
-        parts.append(f"{where}: {error['msg']}" if where else error["msg"])
+        elif number is not None and where == "key" and kind == "missing":
+            continue  # Told below, with the number it came with.
+        elif where == number:
+            parts.append(
+                f"key: an item put names the item by its key, such as gh:example-org/app#10 or note:<slug>, not"
+                f" by {number}; `cockpit item get {_sent(value)}` prints the item's key"
+            )
+        elif route == "POST /api/steps" and kind == "extra_forbidden" and where == "item":
+            parts.append("item: name the step's item with item_id (its number) or item_key (its key)")
+        elif len(loc) == 2 and loc[0] in ("links", "core_links") and not isinstance(value, dict):
+            if loc[0] not in lists_told:
+                lists_told.add(loc[0])
+                parts.append(
+                    f'{loc[0]}: each entry is an object, {{"label": "...", "url": "https://..."}}; got {_sent(value)}'
+                )
+        elif kind == "string_too_long":
+            parts.append(f"{where} has {len(value)} characters; the limit is {error['ctx']['max_length']}")
+        elif kind == "literal_error":
+            told = f"{where}: got {_sent(value)}; send one of {error['ctx']['expected']}"
+            parts.append(f"{told}. A wait goes in waiting_on, not in stage" if where == "stage" else told)
+        elif kind == "string_pattern_mismatch" and error["ctx"]["pattern"] == URL_PATTERN:
+            parts.append(f"{where}: {_sent(value)} is not a web address; send a full one starting with https://")
+        else:
+            parts.append(f"{where}: {error['msg']}" if where else error["msg"])
     return "; ".join(parts)
 
 
@@ -1443,7 +1484,7 @@ async def _file_body(request: Request) -> AsyncGenerator[Path]:
     try:
         with os.fdopen(handle, "wb") as out:
             async for chunk in request.stream():
-                out.write(chunk)
+                await asyncio.to_thread(out.write, chunk)
                 if out.tell() > store.FILE_MAX_BYTES:
                     break
         yield upload
@@ -1541,6 +1582,7 @@ def create_app(
                     yield
             finally:
                 watcher.cancel()
+                await connectors.drain_audit()
         finally:
             kept_open.close()
 
@@ -1723,9 +1765,9 @@ def create_app(
             detail = json.loads(body).get("detail", "")
         except ValueError:
             detail = body.decode(errors="replace")
-        # The route's template, not its path: a path can hold a public page's secret link.
+        # The route's template, not its path, and the detail's links cut: both can hold a public page's secret link.
         data = {"method": request.method, "route": route_template(request),
-                "status": status, "detail": str(detail)[:500]}
+                "status": status, "detail": PUBLIC_PAGE_LINK.sub("/p/…", str(detail))[:500]}
         conn = db.connect(settings.db_path)
         try:
             patterns.record(conn, "request.refused", actor, None, None, None, data)
@@ -1783,8 +1825,8 @@ def create_app(
         return _error(413, str(exc))
 
     @app.exception_handler(RequestValidationError)
-    async def bad_request(_: Request, exc: RequestValidationError) -> JSONResponse:
-        return _error(400, _validation_detail(exc))
+    async def bad_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+        return _error(400, _validation_detail(exc, f"{request.method} {route_template(request)}"))
 
     @app.exception_handler(sqlite3.IntegrityError)
     async def integrity(_: Request, exc: sqlite3.IntegrityError) -> JSONResponse:
@@ -1812,10 +1854,11 @@ def create_app(
         if request.state.me != "user":
             raise store.Forbidden(f"only {user_name()}, signed in on the page, can do this")
 
-    # This exact route has an independent credential role above.
+    # This exact route has an independent credential role above. The stateless gateway offers no server-sent event
+    # stream, so a GET is answered 405, as MCP allows.
     from starlette.routing import Route
 
-    app.router.routes.append(Route(connector_gateway.MCP_PATH, endpoint=connectors, methods=["GET", "POST", "DELETE"]))
+    app.router.routes.append(Route(connector_gateway.MCP_PATH, endpoint=connectors, methods=["POST"]))
 
     # The Settings page and its schedule (SPEC CONTROL-35) answer only when the setup turns the page on.
     def settings_only() -> None:
@@ -1973,19 +2016,16 @@ def create_app(
         response.headers["Content-Length"] = str(len(response.body))
         return response
 
-    # Built for each request rather than sent as a file: a file's ETag could answer 304 and keep an old version.
-    def plain_page(name: str) -> HTMLResponse:
-        return HTMLResponse(with_version((STATIC_DIR / name).read_text()), headers={"Cache-Control": "no-cache"})
-
-    # The helper pages also open in the layers over Cockpit's main page, so Cockpit's own pages may frame them. The pages
-    # that take part tags and the parts' own pages (under static/private/) name their files with the static tag.
+    # The helper pages also open in the layers over Cockpit's main page, so Cockpit's own pages may frame them. They
+    # name their files with the static tag: the offline worker keeps each address it has seen, so a reload after a
+    # deploy would otherwise pair the new page with its old scripts. Built for each request rather than sent as a
+    # file: a file's ETag could answer 304 and keep an old version.
     def framed_page(name: str) -> HTMLResponse:
         text = (STATIC_DIR / name).read_text()
         if name in PART_PAGES:
             tags = [part.page_tags[name] for part in built if name in part.page_tags]
             text = with_part_tags(text, tags)
-        if name in PART_PAGES or name.startswith("private/"):
-            text = STATIC_REFERENCE.sub(rf'\1?v={static_tag}"', text)
+        text = STATIC_REFERENCE.sub(rf'\1?v={static_tag}"', text)
         return HTMLResponse(with_version(text), headers={
             "Cache-Control": "no-cache", "Content-Security-Policy": FRAMED_BY_COCKPIT,
         })
@@ -2377,10 +2417,14 @@ def create_app(
         codex_settings = {each["session_id"]: dict(each) for each in conn.execute(
             "SELECT session_id, model, effort, speed FROM codex_threads")}
         acp_models = dict(conn.execute("SELECT session_id, model FROM acp_sessions").fetchall())
-        names = store.shown_session_names(conn, sessions)
+        model_choices = store.chosen_models(conn, spend_index.recent_sessions(now))
+        wrong_models = store.not_dismissed(conn, spend_index.wrong_models(now, model_choices))
+        # Names only for the warned sessions: each row a query returns waits for the GIL in turn, which costs up to
+        # a switch interval per row while another thread computes.
+        warned = {row["session_id"] for row in wrong_models}
+        names = store.shown_session_names(conn, [session for session in sessions if session.session_id in warned])
         extra["wrong_models"] = [
-            row | {"name": names.get(row["session_id"]) or row["title"] or row["first_prompt"]}
-            for row in store.not_dismissed(conn, spend_index.wrong_models(now, store.chosen_models(conn)))
+            row | {"name": names.get(row["session_id"]) or row["title"] or row["first_prompt"]} for row in wrong_models
         ]
         checkpoint("model-warnings")
         extra["snoozed_warnings"] = store.snoozed_warnings(conn, now)
@@ -2430,18 +2474,27 @@ def create_app(
                 cache = caches[target["provider"]].get(target["session_id"]) if target else None
                 step["cache"] = None if cache is None else spend.cache_at(cache, now)
         transcript_usages = view.usages
-        for row in result["sessions"]:
-            row["spend"] = spent.get(row["session_id"])
+        listed = {row["session_id"] for row in result["sessions"]}
+        # A step's session that left the session list, a day after its last turn, still answers in its reply box.
+        unlisted = [target for target in store.step_targets(result) if target["session_id"] not in listed]
+        claude_ids = list(dict.fromkeys(
+            row["session_id"] for row in result["sessions"] + unlisted
+            if row.get("provider") not in (*config.ACP_PROVIDERS, "codex")))
+        # A subquery per session rather than GROUP BY, so each stops at its newest match in messages_session_state_id.
+        latest_options = dict(conn.execute(
+            "SELECT ids.value, (SELECT new_options FROM messages WHERE session_id = ids.value AND state = 'sent'"
+            " AND new_options IS NOT NULL ORDER BY id DESC LIMIT 1) FROM json_each(?) AS ids", (json.dumps(claude_ids),),
+        ).fetchall())
+
+        def settle(row: dict[str, Any]) -> None:
+            """Set the session's model and the settings its turn picker starts from."""
             if row.get("provider") in config.ACP_PROVIDERS:
                 row["model"] = acp_models.get(row["session_id"])
                 row["settings"] = {"provider": row["provider"], "model": row["model"], "effort": None, "speed": None}
             elif row.get("provider") != "codex":
                 row["model"] = models.get(row["session_id"])
-                latest = conn.execute(
-                    "SELECT new_options FROM messages WHERE session_id = ? AND state = 'sent'"
-                    " AND new_options IS NOT NULL ORDER BY id DESC LIMIT 1", (row["session_id"],),
-                ).fetchone()
-                chosen = json.loads(latest[0]) if latest else {}
+                latest = latest_options[row["session_id"]]
+                chosen = json.loads(latest) if latest is not None else {}
                 observed = transcript_usages[row["session_id"]]
                 current_model = row["model"] or observed.model or None
                 # The effort the session was started or last set to; for a session started without `--effort`,
@@ -2453,7 +2506,6 @@ def create_app(
                 chosen = codex_settings.get(row["session_id"], {})
                 row["model"] = chosen.get("model")
                 row["settings"] = {"provider": "codex", **{key: chosen.get(key) for key in ("model", "effort", "speed")}}
-            row["handover"] = handovers.status(conn, row["session_id"])
             choices = dict(local_capacity.get(row.get("account"), {})) if local_capacity is not None and row.get("provider") not in ("codex", *config.ACP_PROVIDERS) else dict(capacity)
             row["settings"]["capacity"] = model_capacity.for_session(
                 transcript_usages.get(row["session_id"]), row["settings"]["model"], row["settings"]["provider"], choices, now,
@@ -2461,6 +2513,13 @@ def create_app(
             if row["settings"]["model"] is not None:
                 choices[row["settings"]["model"]] = row["settings"]["capacity"]
             row["settings"]["model_capacity"] = choices
+
+        for row in result["sessions"]:
+            row["spend"] = spent.get(row["session_id"])
+            settle(row)
+            row["handover"] = handovers.status(conn, row["session_id"])
+        for target in unlisted:
+            settle(target)
         checkpoint("session-settings")
         for part in built:
             fields = part.state(now, request.state.me == "user")
@@ -3135,20 +3194,25 @@ def create_app(
             step["session_end"] = archive_after_done(conn, step, session_id, background)
         return step
 
-    # Task done and Archive take a running Claude session from the last Claude listing: a fresh lookup lists every
-    # account, which can be slow. They need only its name and whether its process runs. A
-    # session the listing shows stopped may have been resumed since, outside Cockpit too, and Archive closes a
-    # stopped one without its closing message, so the fresh lookup answers for it, as it does when the session is
-    # missing, an account's listing failed, or its listed process has ended. Moves and closes invalidate the listing.
+    # Task done and Archive take the Claude session from the last Claude listing: a fresh lookup lists every
+    # account, which can be slow. They need only its name and whether its process runs. The
+    # fresh lookup answers when the session is missing, an account's listing failed, its listed process has ended,
+    # or a message is on its way to it or reached it after the listing started, since delivering one resumes a
+    # stopped session. A session resumed by hand within the listing's age (about 15 s while the page polls) is
+    # archived as stopped. Moves and closes invalidate the listing.
     claude_cache = session_cache.claude if isinstance(session_cache, ProviderSessions) else session_cache
 
-    def finishing_session(session_id: str) -> Session | None:
+    def finishing_session(conn: sqlite3.Connection, session_id: str) -> Session | None:
         if claude_cache is None:
             return deliverer.lookup(session_id)
         listing = claude_cache.snapshot(wait=False)
         session = next((each for each in listing.sessions if each.session_id == session_id), None)
-        if session is None or session.pid is None or listing.failed:
+        if session is None or listing.failed:
             return deliverer.lookup(session_id)
+        if session.pid is None:
+            if store.messaged_session_since(conn, session_id, listing.started_at):
+                return deliverer.lookup(session_id)
+            return session
         try:
             os.kill(session.pid, 0)
         except (ProcessLookupError, PermissionError):
@@ -3162,7 +3226,12 @@ def create_app(
     def archive_after_done(
         conn: sqlite3.Connection, step: dict[str, Any], session_id: str | None, background: BackgroundTasks
     ) -> dict[str, Any] | None:
-        session = finishing_session(session_id) if session_id else None
+        try:
+            session = finishing_session(conn, session_id) if session_id else None
+        except sessions.LookupFailed as exc:
+            # The close is committed, so Done answers for it; only the archive waits for a working listing.
+            log.error("Done closed step %d but did not archive session %s: %s", step["id"], session_id, exc)
+            return None
         if (session is None or session.name in store.SWEEP_SESSION_NAMES
                 or installed_parts.is_standing(session.session_id)):
             return None
@@ -3189,7 +3258,7 @@ def create_app(
     ) -> dict[str, Any]:
         session_id = store.target_session(conn, item_id, step_id)
         store.check_seen_target(step_id, session_id, seen_session)
-        session = finishing_session(session_id) if session_id else None
+        session = finishing_session(conn, session_id) if session_id else None
         if session is not None and (
             session.name in store.SWEEP_SESSION_NAMES or installed_parts.is_standing(session.session_id)
         ):
@@ -3507,7 +3576,10 @@ def create_app(
 
     @app.post("/api/sessions/{session_id}/handover", dependencies=[Depends(user_only)])
     def handover_session(session_id: SessionId, body: HandoverIn) -> Any:
-        result = deliverer.handover(session_id, body.item_id)
+        with deliverer.count_delivery():
+            if app.state.stopping_at is not None:
+                return JSONResponse(status_code=503, content={"error": "Cockpit is restarting. Try the transfer again in a moment."})
+            result = deliverer.handover(session_id, body.item_id)
         session_cache.invalidate()
         if result["state"] == "failed":
             return JSONResponse(status_code=502, content=result | {"error": result["detail"]})
@@ -3642,7 +3714,7 @@ def create_app(
     @app.post("/api/wrong-models/dismiss", dependencies=[Depends(user_only)])
     def dismiss_wrong_model(body: WrongModelDismissal, conn: Conn) -> dict[str, Any]:
         now = datetime.now(UTC)
-        rows = spend_index.wrong_models(now, store.chosen_models(conn))
+        rows = spend_index.wrong_models(now, store.chosen_models(conn, spend_index.recent_sessions(now)))
         store.dismiss_wrong_model(conn, body.session_id, body.model, rows, now)
         return {"ok": True}
 
@@ -3652,7 +3724,7 @@ def create_app(
     @app.post("/api/wrong-models/investigate", dependencies=[Depends(user_only)])
     def investigate_wrong_model(body: WrongModelInvestigation, background: BackgroundTasks, conn: Conn) -> dict[str, Any]:
         now = datetime.now(UTC)
-        rows = spend_index.wrong_models(now, store.chosen_models(conn))
+        rows = spend_index.wrong_models(now, store.chosen_models(conn, spend_index.recent_sessions(now)))
         if rows is None:
             raise store.Invalid("Cockpit is still counting the sessions' calls after a restart; try again in a minute")
         row = next((row for row in rows if row["session_id"] == body.session_id and row["model"] == body.model), None)
@@ -3877,10 +3949,9 @@ def create_app(
         listing = session_cache.snapshot(wait=False)
         dialogs = store.open_dialogs(listing.sessions)
         warnings = listing.warnings + schedules.warnings(conn)
-        pending = page_read(settings.db_path, "agent", listing.sessions, warnings, settings.checkouts_dir, set())
         requests = blocked_lists(conn, now, dialogs)["permission_requests"]
         board = store.sweep_board(conn, now)
-        page = pending.result().state
+        page = store.sweep_state(conn, listing.sessions, now)
         shown = set(dialog_waiters(
             conn, now, dialogs, [session["session_id"] for session in page["waiting_sessions"]], requests,
         ))
@@ -3940,6 +4011,7 @@ def create_app(
     @app.post("/api/presence", dependencies=[Depends(user_only)])
     def presence(conn: Conn) -> dict[str, Any]:
         now = datetime.now(UTC)
+        store.stop_forgotten_timer(conn, now)
         counted = sweeper.user_input(conn, now)
         timesheet.note_input(conn, now)
         return {"sweeps_paused": sweeper.paused(conn), "input_count": counted}
@@ -3947,7 +4019,9 @@ def create_app(
     # A page with the running timer on screen (SPEC TRACK-5): activity for the timer, not input (`store.note_seen`).
     @app.post("/api/presence/seen", dependencies=[Depends(user_only)])
     def presence_seen(conn: Conn) -> dict[str, Any]:
-        return {"input_count": store.note_seen(conn, datetime.now(UTC))}
+        now = datetime.now(UTC)
+        store.stop_forgotten_timer(conn, now)
+        return {"input_count": store.note_seen(conn, now)}
 
     @app.post("/api/sweeps/resume", dependencies=[Depends(user_only)])
     def sweep_resume(conn: Conn) -> dict[str, bool]:

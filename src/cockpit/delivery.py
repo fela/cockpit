@@ -64,7 +64,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from cockpit import accounts, config, db, handovers, limits, moves, parts, patterns, rank, removals, store
+from cockpit import accounts, config, db, handovers, limits, moves, parts, patterns, rank, removals, store, wakes
 from cockpit.acp_agent import Agents
 from cockpit.codex_agent import CodexAgent, CodexError
 from cockpit.codex_worker import WorkerClient
@@ -178,6 +178,8 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _BACKGROUNDED = re.compile(r"backgrounded · (\S+)")
 # Claude's own notes when a resume started a copy instead.
 _COPY = re.compile(r"started a (?:restricted )?copy(?: of that conversation)? as ([\w-]+)")
+# How `claude rm` fails while Claude's background service restarts. It is no refusal: the next poll asks again.
+_SERVICE_RESTARTING = "the background service may be restarting"
 
 Runner = Callable[[Account, list[str], Path], subprocess.CompletedProcess[str]]
 Trust = Callable[[Account, Path], None]
@@ -203,6 +205,15 @@ class Waiting(Exception):
 
 class AtCapacity(Exception):
     """WORKING_LIMIT sessions work already, so the message waits for a place; nothing was sent (SPEC SESSION-23)."""
+
+
+class SessionGone(Exception):
+    """The Claude session a message on a task goes to is gone from this machine; a new session takes the task over
+    (SPEC MSG-20). Nothing was sent."""
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(session_id)
+        self.session_id = session_id
 
 
 def uncertain(what: str) -> DeliveryError:
@@ -256,9 +267,12 @@ def compose(conn: Any, message: dict[str, Any]) -> str:
     # A message that starts a session (`new_cwd`) is its first prompt until delivered, also on a retry after
     # Codex created the thread but failed to start its first turn (the thread is then its `session_id`).
     first = message["session_id"] is None or message["new_cwd"] is not None
+    gone = handovers.gone_source(conn, message) if first else None
     if message["step_id"] is None:
         if first and message["item_id"] is not None:
             lines = _new_item_session(conn, message["item_id"])
+            if gone is not None:
+                lines += ["", *_taking_over(conn, gone, message["item_id"])]
             if message["fork_of"] is not None:
                 lines += _forked(message)
             return text + "\n" + defused("\n".join(lines))
@@ -288,6 +302,8 @@ def compose(conn: Any, message: dict[str, Any]) -> str:
     if step["ask"] != message["step_ask"]:
         lines.append(f"The step has changed since; it now asks: {step['ask']}")
     if first:
+        if gone is not None:
+            lines += ["", *_taking_over(conn, gone, step["item_id"])]
         if step["body"].strip():
             lines += ["", step["body"]]
         if item["links"]:  # ty: ignore[not-subscriptable]
@@ -553,7 +569,8 @@ def allowed_switch(path: Path, session_id: str, model: str) -> Iterator[None]:
     A second account's settings file can be a link to the first's (scripts/second-account.sh), so Cockpit writes the
     file the link points to and keeps the link."""
     path = path.resolve()
-    command = shlex.join(["cockpit", "allow-model-switch", session_id, model])
+    expires_at = int(time.time()) + 2 * COMMAND_TIMEOUT_SECONDS
+    command = shlex.join(["cockpit", "allow-model-switch", session_id, model, "--expires-at", str(expires_at)])
     entry = {"hooks": [{"type": "command", "command": command, "timeout": 30}]}
     if not path.exists():
         path.write_text("{}")
@@ -679,6 +696,7 @@ class Deliverer:
     short_id_to_uuid: ShortIdLookup
     pick: Pick
     listed: Listed
+    checkouts_dir: Path
     # Codex, or acp_agent.Agents holding Codex and the ACP agents (SPEC SESSION-30).
     codex: CodexAgent | WorkerClient | Agents | None = None
     default_provider: str = "claude"
@@ -802,19 +820,23 @@ class Deliverer:
         session held at a dialog in its terminal that Cockpit cannot answer (SPEC PERM-8)."""
         self._send(message_id, restart=True, past_limit=True)
 
-    def places_due(self, conn) -> list[int]:
+    def places_due(self, conn, listed: list[Session]) -> list[int]:
         """The messages that waited for a place and go now (SPEC SESSION-23), longest wait first: one for each free
-        place, and each whose delivery starts no session's work any more, since its session works by now or is gone
-        (that delivery then fails and says so)."""
+        place, each to a session that has a place, and each whose delivery starts no session's work any more, since
+        its session works by now or is gone (that delivery then fails and says so). `listed` is a listing in which no account failed; the delivery
+        looks its session up afresh before it starts."""
         with self._places_guard:
             free = WORKING_LIMIT - self._taken()
+            # A session keeps the place it has for its next delivery (`_take_place`), such as the place of a delivery
+            # that went back to wait when its lookup failed, so its message needs no free one.
+            placed = {place.session_id for place in self._places if place.session_id is not None}
+        sessions = {session.session_id: session for session in listed}
         due: list[int] = []
-        placed: set[str] = set()
         for message in db.rows(conn.execute(
             "SELECT * FROM messages WHERE state = 'queued' AND capacity_since IS NOT NULL ORDER BY capacity_since, id"
         ).fetchall()):
             session_id = message["session_id"]
-            if session_id in placed or not starts_work(message, self._session(session_id)):
+            if session_id in placed or not starts_work(message, sessions.get(session_id)):
                 due.append(message["id"])
             elif free > 0:
                 free -= 1
@@ -847,7 +869,14 @@ class Deliverer:
         """A place for the delivery of `message`; None when it starts no session's work. A session that still has
         the place of an earlier delivery keeps that one, counted as under way again. Raises AtCapacity for a message
         that may wait (`may_wait`) while every place is taken or promised to a message that waits longer."""
-        if not starts_work(message, self._session(message["session_id"])):
+        try:
+            session = self._session(message["session_id"])
+        except LookupFailed:
+            # The sweeper let it go on an older listing; it keeps its place in line until listings work again.
+            if message["capacity_since"] is None:
+                raise
+            raise AtCapacity("listing a Claude account's sessions failed") from None
+        if not starts_work(message, session):
             return None
         with self._places_guard:
             taken = self._taken()
@@ -965,7 +994,7 @@ class Deliverer:
         """Take a finished session off `claude agents` (removals.due), judged again on a fresh listing under the
         session's lock, on every account that lists it. Its options and worktree are recorded first, for a later
         resume. When `claude rm` refuses, as for a worktree with unpushed work, the session stays listed and the
-        refusal is recorded. `busy` lists afresh the folders running sessions work in (removals.busy); no worktree
+        refusal is recorded; one while Claude's background service restarts is asked again next poll. `busy` lists afresh the folders running sessions work in (removals.busy); no worktree
         is added again meanwhile (removals.WORKTREES)."""
         conn = db.connect(self.db_path)
         try:
@@ -988,6 +1017,9 @@ class Deliverer:
                     try:
                         _run_claude(self.run, own, ["claude", "rm", session.id], Path.home(), "claude rm")
                     except DeliveryError as exc:
+                        if _SERVICE_RESTARTING in str(exc):
+                            log.warning("left finished session %s in `claude agents` until the next poll: %s", session.id, exc)
+                            return
                         with db.transaction(conn):
                             removals.refused(conn, session_id, str(exc))
                         log.warning("left finished session %s in `claude agents`: %s", session.id, exc)
@@ -995,11 +1027,15 @@ class Deliverer:
                     with db.transaction(conn):
                         removals.removed(conn, session_id)
                     log.info("took finished session %s off `claude agents`", session.id)
-                # A copy another account still lists, as after a move; one left behind is due again next poll.
+                # A copy another account still lists, as after a move.
                 for account in holders:
                     try:
                         _run_claude(self.run, account, ["claude", "rm", session.id], Path.home(), "claude rm")
                     except DeliveryError as exc:
+                        if _SERVICE_RESTARTING in str(exc):
+                            log.warning("left the %s account's copy of removed session %s in `claude agents` until the"
+                                        " next poll: %s", account.name, session.id, exc)
+                            continue
                         with db.transaction(conn):
                             removals.refused(conn, session_id, f"on the {account.name} account: {exc}")
                         log.error("left the %s account's copy of removed session %s in `claude agents`: %s",
@@ -1108,10 +1144,15 @@ class Deliverer:
             conn.close()
 
     def _send(self, message_id: int, restart: bool, past_limit: bool) -> None:
+        with self.count_delivery():
+            self._send_counted(message_id, restart, past_limit)
+
+    @contextmanager
+    def count_delivery(self) -> Iterator[None]:
         with self._sends_done:
             self._sending += 1
         try:
-            self._send_counted(message_id, restart, past_limit)
+            yield
         finally:
             self._sent()
 
@@ -1167,6 +1208,7 @@ class Deliverer:
                         conn.execute("UPDATE messages SET session_id = ? WHERE id = ?", (handover["session_id"], message_id))
                         message["session_id"] = handover["session_id"]
             key = message["session_id"] or f"new:{message['new_cwd']}"
+            taken_over = False
             with self._lock(key):
                 # A handover may have rerouted this row while its delivery waited for the source's lock.
                 current = conn.execute("SELECT session_id FROM messages WHERE id = ?", (message_id,)).fetchone()
@@ -1210,7 +1252,15 @@ class Deliverer:
                         raise Waiting("an Ask's question and answer wait for the session's turn to end for good")
                     now = datetime.now(UTC)
                     waited = message["as_prompt"] and any(waited_out(conn, each, now) for each in batch)
-                    sent = self._deliver_in_place(conn, message, compose_batch(conn, batch), restart, waited, past_limit)
+                    # A takeover's new session joins its task through `_attach_takeover` alone, which leaves out a
+                    # task closed or reassigned while the session started.
+                    takeover = handovers.gone_source(conn, message) is not None
+                    try:
+                        sent = self._deliver_in_place(conn, message, compose_batch(conn, batch), restart, waited, past_limit)
+                    except SessionGone as gone:
+                        # Inside the outer try, so a failure to prepare the takeover marks the claimed batch failed.
+                        self._take_over(conn, message, gone.session_id, ids)
+                        taken_over = True
                 except Waiting as wait:
                     with db.transaction(conn):
                         conn.executemany(
@@ -1241,20 +1291,88 @@ class Deliverer:
                             )
                     self._end_wait(ids, "failed")
                     return
-                with db.transaction(conn):
-                    for each in batch:
-                        conn.execute(
-                            "UPDATE messages SET state = 'sent', via = ?, detail = ?, sent_at = ?,"
-                            " session_id = COALESCE(session_id, ?) WHERE id = ?",
-                            (sent.via, sent.detail + _together(ids, each["id"]), db.now_iso(), sent.session_id, each["id"]),
-                        )
-                        patterns.record(
-                            conn, "message.sent", each["author"], each["item_id"], each["step_id"], None,
-                            {"message_id": each["id"], "via": sent.via},
-                        )
-                        if each["item_id"] is not None:
-                            _after_send(conn, each, sent.via == "new", sent.session_id if sent.via == "new" else None)
-                self._end_wait(ids, "sent")
+                else:
+                    if not taken_over:
+                        with db.transaction(conn):
+                            for each in batch:
+                                conn.execute(
+                                    "UPDATE messages SET state = 'sent', via = ?, detail = ?, sent_at = ?,"
+                                    " session_id = COALESCE(session_id, ?) WHERE id = ?",
+                                    (sent.via, sent.detail + _together(ids, each["id"]), db.now_iso(), sent.session_id, each["id"]),
+                                )
+                                patterns.record(
+                                    conn, "message.sent", each["author"], each["item_id"], each["step_id"], None,
+                                    {"message_id": each["id"], "via": sent.via},
+                                )
+                                if each["item_id"] is not None:
+                                    joins = sent.via == "new" and not takeover
+                                    _after_send(conn, each, sent.via == "new", sent.session_id if joins else None)
+                        self._end_wait(ids, "sent")
+            if taken_over:
+                # Outside the gone session's lock: starting the new session takes its folder's lock, and a transfer's
+                # retry takes these two locks in the other order.
+                self._send_counted(message_id, restart, past_limit)
+        finally:
+            conn.close()
+
+    def _take_over(self, conn, message: dict, gone: str, ids: list[int]) -> None:
+        """Make `message` the first prompt of a new Claude session on its task, in place of session `gone`, which is
+        gone from this machine (SPEC MSG-20). The new session starts where `gone` started, else where a new session
+        for the item starts. The handover row from `gone` routes later messages to the new session once
+        `_attach_takeover` names it. The other messages claimed with this one wait for that."""
+        item = store.get_item(conn, message["item_id"])
+        started = conn.execute(
+            "SELECT new_cwd FROM messages WHERE session_id = ? AND new_cwd IS NOT NULL ORDER BY id LIMIT 1", (gone,),
+        ).fetchone()
+        cwd = (started[0] if started is not None and started[0] in store.checkouts(conn, self.checkouts_dir)
+               else wakes.checkout(conn, item, {}, self.checkouts_dir))
+        others = [each for each in ids if each != message["id"]]
+        with db.transaction(conn):
+            conn.execute(
+                "UPDATE messages SET session_id = NULL, new_cwd = ?, new_name = ?, provider = 'claude', state = 'queued',"
+                " waits_since = NULL, capacity_since = NULL WHERE id = ?",
+                (cwd, item["title"][:store.NEW_SESSION_NAME_CHARS], message["id"]),
+            )
+            # An earlier takeover whose message was dismissed, or whose new session is gone too (see `_deliver`).
+            conn.execute("DELETE FROM session_handover_items WHERE source_session_id = ?", (gone,))
+            conn.execute("DELETE FROM session_handovers WHERE source_session_id = ?", (gone,))
+            conn.execute(
+                "INSERT INTO session_handovers (source_session_id, message_id, created_at) VALUES (?, ?, ?)",
+                (gone, message["id"], db.now_iso()),
+            )
+            conn.executemany(
+                "UPDATE messages SET state = 'queued', waits_since = COALESCE(waits_since, ?) WHERE id = ?",
+                [(db.now_iso(), each) for each in others],
+            )
+        log.warning("message %s: Claude session %s is gone from this machine; a new session in %s takes item %s over",
+                    message["id"], gone, cwd, message["item_id"])
+        if others:
+            self._wait(others, "wait: this session is changing agent")
+
+    def _attach_takeover(self, message: dict, sent: Sent) -> None:
+        """Give every open task of the gone session that `message` took over (`_take_over`) to the new session `sent`
+        started, as an agent transfer does: the handover trigger moves the items' sessions, their open steps and the
+        messages waiting on them there."""
+        conn = db.connect(self.db_path)
+        try:
+            gone = handovers.gone_source(conn, message)
+            if gone is None:
+                return
+            if sent.session_id is None:
+                # Failed, so Retry can start the takeover again; recorded as sent, every later message to the gone
+                # session would fail for good.
+                raise uncertain(sent.detail.rstrip("."))
+            session_id = sent.session_id
+            with db.transaction(conn):
+                owned = handovers.items(conn, gone)
+                if any(item["id"] == message["item_id"] for item in owned):
+                    conn.executemany("INSERT INTO session_handover_items (source_session_id, item_id) VALUES (?, ?)",
+                                     [(gone, item["id"]) for item in owned])
+                    conn.execute("UPDATE messages SET session_id = ? WHERE id = ?", (session_id, message["id"]))
+                else:
+                    conn.execute("DELETE FROM session_handovers WHERE message_id = ?", (message["id"],))
+                    log.warning("message %s started session %s for item %s, which session %s no longer owns; nothing"
+                                " else moves to it", message["id"], session_id, message["item_id"], gone)
         finally:
             conn.close()
 
@@ -1318,7 +1436,9 @@ class Deliverer:
                     conn.close()
                 result = self._deliver(resumed, text, False, False)
                 return Sent("new", sent.session_id, result.detail)
-            return self._start_new(message["id"], Path(message["new_cwd"]), message["new_name"], text, message["new_options"] or {})
+            sent = self._start_new(message["id"], Path(message["new_cwd"]), message["new_name"], text, message["new_options"] or {})
+            self._attach_takeover(message, sent)
+            return sent
         conn = db.connect(self.db_path)
         try:
             is_codex = conn.execute("SELECT 1 FROM codex_threads WHERE session_id = ?", (message["session_id"],)).fetchone()
@@ -1365,9 +1485,35 @@ class Deliverer:
             return Sent("resume", message["session_id"], f"sent a prompt to {name}")
         if "claude" not in self.enabled_providers:
             raise DeliveryError("Claude is not enabled in setup.toml")
-        session = self.lookup(message["session_id"])
+        try:
+            session = self.lookup(message["session_id"])
+        except LookupFailed:
+            # As in `_take_place`: a message let go for a place keeps its place in line until listings work again.
+            if message["capacity_since"] is None:
+                raise
+            raise AtCapacity("listing a Claude account's sessions failed") from None
         if session is None:
-            raise DeliveryError(f"No Claude session {message['session_id']} on this machine")
+            gone = f"No Claude session {message['session_id']} on this machine"
+            if message["item_id"] is None or message.get("handover_context"):
+                raise DeliveryError(gone)
+            conn = db.connect(self.db_path)
+            try:
+                earlier = handovers.status(conn, message["session_id"])
+                took_over = dismissed = False
+                if earlier is not None:
+                    earlier_message = store.get_message(conn, earlier["message_id"])
+                    took_over = handovers.gone_source(conn, earlier_message) is not None
+                    dismissed = earlier_message["dismissed_at"] is not None
+            finally:
+                conn.close()
+            if earlier is None or (took_over and (dismissed or (
+                    earlier["session_id"] is not None and self.lookup(earlier["session_id"]) is None))):
+                raise SessionGone(message["session_id"])
+            if took_over and earlier["state"] == "failed":
+                raise DeliveryError(f"{gone}. Message {earlier['message_id']} takes its task over in a new session;"
+                                    " retry that message first")
+            raise DeliveryError(f"{gone}, and message {earlier['message_id']} already moves its work to another session"
+                                f" ({earlier['state']}); Cockpit left this message unsent")
         if message.get("handover_context") and message["new_cwd"] is not None:
             session = self._handover_ready(message["id"], session)
         if parts.is_standing(session.session_id):
@@ -1478,6 +1624,10 @@ class Deliverer:
                 source_lock.acquire()
             session = self.codex.lookup(source) if self.codex is not None and self.codex.owns(source) else self.lookup(source)
             if session is None:
+                if message["provider"] == "claude" and pending is None and not (self.codex is not None and self.codex.owns(source)):
+                    # A Claude model or effort picked for a gone Claude session: no change of agent, so the gone
+                    # session's task goes to a new session (SPEC MSG-20).
+                    return message, text
                 raise DeliveryError("The source session is no longer available on this machine.")
             if session.provider == message["provider"] and pending is None:
                 return message, text
@@ -1787,8 +1937,8 @@ class Deliverer:
 
     def _backgrounded(self, account: config.Account, output: str, started: Callable[[str], str]) -> Sent:
         """The session that `claude --bg` printed it started (`output`), found by its short id in `account`'s list;
-        `started` says, given the short id, what started it. One not found in time is still sent, but not linked to
-        its item."""
+        `started` says, given the short id, what started it. One not found in time comes back with no session id:
+        its message is then sent but not linked to its item, except a takeover's, which fails (`_attach_takeover`)."""
         match = _BACKGROUNDED.search(output)
         if match is None:
             raise uncertain(f"claude --bg exited 0 but named no session: {output.strip()[-300:]}")
@@ -1825,7 +1975,7 @@ def file_line(found: dict[str, Any]) -> str:
 
 
 def _new_item_session(conn: Any, item_id: int) -> list[str]:
-    """What a new session for an item needs besides the user's words: which item it is, its links and images,
+    """What a new session for an item needs besides the user's words: which item it is, its links, images and files,
     and that it reaches the user through steps on that item."""
     item = db.row(conn.execute("SELECT key, title, links, fire_and_forget, project FROM items WHERE id = ?", (item_id,)).fetchone())
     images = [row["id"] for row in conn.execute("SELECT id FROM item_images WHERE item_id = ? ORDER BY id", (item_id,))]
@@ -1834,7 +1984,16 @@ def _new_item_session(conn: Any, item_id: int) -> list[str]:
         lines += ["", "Links: " + ", ".join(f"[{link['label']}]({link['url']})" for link in item["links"])]  # ty: ignore[not-subscriptable]
     if images:
         lines += ["", f"Images on this item: {', '.join(map(str, images))}. Read one with `cockpit image get ID --out FILE`."]
-    files = db.rows(conn.execute(f"SELECT {store.FILE_FIELDS} FROM item_files WHERE item_id = ? ORDER BY id", (item_id,)))
+    # A file only messages the user set aside carry (taken back unsent, or a failure dismissed) stays off the list: the
+    # user removed it or never sent it. A file Add put on a to-do with no session yet is on no message, and is listed.
+    files = db.rows(conn.execute(
+        f"SELECT {store.FILE_FIELDS} FROM item_files f WHERE item_id = ? AND NOT ("
+        " EXISTS (SELECT 1 FROM messages m, json_each(m.files) j WHERE m.files != '[]' AND j.value = f.id)"
+        " AND NOT EXISTS (SELECT 1 FROM messages m, json_each(m.files) j WHERE m.files != '[]' AND j.value = f.id"
+        " AND (m.state != 'failed' OR m.dismissed_at IS NULL))"
+        ") ORDER BY id",
+        (item_id,),
+    ))
     if files:
         lines += ["", "Files on this item: " + "; ".join(file_line(each) for each in files) + "."]
     lines += [
@@ -1857,6 +2016,19 @@ def _new_item_session(conn: Any, item_id: int) -> list[str]:
         ]
     if item["fire_and_forget"]:  # ty: ignore[not-subscriptable]
         lines += ["", *_fire_and_forget(item_id)]
+    return lines
+
+
+def _taking_over(conn, gone: str, item_id: int) -> list[str]:
+    """What a new session taking item `item_id` over from session `gone` (SPEC MSG-20) is told, with the gone
+    session's other open tasks, which move to it as well and may wait on it."""
+    lines = [f"The session that worked on this task before, Claude session {gone}, is gone from this machine. You are a"
+             " new session and take the task over from it."]
+    others = [each for each in handovers.items(conn, gone) if each["id"] != item_id]
+    if others:
+        lines.append("Its other open tasks move to you too: "
+                     + "; ".join(f"item {each['id']}, {each['title']} (key {each['key']})" for each in others)
+                     + ". Check each for work that waits on you.")
     return lines
 
 
@@ -2074,6 +2246,17 @@ def waiting_due(conn, listed: list[Session], now: datetime) -> list[int]:
             first = next(row for row in rows if not (_holds_asks(session) and from_ask(conn, row["id"])))
             due.append(first["id"])
     return due
+
+
+def waiting_due_off_claude(conn, listed: list[Session], now: datetime) -> list[int]:
+    """`waiting_due` for Codex and ACP sessions alone, whose listing is their own: while a Claude account's listing
+    fails, their waiting messages still go once their turn is over. `listed` is the whole listing; a Claude
+    session's message waits, as it may run on the failed account."""
+    off_claude = {row[0] for row in conn.execute("SELECT session_id FROM codex_threads UNION SELECT session_id FROM acp_sessions")}
+    session_of = dict(conn.execute("SELECT id, session_id FROM messages WHERE state = 'queued' AND waits_since IS NOT NULL").fetchall())
+    due = waiting_due(conn, [session for session in listed if session.provider != "claude"], now)
+    # A message queued between the two reads is not in `session_of` yet: it waits for the next pass.
+    return [message_id for message_id in due if session_of.get(message_id) in off_claude]
 
 
 def starts_work(message: dict, session: Session | None) -> bool:

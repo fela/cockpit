@@ -1,4 +1,4 @@
-// Run with PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node tests/browser/command_parts.cjs. Uses the keyboard
+// Run with node tests/browser/command_parts.cjs. Uses the keyboard
 // fixture's isolated database; never touches live work or real agents.  PERM-22: - shell.js splits a command into
 // its parts, one per line, and names each word's kind; - at desktop and phone width, in light and dark, a blocked
 // Bash call's card shows the command one part per line   with its words coloured, and the text copied from it is the
@@ -12,7 +12,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder, screenshotRedrawn } = require("./work.cjs");
 const { spawn, spawnSync } = require("node:child_process");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const { lines } = require("../../src/cockpit/static/shell.js");
 const root = path.resolve(__dirname, "../..");
 

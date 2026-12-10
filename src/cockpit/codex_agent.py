@@ -149,9 +149,10 @@ class AppServer:
     def outdated(self) -> bool:
         """Whether another Codex was installed since this app-server started: it keeps the version it started on. A
         Codex that cannot report its version, as midway through an install, is no new version yet."""
+        if not self.is_connected(self.process):
+            return False
         installed = installed_version(self.command)
-        running = self.is_connected(self.process)
-        return running and installed is not None and installed != self.version
+        return installed is not None and installed != self.version
 
     def write(self, message: dict) -> None:
         self._write(self.process, message)
@@ -732,7 +733,14 @@ class CodexAgent:
                     timer = threading.Timer(RETRY_STALL_SECONDS, self._retry_stalled, (session_id, token, notice, limited))
                     timer.daemon = True
                     timer.start()
+            elif method == "item/agentMessage/delta":
+                active = self._active.get(session_id)
+                if active and active[0] == params.get("turnId") and params.get("delta"):
+                    self._retrying.pop(session_id, None)
             elif method == "turn/started":
+                if not isinstance(session_id, str) or not session_id:
+                    log.error("Codex started a turn without a thread ID")
+                    return
                 self._retrying.pop(session_id, None)
                 self._active[session_id] = (params["turn"]["id"], db.now_iso())
                 self._items[session_id] = {}
@@ -750,24 +758,41 @@ class CodexAgent:
                 if method == "item/completed" and item.get("type") == "agentMessage":
                     self._save(session_id, detail=item.get("text", "")[-12000:])
             elif method == "turn/completed":
+                turn = params.get("turn")
+                if not isinstance(turn, dict) or turn.get("status") not in ("completed", "failed", "interrupted"):
+                    log.error("Codex reported a completed turn without a terminal status")
+                    return
+                turn_id = turn.get("id")
+                if not isinstance(session_id, str) or not session_id:
+                    matches = [sid for sid, (active_id, _) in self._active.items() if active_id == turn_id]
+                    if len(matches) != 1 or turn_id == "starting":
+                        log.error("Codex completed a turn without a thread ID or a unique active turn ID")
+                        return
+                    session_id = matches[0]
+                current = self._active.get(session_id)
+                if current is None or (turn_id and current[0] not in (turn_id, "starting")):
+                    return
                 # The turn ends first, so a failure below cannot leave it working for good.
                 active = self._active.pop(session_id, None)
                 self._retrying.pop(session_id, None)
                 items = self._items.pop(session_id, {})
                 self._pending = {k: p for k, p in self._pending.items() if p["params"].get("threadId") != session_id}
                 self._ended.notify_all()
-                turn = params["turn"]
                 failed = turn.get("status") == "failed"
-                reply = "\n\n".join(i.get("text", "") for i in items.values() if i.get("type") == "agentMessage")
-                if self._abandoned.get(session_id) == turn.get("id"):
+                messages = [i.get("text", "") for i in items.values() if i.get("type") == "agentMessage"]
+                reply = "\n\n".join(messages)
+                if self._abandoned.get(session_id) == current[0]:
                     # Cockpit already failed this turn when its retry stalled, and keeps that failure.
                     del self._abandoned[session_id]
                 elif failed:
                     self._save(session_id, state="failed", detail=(turn.get("error") or {}).get("message", "Codex turn failed"))
                 else:
-                    from cockpit.questions import asks_in
+                    from cockpit.questions import reply_question
 
-                    self._save(session_id, state="blocked" if asks_in(reply) else "done")
+                    if question := reply_question(messages):
+                        self._save(session_id, state="blocked", detail=question)
+                    else:
+                        self._save(session_id, state="done")
                 if active:
                     conn = db.connect(self.db_path)
                     try:
@@ -833,9 +858,13 @@ class ProviderSessions:
         return claude + self._codex(keep_last=True)
 
     def snapshot(self, wait: bool) -> Listing:
-        claude = self.claude.snapshot(wait) if self.claude is not None else Listing([], [], [], frozenset())
+        claude = (
+            self.claude.snapshot(wait) if self.claude is not None else Listing([], [], [], frozenset(), db.now_iso())
+        )
         codex = self._codex(keep_last=not wait)
-        return Listing(claude.sessions + codex, claude.warnings, claude.account_problems, claude.failed)
+        return Listing(
+            claude.sessions + codex, claude.warnings, claude.account_problems, claude.failed, claude.started_at
+        )
 
     def _codex(self, keep_last: bool) -> list[Session]:
         if self.codex is None:

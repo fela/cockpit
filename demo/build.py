@@ -228,6 +228,7 @@ def world():
             (s.session_id for s in cache.sessions if s.id == short_id), short_id),
         pick=lambda: (config.ACCOUNTS[0], "the only account in use"),
         listed=cache.get,
+        checkouts_dir=dev,
     )
     with db.connect(config.DB_PATH) as conn:
         seed.put_writing(conn, seeded, cache.sessions)
@@ -624,7 +625,7 @@ VIEWS = {
 #   - An optimistic change, once its request went through, also changes the demo's stored state the way the page
 #     changed its own drawing of it. demo-child.js `commit` explains.
 REWRITES = [
-    ("pages.js", "}, location.origin)", '}, "*")', 7),
+    ("pages.js", "}, location.origin)", '}, "*")', 6),
     ("page-overlay.js", "}, location.origin)", '}, "*")', 3),
     ("pages.js", "event.origin !== location.origin", "!__demo.ours(event.origin)", 2),
     ("page-overlay.js", "event.origin !== location.origin", "!__demo.ours(event.origin)", 1),
@@ -659,7 +660,7 @@ REWRITES = [
     ("app.js", 'const tab = window.open("", "_blank");', "const tab = null;", 1),
     ("app.js", "    const answer = await work();\n    change.confirmed",
      "    const answer = await work();\n"
-     "    await __demo.commit((state) => resorted(state, refilled(givenBack(state, apply(state)), 0), 0), answer);\n"
+     "    await __demo.commit((state) => pressed(state, apply(state), 0), answer);\n"
      "    change.confirmed", 1),
 ]
 

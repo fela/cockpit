@@ -336,7 +336,7 @@ def resumable(conn: sqlite3.Connection, exists: SessionExists, latest_model: Cal
                                    (session_id,)).fetchone()
             latest = (row[0] if row else None) or (started[0] if started else None)
         else:
-            latest = latest_model(session_id) or store.started_models(conn).get(session_id)
+            latest = latest_model(session_id) or store.started_models(conn, [session_id]).get(session_id)
         if latest is None or latest == intended:
             return True
         log.error("sweeper session %s answered on %s instead of %s; the next launch starts a new session",

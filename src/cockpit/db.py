@@ -1950,6 +1950,35 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX acp_usage_at ON acp_usage(at);
     """,
+    # Before a merge repointed the items merged into its side item (store.merge_item), an item merged twice named the
+    # item between, so a refusal of a write on it sent the agent there instead of to the task that holds the work.
+    """
+    WITH RECURSIVE chain(id, top) AS (
+        SELECT id, merged_into FROM items WHERE merged_into IS NOT NULL
+        UNION SELECT chain.id, items.merged_into FROM chain JOIN items ON items.id = chain.top
+        WHERE items.merged_into IS NOT NULL
+    )
+    UPDATE items SET merged_into = (
+        SELECT chain.top FROM chain JOIN items AS last ON last.id = chain.top
+        WHERE chain.id = items.id AND last.merged_into IS NULL
+    ) WHERE merged_into IN (SELECT id FROM items WHERE merged_into IS NOT NULL);
+    """,
+    # An item's or a step's messages (its history, its lookup, a question's answers) are read by item or step, not
+    # by walking every message, or every message of one author, on each read.
+    """
+    CREATE INDEX messages_item ON messages(item_id, author, created_at);
+    CREATE INDEX messages_step ON messages(step_id, author, created_at);
+    """,
+    # The image files each page's HTML names in place of its big inline images (page_blobs.py). A table of their own,
+    # so the clean-up reads them without walking the pages' HTML.
+    """
+    CREATE TABLE page_blobs (
+        page_id INTEGER NOT NULL REFERENCES item_pages(id) ON DELETE CASCADE,
+        digest TEXT NOT NULL,
+        PRIMARY KEY (page_id, digest)
+    );
+    CREATE INDEX page_blobs_digest ON page_blobs(digest);
+    """,
 ]
 
 JSON_COLUMNS = frozenset(

@@ -4,6 +4,9 @@
 // - a step whose body starts with an image, with or without words under it, keeps it in the body, once, and the
 //   item's picture is the banner; on an item with no picture no banner shows and the menu has no picture entry;
 // - Hide picture on the ⋯ takes the banner away and leaves Show picture in the menu; Show picture brings it back;
+// - a picture that arrives while a pictureless card is open shows once the card opens again, after a reload or after
+//   another card filled Next up; after a reload only the first poll's drawing counts as opening it again;
+// - a snoozed step's card and a handed step's card show the item's picture as the banner;
 // - no page errors.
 // Saves a screenshot of each card per width in the work dir.
 //
@@ -21,7 +24,6 @@ const { workFolder, screenshotRedrawn } = require("./work.cjs");
 const zlib = require("node:zlib");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -30,7 +32,7 @@ const PYTHON = path.join(ROOT, ".venv", "bin", "python");
 const SESSION_B = "22222222-2222-4222-8222-222222222222";
 const TOKEN = { authorization: `Bearer ${"t".repeat(40)}`, "x-cockpit-as": "card-cover-test" };
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -73,6 +75,8 @@ async function main() {
       const redrawn = await addImage(item, 360);
       const bareShot = await addImage(bare, 260);
       const bareCover = await addImage(bare, 320);
+      const late = await agent("PUT", "/api/items", { key: `${key}-late`, title: "Card cover test, late picture", priority: "urgent" });
+      const lateCover = await addImage(late, 280);
       await agent("POST", `/api/item-images/${cover.id}/cover`);
       const putStep = async (on, need, body) => (await agent("POST", "/api/steps", {
         item_key: on.key, need: `${need}-${run}`, ask: "Ship the new form?", score: 100, session_id: SESSION_B, body,
@@ -235,10 +239,75 @@ async function main() {
       check(`${at}: a new picture leaves the open pictureless card as it is`,
         (await card.locator(":scope > .card-cover").count()) === 0 && (await count(card, bareCover)) === 0,
         `${await count(card, bareCover)} times`);
+      // Another card in Next up, then this item again without a reload, opens its card afresh, with the new picture.
+      await page.evaluate((id) => selectItem(id), item.id);
+      await page.locator(`#next > .item-card[data-item="${item.id}"]`).waitFor();
+      await page.evaluate((id) => selectItem(id), bare.id);
+      card = page.locator(`#next > .next-card[data-step="${barePlain}"]`);
+      await card.waitFor();
+      check(`${at}: the new picture shows when the card opens again after another card`,
+        (await banner(card).count()) === 1 && (await banner(card).getAttribute("src")) === src(bareCover),
+        `${await banner(card).count()} banners`);
       card = await open(barePlain);
       check(`${at}: the new picture shows when the card opens again`,
         (await banner(card).getAttribute("src")) === src(bareCover), await banner(card).getAttribute("src"));
       await finish(barePlain);
+
+      // After a reload the first answer from the server opens the card afresh, also when it leaves the card in place;
+      // a picture a later poll brings then waits for the card to open again.
+      const latePlain = await putStep(late, "late-plain", "The export form now asks which lists to include.");
+      // The last check left the other item picked, so this item is picked by hand.
+      await page.goto(`${info.origin}/`, { timeout: 60e3 });
+      await page.waitForFunction((id) => typeof ui !== "undefined" && ui.state?.items.some((other) => other.id === id), late.id, { timeout: 60e3 });
+      await page.evaluate((id) => selectItem(id), late.id);
+      card = page.locator(`#next > .next-card[data-step="${latePlain}"]`);
+      await card.waitFor({ timeout: 60e3 });
+      const afterLive = await page.evaluate(async () => {
+        while (ui.refreshing) await new Promise((resolve) => setTimeout(resolve, 50));
+        // The page as just after a reload: no card seen yet, drawn from the copy kept from the last visit.
+        ui.coverSeen = null;
+        ui.pendingRender = true;
+        await refresh(structuredClone(ui.state));
+        const kept = { ...ui.coverSeen };
+        // The first live poll comes while the user selects words on the card, so it leaves the card in place.
+        getSelection().selectAllChildren(document.querySelector("#next > .next-card .prose.body"));
+        await refresh();
+        return { kept, live: { ...ui.coverSeen } };
+      });
+      check(`${at}: the first live poll after the kept copy clears its mark, also when it leaves the card in place`,
+        afterLive.kept.saved === true && afterLive.live.saved === false, JSON.stringify(afterLive));
+      await agent("POST", `/api/item-images/${lateCover.id}/cover`);
+      await page.evaluate(() => { getSelection().removeAllRanges(); ui.pendingRender = true; return refresh(); });
+      const lateArrived = await waitFor(() => page.evaluate((id) => ui.state.items.find((other) => other.id === id).cover_image_id, late.id),
+        (value) => value === lateCover.id, 10e3);
+      check(`${at}: a picture a later poll brings leaves the card the user reads as it is`,
+        lateArrived === lateCover.id && (await card.locator(":scope > .card-cover").count()) === 0,
+        `${lateArrived}, ${await card.locator(":scope > .card-cover").count()} banners`);
+      await finish(latePlain);
+
+      // A snoozed step's card and a handed step's card show the item's picture as the banner too.
+      const snoozed = await putStep(item, "snoozed", "The export form now asks which lists to include.");
+      await snooze(snoozed);
+      await redraw();
+      await page.waitForFunction((id) => ui.state.snoozed.some((step) => step.id === id), snoozed);
+      await page.evaluate((id) => selectItem(id), item.id);
+      card = page.locator(`#next > .next-card[data-step="${snoozed}"]`);
+      await card.waitFor();
+      check(`${at}: a snoozed step's card shows the item's picture as the banner`,
+        (await banner(card).count()) === 1 && (await banner(card).getAttribute("src")) === src(cover), `${await banner(card).count()} banners`);
+      await save(card, "snoozed");
+      await finish(snoozed);
+      const handed = await putStep(item, "handed", "The export form now asks which lists to include.");
+      await user("POST", `/api/steps/${handed}/hand-off`, { text: "Go ahead with the form.", session_id: SESSION_B });
+      await redraw();
+      await page.waitForFunction((id) => ui.state.with_agents.some((step) => step.id === id), handed);
+      await page.evaluate((id) => selectItem(id), item.id);
+      card = page.locator(`#next > .working-card[data-step="${handed}"]`);
+      await card.waitFor();
+      check(`${at}: a handed step's card shows the item's picture as the banner`,
+        (await banner(card).count()) === 1 && (await banner(card).getAttribute("src")) === src(cover), `${await banner(card).count()} banners`);
+      await save(card, "handed");
+      await finish(handed);
 
       check(`${at}: no page errors`, errors.length === 0, errors.join(" | "));
       await context.close();

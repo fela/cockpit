@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from cockpit import config, db, store
+from cockpit import agent_git, config, db, store
 from cockpit.accounts import retired
 from cockpit.config import Account
 from cockpit.sessions import Session, fields, from_fields
@@ -38,8 +38,15 @@ def _restored_lately(tree: Path) -> bool:
 def due(conn: sqlite3.Connection, listed: list[Session], pinned: set[str], busy: set[Path]) -> list[str]:
     """The sessions Cockpit removes now (keeps); Deliverer.remove judges each again before `claude rm`. `pinned`:
     the short ids of the sessions the user pinned in an account's `claude agents`; `busy`: the folders running
-    sessions work in (busy)."""
-    return [session.session_id for session in listed if keeps(conn, session, pinned, busy) is None]
+    sessions work in (busy). A session an open item holds is kept without keeps, whose job file reads and item
+    lookup cost time for every session; a removed one is still judged, for its copy on another account."""
+    held = {row[0] for row in conn.execute(
+        "SELECT s.value FROM items i, json_each(i.sessions) s WHERE i.archived = 0 AND COALESCE(i.stage, '') != 'done'"
+    )}
+    return [
+        session.session_id for session in listed
+        if (session.removed_at or session.session_id not in held) and keeps(conn, session, pinned, busy) is None
+    ]
 
 
 def keeps(conn: sqlite3.Connection, session: Session, pinned: set[str], busy: set[Path]) -> str | None:
@@ -146,7 +153,7 @@ def worktree(path: Path) -> dict[str, str]:
     deleted it; restore then takes the rest from that session's record."""
     def git(*args: str) -> str:
         return subprocess.run(
-            ["git", "-C", str(path), *args], capture_output=True, text=True, check=True
+            [*agent_git.GIT, "-C", str(path), *args], capture_output=True, text=True, check=True
         ).stdout.strip()
 
     if not path.is_dir():
@@ -186,18 +193,35 @@ def restore(conn: sqlite3.Connection, session_id: str, cwd: str) -> None:
 
 
 def _add_worktree(tree: dict[str, str]) -> None:
-    def git(*args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["git", "-C", tree["repo"], *args], capture_output=True, text=True, check=False)
+    repo, path = tree["repo"], tree["path"]
 
-    git("worktree", "prune")
+    def git(folder: str, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([*agent_git.GIT, "-C", folder, *args], capture_output=True, text=True, check=False)
+
+    git(repo, "worktree", "prune")
     if not tree["branch"]:
-        added = git("worktree", "add", "--detach", tree["path"], tree["commit"])
-    elif git("rev-parse", "--verify", "--quiet", f"refs/heads/{tree['branch']}").returncode == 0:
-        added = git("worktree", "add", tree["path"], tree["branch"])
+        added = git(repo, "worktree", "add", "--no-checkout", "--detach", path, tree["commit"])
+    elif git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{tree['branch']}").returncode == 0:
+        added = git(repo, "worktree", "add", "--no-checkout", path, tree["branch"])
     else:
-        added = git("worktree", "add", "-b", tree["branch"], tree["path"], tree["commit"])
+        added = git(repo, "worktree", "add", "--no-checkout", "-b", tree["branch"], path, tree["commit"])
     if added.returncode != 0:
-        raise RuntimeError(f"adding its worktree {tree['path']} again failed: {added.stderr.strip()}")
+        raise RuntimeError(f"adding its worktree {path} again failed: {added.stderr.strip()}")
+    # The files are checked out as `worktree add` would, with the filters read in the new worktree: config can pick
+    # a filter for its branch or folder alone (includeIf onbranch, gitdir). --work-tree keeps a core.worktree in the
+    # shared config from sending the files elsewhere, as `worktree add` does.
+    try:
+        filled = git(
+            path, *agent_git.without_filters(path), "--work-tree=.", "reset", "-q", "--hard", "--no-recurse-submodules"
+        )
+        if filled.returncode != 0:
+            raise RuntimeError(f"checking out its worktree {path} again failed: {filled.stderr.strip()}")
+    except Exception:  # also git failing to start: any failure leaves the worktree half made
+        # As `worktree add` removes one whose checkout failed: the next resume adds a worktree whose folder is missing.
+        removed = git(repo, "worktree", "remove", "--force", path)
+        if removed.returncode != 0:
+            raise RuntimeError(f"removing its half-restored worktree {path} failed: {removed.stderr.strip()}")
+        raise
 
 
 def ask(conn: sqlite3.Connection, session: Session, flags: list[str], tree: dict[str, str] | None) -> None:

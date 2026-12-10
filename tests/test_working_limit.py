@@ -11,7 +11,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from cockpit import cli, db, delivery, store, sweeper
-from cockpit.sessions import Session
+from cockpit.sessions import LookupFailed, Session
 from tests.conftest import ORIGIN, SESSION_A, SESSION_B, World, make_session
 from tests.test_api import put_item, put_step, run_sql
 from tests.test_delivery import listen, message, send, send_as_agent
@@ -53,7 +53,7 @@ def resumes(world: World, monkeypatch, shows_work: bool = True) -> None:
 def places_due(world: World) -> list[int]:
     conn = db.connect(world.db_path)
     try:
-        return world.deliverer.places_due(conn)
+        return world.deliverer.places_due(conn, world.cache.sessions)
     finally:
         conn.close()
 
@@ -190,6 +190,91 @@ def test_the_longest_wait_goes_first_and_no_new_message_overtakes(world: World, 
     assert message(world, again["id"])["via"] == "socket" and b"First again" in received[0]
     assert len(world.deliverer._places) == 1
     assert places_due(world) == []
+
+
+def test_a_pass_decides_from_the_listing_it_is_given(world: World, tmp_path: Path, monkeypatch) -> None:
+    resumes(world, monkeypatch)
+    world.cache.sessions = [stopped(SESSION_A, tmp_path), stopped(SESSION_B, tmp_path), *at_work(store.WORKING_LIMIT)]
+    for text in ("One", "Two"):
+        assert held(send_as_agent(world, {"session_id": SESSION_A}, text))
+    assert held(send_as_agent(world, {"session_id": SESSION_B}, "Three"))
+
+    def no_lookup(session_id: str) -> Session | None:
+        raise AssertionError(f"places_due looked up {session_id}")
+
+    monkeypatch.setattr(world.deliverer, "lookup", no_lookup)
+    assert places_due(world) == []
+
+
+def test_a_message_let_go_keeps_its_place_in_line_when_a_listing_fails_before_it_goes(
+    world: World, tmp_path: Path, monkeypatch
+) -> None:
+    world.cache.sessions = [stopped(SESSION_A, tmp_path), *at_work(store.WORKING_LIMIT)]
+    waiting = send_as_agent(world, {"session_id": SESSION_A})
+    assert held(waiting), waiting
+    world.cache.sessions = [stopped(SESSION_A, tmp_path), *at_work(store.WORKING_LIMIT - 1)]
+    assert places_due(world) == [waiting["id"]]
+
+    def failing(session_id: str) -> Session | None:
+        raise LookupFailed("listing the other account's Claude sessions failed")
+
+    monkeypatch.setattr(world.deliverer, "lookup", failing)
+    world.deliverer.send(waiting["id"])
+    again = message(world, waiting["id"])
+    assert held(again) and again["capacity_since"] == waiting["capacity_since"], again
+    assert world.runner.calls == []
+
+
+def test_a_message_let_go_keeps_its_place_in_line_when_the_listing_fails_as_it_goes(
+    world: World, tmp_path: Path, monkeypatch
+) -> None:
+    world.cache.sessions = [stopped(SESSION_A, tmp_path), *at_work(store.WORKING_LIMIT)]
+    waiting = send_as_agent(world, {"session_id": SESSION_A})
+    assert held(waiting), waiting
+    world.cache.sessions = [stopped(SESSION_A, tmp_path), *at_work(store.WORKING_LIMIT - 1)]
+    real = world.deliverer.lookup
+    looked: list[str] = []
+
+    def fails_second(session_id: str) -> Session | None:
+        looked.append(session_id)
+        if len(looked) > 1:
+            raise LookupFailed("listing the other account's Claude sessions failed")
+        return real(session_id)
+
+    monkeypatch.setattr(world.deliverer, "lookup", fails_second)
+    world.deliverer.send(waiting["id"])
+    again = message(world, waiting["id"])
+    assert len(looked) == 2 and held(again) and again["capacity_since"] == waiting["capacity_since"], again
+    assert world.runner.calls == []
+
+
+def test_a_message_whose_lookup_failed_as_it_went_goes_again_on_its_own_place(
+    world: World, tmp_path: Path, monkeypatch
+) -> None:
+    resumes(world, monkeypatch)
+    world.cache.sessions = [stopped(SESSION_A, tmp_path), *at_work(store.WORKING_LIMIT)]
+    waiting = send_as_agent(world, {"session_id": SESSION_A})
+    world.cache.sessions = [stopped(SESSION_A, tmp_path), *at_work(store.WORKING_LIMIT - 1)]
+    real = world.deliverer.lookup
+    looked: list[str] = []
+
+    def fails_once(session_id: str) -> Session | None:
+        looked.append(session_id)
+        if len(looked) == 2:
+            raise LookupFailed("listing the other account's Claude sessions failed")
+        return real(session_id)
+
+    monkeypatch.setattr(world.deliverer, "lookup", fails_once)
+    world.deliverer.send(waiting["id"])
+    assert held(message(world, waiting["id"]))
+    # The failed delivery keeps the last free place for SESSION_A, and the message takes it again once listings work.
+    (place,) = world.deliverer._places
+    assert place.session_id == SESSION_A
+    assert places_due(world) == [waiting["id"]]
+    world.deliverer.send(waiting["id"])
+    sent = message(world, waiting["id"])
+    assert sent["state"] == "sent" and sent["via"] == "resume", sent
+    assert world.deliverer._places == [place]
 
 
 def one_just_resumed(world: World, tmp_path: Path, monkeypatch) -> dict:
