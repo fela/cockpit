@@ -20,6 +20,8 @@ from typing import Any
 
 import anyio.from_thread
 import pytest
+from fastapi import FastAPI
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from cockpit import accounts, auth, codex, config, db, delivery, github, parts, permissions, sessions, spend
@@ -561,6 +563,14 @@ def shared_app_building() -> Generator[None]:
         patch.setattr(fastapi_routing, "compile_path", compile_path)
         patch.setattr(app, "build_version", shared_version)
         yield
+
+
+def build_every_route(app: FastAPI) -> set[str]:
+    """Checks that FastAPI built every route of this app, as it does when the server starts, and returns their paths."""
+    routes = [route for route in app.routes if isinstance(route, APIRoute)]
+    for route in routes:
+        assert route.dependant.call is route.endpoint and callable(route.app)
+    return {route.path for route in routes}
 
 
 @pytest.fixture

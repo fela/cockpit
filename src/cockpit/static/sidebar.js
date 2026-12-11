@@ -79,10 +79,15 @@ function selectedItem() {
   return ui.selItem ?? null;
 }
 
-// Picking an item closes a warning the user opened.
+// Picking an item closes a warning the user opened, and puts back the flashcard the user asked for with its typed
+// answer kept, so finishing that item's step shows the top of Inbox (FLASH-17).
 function keepSelected(itemId) {
   ui.selItem = itemId;
   ui.warningOpen = null;
+  if (itemId !== null && ui.cardAsked !== null) {
+    window.cockpitPart.putBack();
+    ui.cardAsked = null;
+  }
   try { sessionStorage.setItem(SIDEBAR_SELECTED_KEY, JSON.stringify(itemId)); } catch { /* blocked storage: this tab keeps it */ }
 }
 
@@ -271,20 +276,24 @@ function placeUnsent() {
 }
 
 function selectItem(itemId) {
-  showOnCard(itemId, null);
+  showOnCard(itemId, null, null, null);
 }
 
 // A warning's row, or the red change-order arrows, select its card (SPEC UI-52). A warning can also open its own view.
 function openWarning(key) {
   const warning = warningList(ui.state).find((one) => one.key === key)
     || snoozedWarnings(ui.state).find((one) => one.key === key);
-  showOnCard(null, key);
+  showOnCard(null, key, null, null);
   warning?.open?.();
 }
 
-function showOnCard(itemId, warningKey) {
+// `cardId` names the flashcard the user asked for, whose Inbox row they picked; Back and Forward bring it back. `cardRow`
+// is the Inbox row just picked for it, or null; it is picked after the place left is saved, so Back returns to the
+// row picked before.
+function showOnCard(itemId, warningKey, cardId, cardRow) {
   const fromList = onPhone() && phoneListAsked() && !phoneRestoring;
   window.CockpitNavigation?.before();
+  if (cardRow !== null) window.cockpitPart.pickCard(cardId, cardRow);
   ui.navigations++;
   // Showing another item takes the timer along, however the user got there (a row, Search, the keyboard): the step
   // left stops without a notice and starts again when it shows once more (TRACK-8, leaveTimedStep). Each showing
@@ -295,12 +304,18 @@ function showOnCard(itemId, warningKey) {
   if (timer && timer.item_id !== itemId) leaveTimedStep(timer, callerDraws);
   leaveFeedbackHoldStep(itemId);
   phoneOpen(false);
-  window.CockpitNavigation?.task(itemId, warningKey, fromList);
+  window.CockpitNavigation?.task(itemId, warningKey, cardId, fromList);
   closeSessionView(false);
   closeSettings(false);
   leaveAddPage();
+  // Leaving the flashcard the user asked for, for a warning or anything else, puts it back as picking an item does.
+  if (cardId === null && ui.cardAsked !== null) {
+    window.cockpitPart.putBack();
+    ui.cardAsked = null;
+  }
   keepSelected(itemId);
   ui.warningOpen = warningKey;
+  ui.cardAsked = cardId;
   // Opening a queued step holds its place, as opening it from search does (NEXT-16).
   const step = ui.state && ui.state.queue.find((one) => one.item_id === itemId);
   if (step) holdPlace(step.id);
@@ -367,24 +382,29 @@ function dropWarning(key) {
 // Resorted and Take it show the queue's first step on the card, whichever item the user picked in the list. The card
 // then follows the queue again, as after the user answers a step (followQueue). A step kept as "Left your queue" at the
 // top of that order moves below the first live step, keeping its draft, so it does not take the card. Both keys sit on
-// the card, so the card is already on screen. `warningKey` is the warning heading Inbox to show (`showInboxTop`), or
-// null.
-function showQueueTop(warningKey) {
+// the card, so the card is already on screen. `warningKey` and `top` are the warning or the flashcard row heading Inbox
+// to show (`showInboxTop`), or null.
+function showQueueTop(warningKey, top) {
   window.CockpitNavigation?.before();
-  window.CockpitNavigation?.task(null, warningKey, false);
+  const cardId = top && window.cockpitPart.pickCard(top.pick, top.row) ? top.pick : null;
+  window.CockpitNavigation?.task(null, warningKey, cardId, false);
   ui.navigations++;
   keepSelected(null);
   ui.warningOpen = warningKey;
+  ui.cardAsked = cardId;
   for (const place of ui.left.values()) if (place.list === "queue") place.index = Math.max(place.index, 1);
 }
 
-// A sent Add shows the top row of Inbox (CONTROL-8). A warning heads Inbox above the step the user opened while that
-// step holds its place (NEXT-16), so the card shows that warning, as a click on it does, and not the step. Otherwise
-// the card follows the queue as after Resorted, which also moves a step that "Left your queue" out of the way.
+// A sent Add shows the top row of Inbox (CONTROL-8). A warning, or else a flashcard's row, heads Inbox above the step
+// the user opened while that step holds its place (NEXT-16), so the card shows that row, as a click on it does, and
+// not the step. Otherwise the card follows the queue as after Resorted, which also moves a step that "Left your
+// queue" out of the way.
 function showInboxTop() {
   const state = ui.state && drawn(ui.state);
   const warning = state && stepHoldsNext(ui.queueFirst) ? warningList(state)[0] : null;
-  showQueueTop(warning ? warning.key : null);
+  const top = state && stepHoldsNext(ui.queueFirst) && !ui.queueFirst.left && !warning
+    ? window.cockpitPart?.inboxCards?.(state, ui.queueFirst).cards.find((card) => card.after === 0) : null;
+  showQueueTop(warning ? warning.key : null, top || null);
 }
 
 // The step of an item on the card: its step in the queue, Ready next or Snoozed, in that order.
@@ -423,9 +443,17 @@ function renderSelected(state, lists) {
       || snoozedWarnings(state).find((warning) => warning.key === ui.warningOpen) || warnings[0] || null;
   ui.warningOpen = opened ? opened.key : null;
   ui.shownWarning = null;
+  ui.shownCard = false;
+  // Picking the flashcard's row brings the card ahead of the step the user is on, until it goes or another row is picked.
+  // A card that went gives a waiting warning its place back in this same drawing; one Undo brought back stays asked for
+  // until the board lists it again.
+  const cardComing = Boolean(window.cockpitPart?.cardComing?.());
   const first = lists.queue[0];
+  // Inbox's card rows (renderSidebar) read the same first step as Next up.
   ui.queueFirst = first || null;
-  const warning = opened || (itemId === null && !stepHoldsNext(first) ? warnings[0] : null);
+  if (opened || (!window.cockpitPart?.inboxCards?.(state, ui.queueFirst).cards.some((card) => card.next) && !cardComing)) ui.cardAsked = null;
+  const warning = opened || (itemId === null && !ui.cardAsked && !stepHoldsNext(first)
+    ? warnings[0] : null);
   if (warning) {
     ui.shownItem = null;
     ui.shownWarning = warning.key;
@@ -434,6 +462,16 @@ function renderSelected(state, lists) {
     return;
   }
   if (itemId === null) {
+    // A flashcard due between steps (flashcards part, SPEC FLASH) takes Next up unless the user is on the first step.
+    const card = (ui.cardAsked || !stepHoldsNext(first)) && window.cockpitPart?.nextCard?.(first || null, state);
+    if (!card && !cardComing) ui.cardAsked = null;
+    if (card) {
+      ui.shownCard = true;
+      ui.shownItem = null;
+      ui.next = null;
+      if (!document.getElementById("next").contains(card)) fill("next", card);
+      return;
+    }
     ui.shownItem = first ? first.item_id : null;
     renderNext(first, state);
     return;
@@ -604,16 +642,21 @@ function renderSidebar(state) {
   // (NEXT-16): a newer step that ranks above it moves up here at once, and the rows glide to their new places
   // (motion.js), while the card stays on the user's step and shows Resorted.
   const queue = state.queue;
-  // The warnings head Inbox, above the step the user is on (SPEC UI-52).
-  const queueRows = [...warningList(state).map(warningRow), ...stepRows(queue, "queue")];
+  // The warnings head Inbox, above the step the user is on (SPEC UI-52); the flashcards go among the steps.
+  const warnings = warningList(state).map(warningRow);
+  const steps = stepRows(queue, "queue");
   // Every item shows once, in its first group: Inbox (the queue, then the ready-next steps), the steps handed to agents
   // (first in Busy), the snoozed steps (in Waiting, after its handed steps, the soonest to wake first), then Busy and
   // Waiting by the item's group. A snoozed step takes its item before Busy and Waiting do.
   // Inbox shows also with nothing in it, as one row the card's empty Inbox picks.
-  // Inbox counts its own rows and the ready-next steps folded under them.
+  // Inbox counts its warnings and steps, with the ready-next steps folded under them, and not the flashcards.
   const readyRows = stepEntries(state.ready_next, "ready");
+  // The card rows keep their places whichever row the user opens, as step rows do (NEXT-16), so a click never
+  // reorders Inbox; the card Next up holds back while the user is on a step comes up once that step is done.
+  const flash = window.cockpitPart?.inboxCards?.(state, ui.queueFirst) || { due: null, cards: [] };
+  const queueRows = [...warnings, ...flashcardRows(flash.cards, steps, readyRows.length > 0)];
   const mine = [["queue", "Inbox", [...(queueRows.length ? queueRows : [inboxEmptyRow()]), ...moreRows(readyRows)],
-    true, queueRows.length + readyRows.length]];
+    true, warnings.length + steps.length + readyRows.length]];
   // A handed step shows in its item's group: Busy while work runs, Waiting while its agent is idle or blocked, Later
   // when its low-priority agent is idle.
   const handedGroup = (step) => ({ waiting: "waiting", later: "later" })[items.get(step.item_id)?.group] || "busy";
@@ -632,6 +675,7 @@ function renderSidebar(state) {
         return { until: step.snoozed_until, row };
       }),
     ...snoozedWarnings(state).map((warning) => ({ until: warning.snoozedUntil, row: snoozedWarningRow(warning) })),
+    ...(window.cockpitPart?.snoozedCards?.(state) || []).map((card) => ({ until: card.until, row: snoozedCardRow(card) })),
   ].sort((a, b) => a.until.localeCompare(b.until)).map((entry) => entry.row);
   snoozed.forEach((row) => { row.dataset.wait = "snoozed"; });
   // What runs without the user. A task with a step for the user shows in Inbox, which took it above; a
@@ -709,6 +753,7 @@ function renderSidebar(state) {
     const list = h("ul", { class: "sidebar-list" }, rows);
     const group = disclosure(`sidebar:${key}`, `sidebar-group ${key}`, [icon(GROUP_ICONS[key]), h("span", { class: "sidebar-group-name", text: label }),
       holding && holding === reopened ? reopenedHeading(count) : holding ? headingUndo(holding, count) : h("span", { class: "group-count", text: count }),
+      key === "queue" && flash.due && h("span", { class: "group-count group-cards", text: `· ${plural(flash.due, "card", "cards")}` }),
       key === "queue" && inboxSettingsKey()],
       list, open);
     const summary = group.querySelector(":scope > summary");
@@ -1067,6 +1112,26 @@ function warningRow(warning) {
     h("span", { class: "sidebar-title", text: warning.short })));
 }
 
+// The queue's step rows with the flashcards among them (SPEC FLASH-17), each card after as many steps as come before it.
+// A card past the last step follows it when no more steps wait in Ready next; otherwise a step comes first, and the
+// card shows once the list reaches it, unless Next up shows it now, so the picked card keeps its row.
+function flashcardRows(cards, steps, more) {
+  const rows = (after) => cards.filter((card) => card.after === after).map(flashcardRow);
+  const past = cards.filter((card) => card.after > steps.length && (!more || (card.next && ui.shownCard))).map(flashcardRow);
+  return [...steps.flatMap((row, index) => [...rows(index), row]), ...rows(steps.length), ...past];
+}
+
+// A flashcard's row in Inbox is a placeholder: a click brings the best card to Next up ahead of any step, and that row
+// stands for it. The row of the card Next up shows or will show next is full strength; the others are lighter.
+function flashcardRow(card) {
+  const selected = card.next && ui.shownCard;
+  return h("li", { class: `side-item flashcard${card.later ? " later" : ""}${selected ? " sel" : ""}`, "data-card": card.id, "data-card-row": card.key, "data-glide": `flashcard ${card.key}` },
+    h("button", { class: "side-row", type: "button", "aria-current": selected && !sessionView.id && !settingsView.open ? "true" : null,
+      onclick: () => showOnCard(null, null, card.pick, card.row) },
+    h("span", { class: "sidebar-lead" }, card.mark),
+    h("span", { class: "sidebar-title", text: card.title })));
+}
+
 // A background session opens its conversation, with a dot while it works.
 function backgroundSessionRow(row, sessions) {
   const session = sessions.get(row.session_id);
@@ -1087,7 +1152,7 @@ function inboxEmptyRow() {
   const selected = ui.shownItem === null && ui.shownWarning === null;
   return h("li", { class: `side-item inbox-empty${selected ? " sel" : ""}`, "data-glide": "inbox-empty" },
     h("button", { class: "side-row", type: "button", "aria-current": selected && !sessionView.id && !settingsView.open ? "true" : null,
-      title: "Nothing waits for you", onclick: () => showOnCard(null, null) },
+      title: "Nothing waits for you", onclick: () => showOnCard(null, null, null, null) },
     h("span", { class: "sidebar-lead" }, icon("check")),
     h("span", { class: "sidebar-title", text: "Nothing waiting" })));
 }
@@ -1222,6 +1287,21 @@ function snoozedWarningRow(warning) {
   h("span", { class: "sidebar-title", text: warning.short }),
   h("span", { class: "sidebar-snoozed", role: "img", "aria-label": wakes }, icon("clock")),
   h("span", { class: "sidebar-age", text: reading ? "Reading" : untilWords(warning.snoozedUntil) })));
+}
+
+// A snoozed flashcard, or all of them, from the flashcards part (flashcards.js `snoozedCards`). Pressing it brings the
+// card back now, as a step's Wake does.
+function snoozedCardRow(card) {
+  const wakes = card.reading
+    ? `Cockpit is reading when it comes back; until then, snoozed until ${when(new Date(card.until))}`
+    : `Snoozed until ${when(new Date(card.until))}`;
+  return h("li", { class: "side-item snoozed", "data-card-snoozed": card.key },
+    h("button", { class: "side-row", type: "button", title: `${card.title}\n${card.about}. ${wakes}; press to bring it back now`,
+      onclick: card.wake },
+    h("span", { class: "sidebar-lead" }, card.mark),
+    h("span", { class: "sidebar-title", text: card.title }),
+    h("span", { class: "sidebar-snoozed", role: "img", "aria-label": wakes }, icon("clock")),
+    h("span", { class: "sidebar-age", text: card.reading ? "Reading" : untilWords(card.until) })));
 }
 
 // How long until a moment, as short as `age` puts how long ago: "5m", "3h", "2d".
@@ -1511,7 +1591,7 @@ function closeSessionView(redraw) {
   if (!sessionView.id) return;
   if (redraw) {
     window.CockpitNavigation?.before();
-    window.CockpitNavigation?.task(selectedItem(), ui.warningOpen, false);
+    window.CockpitNavigation?.task(selectedItem(), ui.warningOpen, ui.cardAsked, false);
   }
   const id = sessionView.id;
   clearTimeout(sessionView.timer);

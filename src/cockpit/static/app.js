@@ -145,7 +145,10 @@ const ui = {
   // queue step whose row the warnings' rows follow (renderSelected).
   warningOpen: null,
   shownWarning: null,
-  // The queue's first step Next up reads (renderSelected), for a sent Add (`showInboxTop`).
+  // A flashcard (flashcards part, SPEC FLASH): the id of the card whose Inbox row the user picked, and whether a card shows.
+  cardAsked: null,
+  shownCard: false,
+  // The queue's first step Next up reads (renderSelected), for Inbox's card rows.
   queueFirst: null,
   // The warnings that waited when the step on Next up came up there, and each one that came after, in the order
   // they came: {stepId, came: Map(key → 0 for one already there, then 1, 2, …), count} (`warningsSince`).
@@ -762,7 +765,10 @@ function clock(iso) {
 function when(date) {
   const sameDay = date.toDateString() === new Date().toDateString();
   const time = date.toLocaleTimeString([], TIME_FORMAT);
-  return sameDay ? time : `${date.toLocaleDateString([], { weekday: "short" })} ${time}`;
+  if (sameDay) return time;
+  // A week or more ahead, the weekday alone would read as this week's.
+  const day = date - Date.now() < 6 * 86400e3 ? { weekday: "short" } : { weekday: "short", day: "numeric", month: "short" };
+  return `${date.toLocaleDateString([], day)} ${time}`;
 }
 
 function isoUtc(date) {
@@ -7440,7 +7446,7 @@ function askHold(stepId, placedHere) {
 function takeStep(step) {
   ui.placed.clear();
   ui.order = [];
-  showQueueTop(null);
+  showQueueTop(null, null);
   leaveTimerFor(step);
   act(step, "take");
   scrollToId("next");
@@ -7470,7 +7476,7 @@ function leaveTimerFor(step) {
 function reorder(step) {
   ui.placed.delete(step.id);
   for (const id of ui.placed.keys()) if (!timerRuns(stepOnPage(id))) ui.placed.delete(id);
-  showQueueTop(null);
+  showQueueTop(null, null);
   if (timerRuns(step)) setTimer(step.id, false);
   else render(false);
   scrollToId("next");
@@ -13469,7 +13475,7 @@ const FIELDS = "input, textarea, select, [contenteditable]";
 // a redraw finds a control again in the same part, by its name, or by its place when its name changed
 // with the press (Answer becomes Close).
 const CONTROLS = "a[href], button, summary, [tabindex='0']";
-const HOMES = ["data-step", "data-item", "data-request", "data-session", "data-side-chat"];
+const HOMES = ["data-step", "data-item", "data-request", "data-session", "data-side-chat", "data-card-row"];
 
 function captureFocus() {
   const editor = window.CockpitEditor?.captureFocus();

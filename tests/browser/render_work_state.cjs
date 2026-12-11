@@ -72,7 +72,7 @@ function sidebarChecks() {
   const built = [];
   const ui = { shownItem: 3, addsHeld: new Map(), open: new Set() };
   const h = (tag, props, ...children) => ({ tag, ...props, children: children.flat(Infinity), dataset: {} });
-  const w = world({ ui, h, sessionView: {}, settingsView: { open: false }, sessionMap: () => new Map(), warningList: () => [], warningRow: noop,
+  const w = world({ ui, h, window: {}, sessionView: {}, settingsView: { open: false }, sessionMap: () => new Map(), warningList: () => [], warningRow: noop,
     handHeld: (id) => id === 40 ? {} : null,
     handHeldRow: (item) => { built.push(item.id); return h("li", { class: "held-hand" }); },
     heldRow: (item) => { built.push(item.id); return h("li", { class: "held" }); },
@@ -82,6 +82,7 @@ function sidebarChecks() {
   w.run(part("sidebar.js", "function sidebarRow(", "// Another task merged"));
   w.run(part("sidebar.js", "function inboxEmptyRow()", "// The pulsing dot"));
   w.run(part("sidebar.js", "function moreRows(", "// The parts of Waiting"));
+  w.run(part("sidebar.js", "function flashcardRows(", "// A background session opens"));
   // Stop after Inbox so remaining claims can be inspected before later groups use them.
   w.run(part("sidebar.js", "function renderSidebar(", "  // A handed step shows")
     + "return { mine, remaining: state.items.filter(item => take(item.id)) }; }");

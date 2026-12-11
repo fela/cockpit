@@ -170,7 +170,7 @@ async function main() {
       const lower = await page.evaluate(() => {
         const queue = drawn(ui.state).queue;
         const step = queue[queue.length - 1];
-        showOnCard(step.item_id, null);
+        showOnCard(step.item_id, null, null, null);
         return { item: step.item_id, top: queue[0].id };
       });
       await addKey.click();
@@ -201,7 +201,7 @@ async function main() {
       await page.locator("#sidebar li.warn-row").first().waitFor({ state: "attached" });
       const held = await page.evaluate(() => {
         const step = drawn(ui.state).queue[0];
-        showOnCard(step.item_id, null);
+        showOnCard(step.item_id, null, null, null);
         return { step: step.id, holds: stepHoldsNext(ui.queueFirst) };
       });
       await addKey.click();

@@ -44,8 +44,13 @@ function keepNavigationEnd() {
   try { sessionStorage.setItem(`cockpit.navigation.${cockpitNavigation.principal}.${cockpitNavigation.chain}`, String(cockpitNavigation.end)); } catch { /* This tab still navigates when storage is blocked. */ }
 }
 
+// The Inbox row a flashcard was picked from, so Back and Forward bring the card back on that row (FLASH-17).
+function cardRow(card) {
+  return card === null ? null : window.cockpitPart.pickedRow(card);
+}
+
 function taskDestination() {
-  return { kind: "task", itemId: selectedItem(), warningKey: ui.warningOpen, sessionId: sessionView.id,
+  return { kind: "task", itemId: selectedItem(), warningKey: ui.warningOpen, card: ui.cardAsked, cardRow: cardRow(ui.cardAsked), sessionId: sessionView.id,
     sessionItem: sessionView.item, screen: phoneListAsked() ? "list" : "item" };
 }
 
@@ -169,12 +174,17 @@ async function restoreNavigation(entry, moved) {
     try {
       closeCenter(false);
       // Moving back to a phone's list keeps the card the user was just on picked. The pick this entry saved when the
-      // list was last left may be older: the row tapped then, or a card the user has since moved on from.
+      // list was last left may be older: the row tapped then, or the card a rating has since moved on from.
       const keepPick = moved && entry.route.kind === "task" && base.screen === "list" && onPhone();
       setPhoneScreen(base.screen === "list", false);
-      if (keepPick) showOnCard(selectedItem(), ui.warningOpen);
+      if (keepPick) showOnCard(selectedItem(), ui.warningOpen, ui.cardAsked, null);
       else {
-        showOnCard(base.itemId, base.warningKey);
+        // Routes saved before they named a card, or its row, have none; true asks for the next card without naming it.
+        // A route saved while flashcards were on keeps its card after they are turned off, so it shows no card then.
+        const pick = window.cockpitPart?.pickCard;
+        const card = pick && (base.card === true || (base.card && pick(base.card, base.cardRow ?? null))) ? base.card : null;
+        if (card === null && ui.cardAsked !== null) window.cockpitPart.putBack();
+        showOnCard(base.itemId, base.warningKey, card, null);
         if (base.sessionId) session = openSessionView(base.sessionId, base.sessionItem);
       }
     } finally { cockpitNavigation.applying = false; }
@@ -215,8 +225,8 @@ window.CockpitNavigation = {
   capture() { return { epoch: cockpitNavigation.epoch, id: cockpitNavigation.current?.id, restoring: cockpitNavigation.applying }; },
   current(token) { return token.epoch === cockpitNavigation.epoch && token.id === cockpitNavigation.current?.id; },
   before() { if (!cockpitNavigation.applying) { beginNavigationIntent(); closeCenter(false); } },
-  task(itemId, warningKey, replace) {
-    recordDestination({ ...taskDestination(), itemId, warningKey, sessionId: null, sessionItem: null }, replace ? "replace" : "push");
+  task(itemId, warningKey, card, replace) {
+    recordDestination({ ...taskDestination(), itemId, warningKey, card, cardRow: cardRow(card), sessionId: null, sessionItem: null }, replace ? "replace" : "push");
   },
   session(sessionId, itemId, replace) {
     recordDestination({ ...taskDestination(), itemId: itemId ?? selectedItem(), sessionId, sessionItem: itemId }, replace ? "replace" : "push");
