@@ -39,7 +39,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from cockpit import acp_usage, config, db, handovers, patterns, safe_shell, store
+from cockpit import acp_usage, config, db, gateway_agents, handovers, patterns, safe_shell, store
 from cockpit.agent_stderr import Stderr
 from cockpit.codex_agent import CONTROL_PLANE, CodexError
 from cockpit.sessions import SESSION_LOG_PARTS, SESSION_LOG_TEXT_MAX, Session, instruction
@@ -104,17 +104,31 @@ def _refusal(name: str, error: Any) -> str:
     return message
 
 
+def _model_option(result: dict[str, Any]) -> dict[str, Any] | None:
+    """The `model` select option of a session/new or session/load answer, or None when it has none."""
+    option = next((each for each in result.get("configOptions") or []
+                   if isinstance(each, dict) and each.get("id") == "model"), None)
+    return option if option is not None and option.get("type") == "select" else None
+
+
 def offered_models(result: dict[str, Any]) -> list[tuple[str, str]] | None:
     """The models a session/new or session/load answer offers, each as (id, label), from its `model` config option,
     whose choices may come in groups; None when it has no such option."""
-    option = next((each for each in result.get("configOptions") or []
-                   if isinstance(each, dict) and each.get("id") == "model"), None)
-    if option is None or option.get("type") != "select":
+    option = _model_option(result)
+    if option is None:
         return None
     choices = [inner for each in option.get("options") or [] if isinstance(each, dict)
                for inner in ([each] if "value" in each else each.get("options") or []) if isinstance(inner, dict)]
     return [(choice["value"], str(choice.get("name") or "").strip() or choice["value"])
             for choice in choices if isinstance(choice.get("value"), str) and choice["value"]]
+
+
+def current_model(result: dict[str, Any]) -> str | None:
+    """The model a session/new or session/load answer says the session is on, its `model` option's currentValue;
+    None when the answer leaves it out."""
+    option = _model_option(result)
+    value = option.get("currentValue") if option is not None else None
+    return value if isinstance(value, str) and value else None
 
 
 def agent_args(provider: str, model: str) -> list[str]:
@@ -227,14 +241,24 @@ class Connection:
             raise
 
     def request(self, method: str, params: dict[str, Any], timeout: float = REQUEST_SECONDS) -> dict[str, Any]:
+        """The synchronous requests set up a session, so any failure here sent no prompt. Prompts use send directly."""
         answers: queue.Queue = queue.Queue(maxsize=1)
-        self.send(method, params, answers.put_nowait)
+        try:
+            self.send(method, params, answers.put_nowait)
+        except AcpError as exc:
+            if not str(exc).startswith("Delivery uncertain: "):
+                raise
+            raise AcpError(f"{str(exc).removeprefix('Delivery uncertain: ')}; no prompt was sent") from exc
         try:
             answer = answers.get(timeout=timeout)
         except queue.Empty as exc:
-            raise AcpError(f"Delivery uncertain: {self.name} did not answer {method} in time{self.said(ended=False)}") from exc
+            raise AcpError(f"{self.name} did not answer {method} in time{self.said(ended=False)}; no prompt was sent") from exc
         if "error" in answer:
-            raise AcpError(f"{self.name} refused {method}: {_refusal(self.name, answer['error'])}")
+            error = answer["error"]
+            detail = _refusal(self.name, error)
+            if isinstance(error, dict) and "code" not in error:
+                raise AcpError(f"{detail.removeprefix('Delivery uncertain: ')}; no prompt was sent")
+            raise AcpError(f"{self.name} refused {method}: {detail}")
         return answer.get("result") or {}
 
     def notify(self, method: str, params: dict[str, Any]) -> None:
@@ -309,7 +333,8 @@ def _diffs(call: dict[str, Any], folder: str) -> list[dict[str, str]]:
             old, new = whole
         # Lines end at "\n" alone, as in git; str.splitlines would also end them at a form feed or a lone "\r".
         before, after = (re.findall(r"[^\n]*\n|[^\n]+", str(old or "")), re.findall(r"[^\n]*\n|[^\n]+", new))
-        created = old is None and not (os.path.isabs(path) and os.path.lexists(path))
+        # Whether a file is there is looked up only inside the session's folder, so the card tells nothing about others.
+        created = old is None and (real := _real_inside(path, folder)) is not None and _missing(real)
         lines = difflib.unified_diff(before, after, "/dev/null" if created else path, path)
         # In a diff of the whole file, a last line without a newline gets the standard marker, so a change to the
         # final newline alone shows. A diff of the call's own text shows each line on its own.
@@ -321,33 +346,70 @@ def _diffs(call: dict[str, Any], folder: str) -> list[dict[str, str]]:
     return diffs
 
 
-def _whole(path: str, old: Any, new: str, folder: str) -> tuple[str, str] | None:
-    """The whole file before and after a change, where the change names only part of it: Antigravity's edit sends the
-    text it replaces and its replacement, and its write sends no old text even when it overwrites a file. None when the
-    path is not absolute, lies outside `folder`, the session's own folder, once links resolve (the card would otherwise
-    show any file the agent names, such as a key), the file is missing, unreadable as text or over FILE_MAX bytes, or
-    holds the replaced text other than exactly once; the diff then shows the change as the call sends it."""
+def _real_inside(path: str, folder: str) -> str | None:
+    """An absolute path with its links resolved, when it lies below `folder`, the session's own folder; else None.
+    Callers use this resolved path rather than resolve `path` again, which a link changed meanwhile could send elsewhere."""
     if not os.path.isabs(path):
         return None
     try:
         real, base = os.path.realpath(path), os.path.realpath(folder)
-        if real == base or os.path.commonpath([real, base]) != base:
-            return None
-        *folders, name = real.split(os.sep)[1:]
-        # The file opens one part of its real path at a time from the root, each with O_NOFOLLOW, so a folder or file
-        # swapped for a link after the check above, `folder` itself included, ends the read. O_NONBLOCK, since opening
-        # a pipe waits for a writer, and O_NOCTTY, so a terminal never becomes Cockpit's; only a regular file is read.
-        # newline="" keeps the file's line endings, so a change of them shows in the diff.
-        fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            for part in folders:
-                parent, fd = fd, os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                os.close(parent)
-            parent, fd = fd, os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_NOFOLLOW, dir_fd=fd)
+    except ValueError:
+        return None  # a NUL byte in the path the agent sent
+    return real if real != base and os.path.commonpath([real, base]) == base else None
+
+
+def _open_unlinked(real: str) -> int:
+    """The file at `real`, an absolute path with its links resolved, opened for reading one part at a time from the
+    root, each with O_NOFOLLOW, so a folder or file swapped for a link after `real` was resolved ends the open with an
+    OSError. O_NONBLOCK, since opening a pipe waits for a writer, and O_NOCTTY, so a terminal never becomes Cockpit's."""
+    *folders, name = real.split(os.sep)[1:]
+    fd = os.open("/", FOLDER_OPEN | os.O_DIRECTORY)
+    try:
+        for part in folders:
+            parent, fd = fd, os.open(part, FOLDER_OPEN | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(parent)
+        parent, fd = fd, os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_NOFOLLOW, dir_fd=fd)
+        os.close(parent)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _missing(real: str) -> bool:
+    """Whether nothing is at `real`, found by the same walk as the read, so a link swapped in meanwhile cannot make
+    the answer describe a path outside the session's folder."""
+    try:
+        os.close(_open_unlinked(real))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+# A folder the user may pass through but not list opens with O_PATH on Linux and O_SEARCH on macOS, so a file below it
+# still shows whole; a system with neither needs the folder readable.
+FOLDER_OPEN = os.O_PATH if sys.platform == "linux" else getattr(os, "O_SEARCH", os.O_RDONLY)
+
+
+def _whole(path: str, old: Any, new: str, folder: str) -> tuple[str, str] | None:
+    """The whole file before and after a change, where the change names only part of it: Antigravity's edit sends the
+    text it replaces and its replacement, and its write sends no old text even when it overwrites a file. None when the
+    path is not absolute, lies outside `folder`, the session's own folder, once links resolve (the card would otherwise
+    show any file the agent names, such as a key), the file is missing, has other hard links (one the agent made to a
+    file outside the folder), is unreadable as text or over FILE_MAX bytes, or holds the replaced text other than
+    exactly once; the diff then shows the change as the call sends it."""
+    real = _real_inside(path, folder)
+    if real is None:
+        return None
+    try:
+        fd = _open_unlinked(real)
+        try:
             info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_size > FILE_MAX:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1 or info.st_size > FILE_MAX:
                 return None
+            # newline="" keeps the file's line endings, so a change of them shows in the diff.
             with open(fd, encoding="utf-8", newline="", closefd=False) as file:
                 text = file.read()
         finally:
@@ -523,10 +585,12 @@ class AcpAgent:
     """The sessions Cockpit runs on one ACP provider, with CodexAgent's methods, so delivery, the page and the session
     listing treat them as they treat Codex threads."""
 
-    def __init__(self, db_path: Path, provider: str) -> None:
+    def __init__(self, db_path: Path, provider: str, gateway_port: int | None = None) -> None:
+        """`gateway_port` is the port this server listens on, where sessions reach the connector gateway when it is on
+        for agents (gateway_agents), or None to give sessions no MCP servers."""
         if provider not in config.ACP_PROVIDERS:
             raise ValueError(f"{provider} is not an ACP provider")
-        self.db_path, self.provider = db_path, provider
+        self.db_path, self.provider, self.gateway_port = db_path, provider, gateway_port
         self.label = config.PROVIDER_NAMES[provider]
         self._lock = threading.RLock()
         self._ended = threading.Condition(self._lock)
@@ -555,6 +619,9 @@ class AcpAgent:
         self._cancelling: set[str] = set()
         # Sessions in a late turn (LATE_QUIET_SECONDS).
         self._late: dict[str, LateTurn] = {}
+        # Per Antigravity session left on "default", the model Antigravity said it chose at the last start or load,
+        # which its turns' use counts under: Antigravity's answer to a prompt names no model.
+        self._current_model: dict[str, str] = {}
         # Held while an update or permission request is handled and while a turn ends, so an update arriving as a turn
         # ends is either part of that turn or starts the next one. Taken before _lock, never while holding it.
         self._turn_lock = threading.RLock()
@@ -717,6 +784,14 @@ class AcpAgent:
                 self._connections[key] = connection
             return connection
 
+    def _mcp_servers(self, connection: Connection) -> list[dict[str, Any]]:
+        """The MCP servers a session starts or loads with: the connector gateway (gateway_agents) when it is on for
+        agents, this provider is one it serves, and this agent says it reaches MCP servers over HTTP, else none."""
+        if (self.gateway_port is None or self.provider not in gateway_agents.AGENTS
+                or not (connection.capabilities.get("mcpCapabilities") or {}).get("http")):
+            return []
+        return gateway_agents.mcp_servers(self.db_path.parent / "connectors", self.gateway_port)
+
     def _sign_in(self, connection: Connection) -> None:
         """Grok Build refuses `session/new` and `session/load` until the client picks its sign-in with `authenticate`,
         which then uses the sign-in its own CLI stored. Antigravity needs no such step."""
@@ -739,7 +814,7 @@ class AcpAgent:
         if model not in offered:
             raise AcpError(f"{self.label} offers no model {model}; pick one of {', '.join(offered)}")
         connection = self._connection(model, cwd)
-        result = connection.request("session/new", {"cwd": str(cwd), "mcpServers": []})
+        result = connection.request("session/new", {"cwd": str(cwd), "mcpServers": self._mcp_servers(connection)})
         session_id = result.get("sessionId")
         if not isinstance(session_id, str) or not session_id:
             raise AcpError(f"{self.label} started a session without an id; no prompt was sent")
@@ -791,6 +866,12 @@ class AcpAgent:
                 db.kv_set(conn, db.models_key(self.provider), [list(each) for each in models])
             finally:
                 conn.close()
+        current = current_model(result) if model == "default" else None
+        with self._lock:
+            if current is None:
+                self._current_model.pop(session_id, None)
+            else:
+                self._current_model[session_id] = current
         if model == "default":
             return
         if not saved and models is not None and model not in [each for each, _ in models]:
@@ -828,7 +909,8 @@ class AcpAgent:
         with self._lock:
             self._loading.add(session_id)
         try:
-            result = connection.request("session/load", {"sessionId": session_id, "cwd": row["cwd"], "mcpServers": []})
+            result = connection.request("session/load", {"sessionId": session_id, "cwd": row["cwd"],
+                                                         "mcpServers": self._mcp_servers(connection)})
             self._choose_model(connection, session_id, row["model"], result, saved=True)
             self._choose_mode(connection, session_id, result)
         except AcpError as exc:
@@ -856,19 +938,23 @@ class AcpAgent:
             self._reply[session_id], self._unsaid[session_id] = [], []
             self._prompts[session_id] = prompt_turn = object()
         said = instruction(text, at, False)
-        if said is not None:
-            self._add_part(session_id, {**said, "kind": "instruction"})
         prompt = (text + CONTROL_PLANE + " Use the cockpit CLI to update items and put steps when you need the user."
                   " Run cockpit --help and cockpit send --help for its contract. Your session UUID is " + session_id + ".")
         try:
+            if said is not None:
+                self._add_part(session_id, {**said, "kind": "instruction"})
             self._save(session_id, state="working")
             connection.send("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]},
                             lambda answer: self._prompt_answered(session_id, prompt_turn, answer))
         except Exception as exc:
-            with self._lock:
-                self._active.pop(session_id, None)
-                self._prompts.pop(session_id, None)
-            self._save(session_id, state="failed", detail=str(exc))
+            with self._turn_lock, self._ended:
+                if self._prompts.get(session_id) is prompt_turn:
+                    try:
+                        self._save(session_id, state="failed", detail=str(exc))
+                    finally:
+                        self._active.pop(session_id)
+                        self._prompts.pop(session_id)
+                        self._ended.notify_all()
             raise
 
     def _flush(self, session_id: str) -> None:
@@ -909,11 +995,14 @@ class AcpAgent:
             error = answer["error"]
             self._save(session_id, state="failed", detail=_refusal(self.label, error)[:12000])
         else:
-            from cockpit.questions import asks_in
+            from cockpit.questions import reply_question
 
             reason = (answer.get("result") or {}).get("stopReason")
             detail = last[-12000:] if last else (f"{self.label} stopped: {reason}" if reason != "end_turn" else "")
-            self._save(session_id, state="blocked" if asks_in(reply) else "done", detail=detail)
+            if question := reply_question(messages):
+                self._save(session_id, state="blocked", detail=question)
+            else:
+                self._save(session_id, state="done", detail=detail)
         if started is not None:
             conn = self._db()
             try:
@@ -941,7 +1030,8 @@ class AcpAgent:
 
     def _count_use(self, session_id: str, answer: dict[str, Any]) -> None:
         """Keep the tokens the prompt's answer reports for the Usage page (acp_usage.py), on the model it names, else
-        the session's model option. A failed count is logged and never fails the turn."""
+        the model Antigravity said it chose for a session left on "default", else the session's model option. A failed
+        count is logged and never fails the turn."""
         counted = acp_usage.tokens_of(answer.get("result") or {}) if isinstance(answer.get("result"), dict) else None
         if counted is None:
             return
@@ -949,6 +1039,8 @@ class AcpAgent:
         try:
             conn = self._db()
             try:
+                with self._lock:
+                    model = model or self._current_model.get(session_id)
                 if model is None:
                     found = conn.execute("SELECT model FROM acp_sessions WHERE session_id = ?", (session_id,)).fetchone()
                     model = found["model"] if found else "default"

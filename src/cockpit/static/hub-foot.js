@@ -81,7 +81,7 @@ function hubCard(hub) {
     const who = `${HUB_PROVIDERS[account.provider] || account.provider} ${hubShortName(account)}`;
     if (account.state === "cooling") notes.push(account.state_until ? `${who} rests until ${clock(account.state_until)}.` : `${who} is resting.`);
     else if (account.state === "disabled") notes.push(`${who} is turned off on the hub.`);
-    else if (account.state === "signed_out") notes.push(`${who} is signed out. Sign it in from Inbox.`);
+    else if (account.state === "signed_out") notes.push(account.provider in hub.sign_in ? `${who} is signed out. Sign it in from Inbox.` : `${who} is signed out.`);
     else if (HUB_FOOT.some((fam) => fam.provider === account.provider && !hubKnown(fam.week(account)))) {
       notes.push(`${who} has no figure until its next request.`);
     }
@@ -281,7 +281,7 @@ function noticeHubSignIn(state) {
       fill("usage", hubCaps(state.hub, state.usage.gemini, state.usage.machine));
       return true;
     },
-    notice: noticeHubSignIn,
+    notice: (state) => { before.notice?.(state); noticeHubSignIn(state); },
     warnings: (state) => [...(before.warnings?.(state) || []), ...hubWarnings(state.hub)],
     signInWaitsOn: (state, key) => Boolean(state.hub && Object.keys(HUB_PROVIDERS).some(
       (provider) => key === hubSignInKey(provider) && state.hub.sign_in[provider] && state.hub.sign_in[provider].waiting)),

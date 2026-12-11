@@ -10,21 +10,21 @@ const source = fs.readFileSync(path.join(folder, "app.js"), "utf8");
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 function historyWorld() {
-  let now = 100000, redraws = 0;
+  let now = 100000, redraws = 0, shown = true;
   const requests = [];
   const context = vm.createContext({
     ui: { histories: new Map() }, HISTORY_STALE_MS: 15000,
     Date: { now: () => now }, console: { error: () => {} },
     safeRender: () => { redraws++; },
     api: (method, url) => new Promise((resolve, reject) => requests.push({ method, url, resolve, reject })),
-    document: { querySelectorAll: () => [{ dataset: { item: "1" } }] },
+    document: { querySelectorAll: () => [{ dataset: { item: "1" }, checkVisibility: () => shown }] },
   });
   const from = source.indexOf("function historyVersion("), to = source.indexOf("// A moment in a tooltip:", from);
   assert.ok(from >= 0 && to > from);
   vm.runInContext(source.slice(from, to), context);
   context.state = { items: [{ id: 1, updated_at: "v1" }], queue: [], ready_next: [], snoozed: [], with_agents: [], messages: [] };
   return { context, requests, run: (code) => vm.runInContext(code, context),
-    advance: (ms) => { now += ms; }, redraws: () => redraws };
+    advance: (ms) => { now += ms; }, redraws: () => redraws, show: (value) => { shown = value; } };
 }
 
 async function main() {
@@ -54,7 +54,19 @@ async function main() {
   w.requests[3].resolve({ entries: [], now: "fourth" });
   await tick();
   assert.equal(w.redraws(), 1, "an unchanged history must keep the card steady");
-  console.log("PASS Upcoming histories stay cached, refresh when opened or changed, and shown histories retain transcript checks");
+  // Next up's history under a conversation or Settings: ten minutes of the page's 5-second checks.
+  w.show(false);
+  for (let i = 0; i < 120; i++) {
+    w.advance(5000);
+    w.run("refreshShownHistories()");
+    for (const request of w.requests.slice(4)) request.resolve({ entries: [], now: "fourth" });
+    await tick();
+  }
+  assert.equal(w.requests.length, 4, `a history out of view must not refetch, fetched ${w.requests.length - 4} times in ten minutes`);
+  w.show(true);
+  w.run("refreshShownHistories()");
+  assert.equal(w.requests.length, 5, "an old history refetches at the first check once it shows again");
+  console.log("PASS Upcoming histories stay cached, refresh when opened or changed, shown histories retain transcript checks, and hidden ones wait until shown");
 
   const failed = historyWorld();
   failed.run("warmHistory(1, state)");

@@ -20,8 +20,8 @@ explicit refreshes keep one immediate follow-up, and an old prefetched history r
   when `PLAYWRIGHT_MODULE` is set.
 
 The other checks run by hand from the checkout, one at a time: `node tests/browser/<name>.cjs`. Each needs
-Node 18 or later, Playwright and Chromium (the setup is under Keyboard navigation; every check reads
-`PLAYWRIGHT_MODULE` and `BROWSER_EXECUTABLE`).
+Node 20 or later, Playwright and Chromium (the setup is under Keyboard navigation; every check loads Playwright
+through `playwright.cjs`, and every check except `state_sync.cjs` reads `BROWSER_EXECUTABLE`).
 
 - `icon_warming.cjs`, `local_login.cjs`, `reviewed_fixes.cjs`, `usage_tables.cjs` and `usage_day_tip.cjs` start no
   server and need nothing more.
@@ -94,7 +94,7 @@ IME-safe sending, and dark/light/mobile layout without CSP violations or page er
 Use the Playwright setup below, then run:
 
 ```bash
-PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/vim_editor.cjs
+node tests/browser/vim_editor.cjs
 ```
 
 `BROWSER_EXECUTABLE` also works here. The checked-in editor bundle is ready to test; after
@@ -106,6 +106,12 @@ editing its source, run `npm ci && npm run build` in `frontend/` first.
 Delete retries and 404 responses, Run/Allow ordering with Take back, and retrying a failed closed-work search.
 It runs without a server or account files: `node tests/browser/reviewed_defects_state.cjs`. An optional static
 source directory argument runs the same checks against an earlier copy of the JavaScript.
+
+`draft_twin_boxes_state.cjs` checks that a task's two reply boxes, in Next up and in Search, show the same draft
+while one is typed in: `node tests/browser/draft_twin_boxes_state.cjs`.
+
+`page_sharing_state.cjs` checks that two quick Add or Remove changes in a page's Share menu both keep their
+effect: `node tests/browser/page_sharing_state.cjs`.
 
 `page_review.cjs` uses the isolated keyboard fixture for these behavior cases:
 
@@ -120,7 +126,7 @@ source directory argument runs the same checks against an earlier copy of the Ja
 - P9: overlapping briefing loads preserve the latest article and navigation.
 
 ```bash
-PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node tests/browser/page_review.cjs
+node tests/browser/page_review.cjs
 node tests/browser/page_review_state.cjs
 ```
 
@@ -136,12 +142,14 @@ not copy live data or send messages to real agents. It checks command search, pa
 J/K and arrow navigation, opening/replying to rows, focus restoration, typing and IME guards,
 modal isolation, invalid chords and navigation from every page.
 
-It needs this checkout's test virtualenv and Playwright. For example:
+It needs this checkout's test virtualenv and Playwright. `scripts/install-playwright.sh` installs the Playwright
+version pinned in `shared-playwright/package-lock.json`, with its Chromium, once per machine in
+`~/.local/share/cockpit-playwright`, where `playwright.cjs` loads it for every check. Set `PLAYWRIGHT_MODULE` to
+load another Playwright instead.
 
 ```bash
-npm install --prefix /tmp/cockpit-browser-tests playwright
-/tmp/cockpit-browser-tests/node_modules/.bin/playwright install chromium
-PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/keyboard.cjs
+scripts/install-playwright.sh
+node tests/browser/keyboard.cjs
 ```
 
 Set `BROWSER_EXECUTABLE` to use an existing Chromium-compatible browser instead of downloading
@@ -151,9 +159,9 @@ diagnostics and the path of a screenshot.
 ## State synchronization and performance
 
 `state_sync.cjs` checks incremental state reads, missing-checkpoint recovery,
-isolation from local edits, and enabling Vim while its bundle loads or browser
+isolation from local edits, that a slow read dates its saved board by when it was sent, and enabling Vim while its bundle loads or browser
 storage is blocked. `render_work_state.cjs` checks folded row construction,
-usage redraw counts and clock updates without a browser. `performance.cjs`
+usage redraw counts, clock updates and when a card's quote of the latest message goes, without a browser. `performance.cjs`
 compares this checkout with a supplied baseline on the same synthetic board:
 `node tests/browser/performance.cjs BASELINE_CHECKOUT OUTPUT_JSON`. It alternates
 five cold loads per version and records compressed bytes, redraws and polls.
@@ -186,10 +194,9 @@ about 2000 ms whatever the load.
 ### What it needs
 
 - The checkout's virtualenv (`uv sync --extra test`), which `serve_slow.py` runs in as `.venv/bin/python`.
-- Node 18 or later, for `fetch`.
+- Node 20 or later, which the pinned Playwright needs.
 - Playwright and Chromium installed as described under Keyboard navigation. Every check
-  uses `PLAYWRIGHT_MODULE` (default `playwright`) and `BROWSER_EXECUTABLE` (default
-  Playwright's downloaded browser).
+  uses `BROWSER_EXECUTABLE` when it is set, and Playwright's downloaded browser otherwise.
 - The harness builds a temporary database, settings, account records and rate limits
   from synthetic fixtures. Transcripts come only from the temporary work folder.
   `FakeRunner` handles delivery; the sessions on the page are fakes.
@@ -509,6 +516,54 @@ node tests/browser/installed_app.cjs
 It prints one line per check, keeps its screenshots in a temporary folder it names, and exits 0 when all passed.
 The run is headless, so it cannot check the system's own install prompt or a Google sign-in inside the window.
 
+## A device storage that never opens
+
+A browser can leave the open of the page's storage on the device unanswered for a whole visit: no success, no
+error. Every press on the page then waits for it and never reaches Cockpit.
+
+`offline_hung_storage_state.cjs` runs `offline.js` with simulated browser state and a registered part
+(`node tests/browser/offline_hung_storage_state.cjs`):
+
+- with the open unanswered, a save of anything outside the part, such as a step's action, is told at once to go to
+  Cockpit, while the part's own edit and read wait for the storage;
+- once the start-up deadline of ten seconds passes, the store stops with one logged error, and the waiting edit and
+  read go to Cockpit;
+- a storage that opens after the deadline is closed again, and nothing is read from it;
+- a storage that opens in time starts as before, and logs nothing when the deadline time comes.
+
+`offline_hung_storage.cjs` checks the step's action on the main page in Chromium, against `serve_keyboard.py`
+(needing the same things as above). It calls Cockpit's Done route through `api()`, the page's save call that asks
+the device store first. With the open unanswered, Done reaches Cockpit within five seconds, the board shows while
+the store still waits, and the store stops at its deadline with one logged error. With a storage that answers, Done
+reaches Cockpit, the store runs and the page logs nothing. The part's own edits and reads are checked only by the
+simulated run above.
+
+```
+node tests/browser/offline_hung_storage.cjs
+```
+
+It prints one PASS line and exits 0. A run takes about half a minute.
+
+## A press stuck before its request goes
+
+`press_stuck_before_send.cjs` checks, on the main page in Chromium against `serve_keyboard.py` (needing the same
+things as above), presses the page holds up before their request goes. A step's Done waits for a device store that
+never answers, and a typed message waits behind it in the page's queue of finishes, as one sent after Task done
+does. At 1440 and at 390 px:
+
+- leaving or reloading the page asks first from the moment of the presses;
+- 15 s after them, and not before, the page says "2 waiting to send", on a phone in the item screen's top bar;
+- each is logged once, with its path and the browser, however long it stays stuck;
+- once the store answers, both reach Cockpit, and the note and the ask on leaving go.
+
+It saves `stuck-1440.png` and `stuck-390.png` (the phone's item screen, with its note in the top bar) in its work folder.
+
+```
+node tests/browser/press_stuck_before_send.cjs
+```
+
+It prints one PASS line and exits 0. A run takes about a minute.
+
 ## Timer presses: a press goes through a connection that is not back yet
 
 `timer_retry.cjs` checks the timer's play and pause on the main page at phone width, against
@@ -789,6 +844,25 @@ node tests/browser/take_back.cjs [screenshot folder]
 
 It prints one line per check and exits 0 when all passed. A run takes under a minute.
 
+`take_back_model.cjs` checks, at laptop and phone width against `serve_preview.py`, that a Take back of a reply
+that changed only the effort leaves the reply box naming the session's own model, one Cockpit no longer offers.
+It saves a screenshot per width in `SHOTS`, or its temporary work folder.
+
+```
+node tests/browser/take_back_model.cjs
+```
+
+## Session dots while offline
+
+`offline_dot_words.cjs` checks, at laptop and phone width against `serve_preview.py`, that the dot in a Search
+row's reply box and the dot on a session in the Ctrl+K list say "last seen working at HH:MM" while the browser is
+offline (UI-93), and "working" once Cockpit answers again. It saves a screenshot per width in `SHOTS`, or its
+temporary work folder.
+
+```
+node tests/browser/offline_dot_words.cjs
+```
+
 ## Play on a snoozed step
 
 `snooze_play.cjs` checks play on a snoozed step, at laptop and phone width, against `serve_preview.py`:
@@ -825,11 +899,12 @@ It prints one line per check and exits 0 when all passed. A run takes about a mi
 puts four steps, each on a new item of its own (an item shows one card at a time). It presses Next up's ask
 without starting the timer, checks that J moves the highlight without holding a step and that O opens a row
 and holds it, and types in the second step's reply box, then puts four urgent steps, each on an urgent item
-of its own (SPEC NEXT-16). It checks that the touched steps keep
-their places on the server and on the page, that the untouched steps give way, that Next up shows the
-accent Resorted key whose tooltip names an urgent item, that nothing on Next up runs past its edge at
-390 px, that a press on Resorted brings the urgent step to Next up while the pressed step stays in the
-queue, and that an opened row shows Resorted too and its press takes the waiting urgent step. It saves `resorted-light.png`, `resorted-dark.png` and
+of its own (SPEC NEXT-16). It checks that the answered step, the one the user is on, keeps its place
+on the server and stays Next up, that the pressed step the user left gives way along with the untouched
+steps, that Next up shows the accent Resorted key whose tooltip names an urgent item, that nothing on
+Next up runs past its edge at 390 px, that a press on Resorted brings the urgent step to Next up while the
+answered step stays in the queue for its unsent reply, and that the answered step's opened row shows
+Resorted too and its press takes the waiting urgent step. It saves `resorted-light.png`, `resorted-dark.png` and
 `resorted-phone.png` in its work folder and prints the folder.
 
 ```bash
@@ -918,7 +993,7 @@ laptop and phone width, on the keyboard fixture's isolated database:
 - nothing is wider than the window, and the page logs no error.
 
 ```bash
-PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/settled_card.cjs
+node tests/browser/settled_card.cjs
 ```
 
 ## Cards that went within a minute
@@ -933,7 +1008,7 @@ on the keyboard fixture's isolated database:
 - the page logs no error.
 
 ```bash
-PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/flashes.cjs
+node tests/browser/flashes.cjs
 ```
 
 `flash_hand_off.cjs` checks that a step the user's own send took off the page is not reported, though Cockpit has
@@ -946,7 +1021,7 @@ synthetic database:
 - the page logs no error.
 
 ```bash
-PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/flash_hand_off.cjs
+node tests/browser/flash_hand_off.cjs
 ```
 
 ## Blocked calls the session got past
@@ -961,7 +1036,7 @@ on the keyboard fixture's isolated database:
 - nothing is wider than the window, and the page logs no error.
 
 ```bash
-PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/moved_past.cjs
+node tests/browser/moved_past.cjs
 ```
 
 It prints one line per width and the folder of its screenshots, and exits 0 when all passed.
@@ -979,7 +1054,7 @@ in light and dark:
 - nothing is wider than the window, and the page logs no error.
 
 ```bash
-PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/command_parts.cjs
+node tests/browser/command_parts.cjs
 ```
 
 It prints one line per width and look, and the folder of its screenshots, and exits 0 when all passed.
@@ -994,7 +1069,7 @@ and dark:
 - nothing is wider than the window, and the page logs no error.
 
 ```bash
-PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/allow_final.cjs
+node tests/browser/allow_final.cjs
 ```
 
 It prints one line per width and look and the folder of its screenshots, and exits 0 when all passed.
@@ -1095,3 +1170,110 @@ node tests/browser/skill_references.cjs
 ```
 
 It prints one line per check and saves a screenshot of the reference page at each width in its work folder.
+
+## Flashcards between the steps
+
+`flashcards.cjs` (SPEC FLASH) starts `serve_flashcards.py`, the keyboard fixture with the flashcards part reading a
+cards repo of three made-up cards it makes in its work folder: two new cards and one confirmed card. It checks that the
+most overdue new card shows in Next up marked new, that the confirmed card's confirmation is recorded as its first
+review, that Inbox lists the card as its own picked row named Flashcard, with the due count in Inbox's heading
+and the next due card as a lighter row after the pace's 3 steps, and that the row brings the card back ahead of a step
+the user opened. It checks that picking the lower card row shows the best card with that row picked and leaves both
+rows in place, that a redraw keeps the focus on that row, that Forward after Back picks it again, that Back from the
+upper row picks the lower one again, and that opening a
+step or a warning puts the picked card back, so it stays away once the step leaves the card, and that after a rating a card row brings the board's first card to Next up, that Back then leaves it
+and Forward brings it back. It checks that Space shows the back with each rating's interval and Good focused, and that C opens the box to ask for a
+change. It checks that D drops the card in its file and Undo in the toast brings it back ahead of a step opened meanwhile, also while an older board without the card is still on its way, that More and Fewer move the
+pace and Cockpit keeps it, that the card's ⋯ offers Snooze with a step's times, Snooze all cards and Drop card, that Z
+snoozes the card into Waiting, whose row brings it back, that the toast's Undo of a snooze at a fixed time names no
+typed snooze's read, so it never ends a newer snooze another tab typed, and that snoozing all cards hides the card and its Inbox row and
+lists All flashcards in Waiting. On a phone it checks the ⋯ opens as a sheet that fits the screen with 44 px entries, the page does
+not scroll sideways, the card's buttons are 44 px tall and the list of items holds the card's row. For the typed answer
+(SPEC FLASH-18) it checks that an empty answer box shows under the question with W beside it and adds nothing to the back,
+that an answer typed before a snooze is back after Undo, that the box uses 16 px type on a phone, that W puts the cursor
+in the box, that Shift+Enter makes a new line and the box grows, that a new board while typing leaves the box alone and
+redraws the card once Escape leaves it, with the text kept, that Enter shows the answer below "You wrote" with Good
+focused, that the rating saves the typed answer (read back through `/api/flashcards/answers`) and that a rating with the
+box left empty sends no answer. For the step-like features (SPEC FLASH-16) it checks that the ⋯ also
+offers the card's deck and its tags, that snoozing a tag keeps the cards under it out and the others in until Undo, that
+Other time… asks for the time in words under the card's front, snoozes the card while Cockpit reads them with Reading in
+Waiting, then says until when, that words Cockpit can't read say why, in a notice with Other time… and on the card itself, and that E rates Good, X drops
+and R opens Ask for a change.
+Then L and 3 confirm the card in its file, leave Next up
+to the first step and wait for 3 finished steps before the next card, whose Inbox row brings a card up at once, and the page raises no errors. It saves
+`flashcard-front.png`, `flashcard-back.png`, `flashcard-back-dark.png`, `flashcard-ask.png`, `flashcard-menu.png`,
+`flashcard-menu-dark.png`, `flashcard-waiting.png`, `flashcard-waiting-dark.png`, `flashcard-page.png`, `flashcard-inbox.png`,
+`flashcard-inbox-dark.png`, the typed answer's `flashcard-answer.png` (typed, before the answer shows),
+`flashcard-answer-back.png` and `flashcard-answer-back-dark.png`, `flashcard-menu-tag.png`, `flashcard-other-time.png`,
+`flashcard-reading.png`, `flashcard-unread.png`, `flashcard-unread-card.png`, and the phone's `flashcard-menu-tag-phone.png`,
+`flashcard-other-time-phone.png`, `flashcard-reading-phone.png`, `flashcard-unread-phone.png`, `flashcard-front-phone.png`,
+`flashcard-menu-phone.png`, `flashcard-back-phone.png`, `flashcard-inbox-phone.png`, `flashcard-answer-phone.png` and
+`flashcard-answer-back-phone.png` in its work folder.
+
+```bash
+node tests/browser/flashcards.cjs
+```
+
+`flashcards_order_state.cjs` (SPEC FLASH-17) runs without a browser. It loads `comesNow` and `inboxCards` from
+`flashcards.js` and checks that a card comes once the pace's steps are done, a short-term card too, that
+after a rating made on the page the count starts again unless cards come back to back, and that each step still saving
+on the page counts toward the pace. It checks that a Send still saving leaves the card rows after the same steps, that the rows keep their keys when
+the board reorders its cards, that the row behind a card that leaves moves up, and that each row is named Flashcard.
+It checks that a newly due card takes the row of a card that left, keeping every row's key, and that a card rated here
+takes its row along, with the next card on a new row at the end. It checks that a card that comes due while
+the user is on the first step gets its row right below that step, while a row above the step when the user took it stays
+above, that picking a card row moves no row, and that once the picked card is rated, the next card mid-session waits for
+the pace. It checks that a card rated Again that comes due while another card
+shows leaves the card on screen on the first row, with the card that came due on the next row, and that a card picked
+from a lower row keeps that row.
+
+```bash
+node tests/browser/flashcards_order_state.cjs
+```
+
+`flashcards_more.cjs` (SPEC FLASH-26) starts `serve_flashcards.py` with `more`, a Spanish deck of twelve new cards with one
+new card a day, and rates the first at 390 px (dark). It checks that the next card asks "Today's 1 new card is done"
+with 5 more, 10 more, All 11 and Enough for today, at 390 px and again at 1280 px (light), and that neither page scrolls
+sideways or raises errors. At 1280 px it then checks that D, Drop's key, leaves the question, that X hides it and the toast's Undo brings it back, and
+that 5 more shows the next card at once and lets six new cards through today. It runs the phone first because X lets
+the fixture's step start in Next up, and a started step keeps Next up on a page opened after it. It saves
+`flashcard-more-390.png` and `flashcard-more-1280.png`.
+
+```bash
+node tests/browser/flashcards_more.cjs
+```
+
+`flashcard_selected_rate.cjs` (SPEC FLASH-20) starts `serve_flashcards.py` with `more` and sets cards back
+to back. At 1280 px it reveals the day's new card, selects its question and clicks Again. It checks that the card leaves
+Next up at once for the question about more new cards, that the press cleared the selection, and that the page logs no
+error. Before the fix the browser kept the selection through the click and Cockpit held the redraw until it ended, so
+the rated card stayed. It saves `flashcard-selected-rate.png`.
+
+```bash
+node tests/browser/flashcard_selected_rate.cjs
+```
+
+`flashcard_reload.cjs` (SPEC FLASH-8, UI-91) starts `serve_flashcards.py` at 1434 px with the most overdue card in
+Next up, and reloads the page as Reload does, with Cockpit's state 2 s late and a script after app.js 1 s late, so the
+saved copy draws before the page finished loading. It checks that the copy drew that early, that Next up shows the card
+from its first drawing on with no step before it, and that the page logs no error. Before the fix the flashcard
+scheduler was taken only once the page finished loading, so the copy drew the queue's first step and the card
+replaced it a moment later.
+
+```bash
+node tests/browser/flashcard_reload.cjs
+```
+
+`cards.cjs` (SPEC FLASH-22 to FLASH-27) starts `serve_flashcards.py`, adds two made-up Spanish cards and one Italian
+card to its cards repo, and opens the Cards page at 1280 px. It checks that the decks show by name and that only the
+first deck starts open. Less often on the Spanish deck shows on at once, Cockpit keeps it, the note beside the deck
+offers Undo, and a tag in that deck says it comes less often with Spanish; Undo sets Spanish back. Less often on a tag
+marks its chip, and its Undo sets it back. Snoozing the Spanish
+deck and a picked tag holds their cards until Undo. In a card's ⋯, Pause and its Undo, Drop, Show 1 dropped and Bring
+back write the card's file. A refused change shows Couldn't save beside the card with Try again, which then saves it.
+Search opens the deck with the match and marks the words. The page raises no errors, and at 390 px (dark) it does not
+scroll sideways. It saves `cards-desktop.png`, `cards-less.png` and `cards-phone.png`, and copies them to `SHOTS` when set.
+
+```bash
+node tests/browser/cards.cjs
+```

@@ -1,0 +1,107 @@
+/* The user's flashcards in Next up (flashcards.js): an index card, the question above a fold and the answer below it. */
+@font-face { font-family: "Source Serif 4"; src: url("/static/fonts/source-serif-4-latin-wght-normal.woff2") format("woff2"); font-weight: 200 900; font-style: normal; font-display: swap; }
+@font-face { font-family: "Source Serif 4"; src: url("/static/fonts/source-serif-4-latin-wght-italic.woff2") format("woff2"); font-weight: 200 900; font-style: italic; font-display: swap; }
+
+.fc { --card-serif: "Source Serif 4", Georgia, serif; font-family: var(--sans); color: var(--text); }
+.fc .fc-front, .fc .fc-back, .fc .fc-why { font-family: var(--card-serif); }
+.fc .fc-front > :first-child, .fc .fc-back > :first-child, .fc .fc-why > :first-child { margin-top: 0; }
+.fc .fc-front > :last-child, .fc .fc-back > :last-child, .fc .fc-why > :last-child { margin-bottom: 0; }
+.fc .fc-back { font-size: 18px; line-height: 28px; }
+.fc .fc-why { font-size: 15.5px; line-height: 25px; color: var(--text-2); margin-top: 10px; }
+.fc .fc-back p, .fc .fc-why p { margin: 0 0 10px; }
+.fc code { font-size: .9em; }
+.fc sup { line-height: 0; font-size: .68em; }
+.fc kbd { font: 500 11px/16px var(--sans); padding: 0 5px; border-radius: var(--radius-xs); background: color-mix(in oklab, currentColor 14%, transparent); }
+
+.fc-meta { display: flex; align-items: center; gap: 8px; padding: 0 4px; font-size: var(--fs-meta); line-height: 24px; color: var(--text-3); }
+.fc-meta .deck { color: var(--text-2); font-weight: 550; }
+.fc-mark { width: 16px; height: 16px; color: var(--text-3); flex: none; }
+.fc .grow { flex: 1; }
+
+/* The flashcards' rows among Inbox's steps (sidebar.js flashcardRow): the card Next up shows or would show next in the
+   accent, the later ones lighter, as they come once the list moves. */
+.sidebar-list li.flashcard .sidebar-lead .fc-mark { color: var(--accent); }
+.sidebar-list li.flashcard.later .side-row { color: var(--text-2); }
+.sidebar-list li.flashcard.later .sidebar-lead .fc-mark { color: color-mix(in oklab, var(--accent), transparent 35%); }
+body:not(.viewing-settings) .sidebar-list li.flashcard.sel .sidebar-lead .fc-mark { color: var(--picked-accent); }
+.sidebar-group .group-cards { margin-left: -4px; }
+
+.fcA { max-width: 640px; margin: 0 auto; padding-top: 28px; display: grid; gap: 16px; }
+.fcA .sheet { position: relative; background: var(--surface); border-radius: var(--radius-lg); box-shadow: var(--shadow-next); padding: 44px 48px 36px; min-height: 300px; box-sizing: border-box; }
+.fcA .sheet::before { content: ""; position: absolute; left: 0; right: 0; top: 20px; border-top: 1.5px solid var(--accent-line); }
+.fcA .fc-front { font-size: 30px; line-height: 39px; font-weight: 500; letter-spacing: -.01em; text-align: center; margin: 18px 0 8px; text-wrap: balance; }
+.fcA .fold { margin: 30px -48px 26px; border-top: 1px dashed var(--line-strong); }
+/* The new card's tag sits on the card's top line, masking it, and is the Looks good toggle (flashcards.js `newTag`). */
+.fc-newtag { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border: 0; border-radius: var(--radius-sm); background: var(--surface); color: var(--accent-text); font: 600 var(--fs-meta)/24px var(--sans); white-space: nowrap; cursor: pointer; transition: background-color .1s, box-shadow .1s; }
+.fc-newtag::after { content: ""; position: absolute; inset: -4px 0; }
+.fc-newtag .icon { width: 15px; height: 15px; flex: none; }
+.fc-newtag kbd { color: var(--text-3); }
+.fc-newtag:hover { background: color-mix(in oklab, var(--accent-bg), var(--surface) 40%); }
+.fc-newtag.on, .fc-newtag.on:hover { background: var(--accent-bg); box-shadow: 0 0 0 1px var(--accent-line); }
+
+.fc-show { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; min-height: 44px; border: 0; border-radius: var(--radius); background: var(--accent); color: var(--on-accent); box-shadow: 0 0 0 1px var(--key-accent-edge); font: 600 var(--fs-body)/20px var(--sans); cursor: pointer; }
+.fc-rate { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.fc-rate button { display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 7px 8px 6px; min-height: 44px; border: 0; border-radius: var(--radius); background: var(--key); box-shadow: var(--shadow-button); color: var(--text); font: 550 var(--fs-body)/18px var(--sans); cursor: pointer; }
+.fc-rate button > span { display: inline-flex; align-items: center; gap: 6px; }
+.fc-rate button small { font: var(--readout); color: var(--text-3); }
+.fc-rate button.good { background: var(--accent); color: var(--on-accent); box-shadow: 0 0 0 1px var(--key-accent-edge); }
+.fc-rate button.good small { color: color-mix(in oklab, var(--on-accent) 80%, transparent); }
+.fc-show, .fc-rate button, .fc-acts button, .fc-settings button { transition: background-color .1s, box-shadow .1s, color .1s; }
+.fc-rate button:not(.good):hover { background: var(--hover); }
+
+.fc-acts { display: flex; align-items: center; gap: 8px; }
+.fc-acts button { display: inline-flex; align-items: center; gap: 7px; min-height: 36px; padding: 0 12px; border: 0; border-radius: var(--radius); background: none; color: var(--text-2); font: 550 var(--fs-body)/20px var(--sans); cursor: pointer; white-space: nowrap; }
+.fc-acts button:hover { background: var(--hover); }
+.fc-acts .icon { width: 16px; height: 16px; flex: none; }
+
+.fc-ask { display: grid; gap: 6px; }
+.fc-ask textarea, .fc-answer textarea { width: 100%; box-sizing: border-box; min-height: 76px; resize: vertical; padding: 10px 12px; border: 0; border-radius: var(--radius); background: var(--surface); box-shadow: inset 0 0 0 1px var(--field-focus); font: 400 15px/22px var(--sans); color: var(--text); }
+/* The answer typed before the answer shows (SPEC FLASH-18): one line that grows with its text (flashcards.js `fit`). */
+.fc-answer { position: relative; margin-top: 28px; }
+.fc-answer textarea { display: block; min-height: 0; resize: none; overflow: hidden; padding-right: 40px; box-shadow: inset 0 0 0 1px var(--field-line); }
+.fc-answer kbd { position: absolute; top: 13px; right: 12px; color: var(--text-3); pointer-events: none; }
+.fc-answer textarea:focus + kbd, .fc-answer textarea:not(:placeholder-shown) + kbd { display: none; }
+.fc-yours { margin-top: 26px; font: 400 16px/24px var(--sans); }
+.fc-yours span { display: block; font-size: var(--fs-meta); line-height: 20px; color: var(--text-3); }
+.fc-yours p { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.fc-ask .hint { display: flex; align-items: center; gap: 8px; font-size: var(--fs-meta); line-height: 24px; color: var(--text-3); }
+
+.fc-settings { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; font-size: var(--fs-meta); line-height: 24px; color: var(--text-3); }
+.fc-settings button, .fc-ask .hint button { display: inline-flex; align-items: center; gap: 4px; border: 0; background: none; color: var(--text-2); font: 500 var(--fs-meta)/24px var(--sans); padding: 0 8px; border-radius: var(--radius-sm); cursor: pointer; }
+.fc-settings button:hover:not(:disabled), .fc-ask .hint button:hover { background: var(--hover); }
+.fc-settings button:disabled { color: var(--text-4); cursor: default; }
+/* The card's ⋯ ends its meta line as a step's ends its head; the list reads in body type, not the line's small grey. */
+.fc-menu > .menu-list { font: var(--fs-body)/1.5 var(--sans); color: var(--text); }
+.fc .menu-key { font: inherit; padding: 0 4px; background: none; }
+
+@media (max-width: 599px) {
+  .fcA { padding-top: 4px; }
+  .fcA .sheet { padding: 28px 20px 24px; min-height: 0; }
+  .fcA .sheet::before { top: 14px; }
+  .fcA .fc-front { font-size: 25px; line-height: 33px; margin: 10px 0 4px; }
+  .fcA .fold { margin: 22px -20px 20px; }
+  .fc-newtag { top: 2px; }
+  .fc-newtag::after { inset: -10px 0; }
+  /* Starts below the tag's widened tap area (::after), so the tag's hit box does not cover the note. */
+  .fc-newtag + .snooze-unread { margin-top: 8px; }
+  .fc-acts { gap: 0; }
+  .fc-acts button { min-height: 44px; padding: 0 10px; gap: 6px; }
+  .fc-acts button .icon { display: none; }
+  .fc-acts button:last-child { margin-right: -10px; }
+  .fc-ask textarea, .fc-answer textarea { font-size: 16px; }
+  .fc-answer { margin-top: 20px; }
+  .fc-answer textarea { min-height: 44px; }
+  .fc-yours { margin-top: 18px; }
+  .fc-settings button { min-height: 44px; }
+}
+@media (hover: none) { .fc kbd { display: none; } }
+@media (prefers-reduced-motion: reduce) { .fc * { transition: none !important; } }
+
+/* Today's new cards are done: how many more to take (SPEC FLASH-26). */
+.fc-more { text-align: center; }
+.fc-more-done { font-family: var(--card-serif); font-size: 24px; line-height: 32px; font-weight: 500; margin: 18px 0 4px; text-wrap: balance; }
+.fc-more-wait { color: var(--text-2); margin: 0 0 16px; }
+.fc-more-pick { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.fc-more-pick button { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 18px; border: 0; border-radius: var(--radius); background: var(--key); box-shadow: var(--shadow-button); color: var(--text); font: 550 var(--fs-body)/18px var(--sans); white-space: nowrap; cursor: pointer; transition: background-color .1s; }
+.fc-more-pick button:hover { background: var(--hover); }
+.fc-more-pick .quiet { background: none; box-shadow: none; color: var(--text-2); font-weight: 450; }

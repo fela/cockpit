@@ -14,7 +14,7 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from cockpit import cli, config, parts
+from cockpit import cli, config, flashcards_command, parts
 from cockpit.app import PART_SCRIPTS, PART_STYLES, STATIC_DIR, create_app, with_part_tags
 from cockpit.parts import Command, Context, Factory, Part, Tags
 from cockpit.views import read as read_view
@@ -153,7 +153,7 @@ def test_a_copy_without_the_private_package_has_no_parts(monkeypatch: pytest.Mon
     parts.create_tables(conn)
     assert conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] == 0
     conn.close()
-    assert parts.commands() == []
+    assert parts.commands() == [flashcards_command.COMMAND]
     assert parts.model_routes() == {}
     assert parts.standing() is None
     assert not parts.is_standing("standing-session")

@@ -5,8 +5,9 @@
 // - the headings' counts add up to Waiting's own count, which counts rows only;
 // - the keyboard's J skips the headings.
 // - a resting agent's row says on hover why it rests, and a rest the user chose sits under Snoozed by you
-//   with a clock.
-// Saves a screenshot of each in the work dir.
+//   with a clock;
+// - low-priority work with no next move leaves Waiting for the Later group below it, which counts it.
+// Saves a screenshot of Waiting, and of the sidebar with Waiting folded and Later open, at each width in the work dir.
 //
 // Starts serve_preview.py (this checkout's Cockpit on a synthetic database; README.md says what
 // it needs) and drives a headless Chromium. Prints one line per check and exits 1 when one failed.
@@ -20,10 +21,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const ORDER = ["stuck", "blocked", "person", "bot", "staging", "dev", "release", "resumes", "snoozed"];
@@ -71,6 +71,8 @@ async function main() {
     for (const [key, title, stage, sessions, waiting_on] of examples) {
       await call(info, AGENT, "PUT", "/api/items", { key: `note:waiting-${key}`, title, stage, sessions, waiting_on });
     }
+    await call(info, AGENT, "PUT", "/api/items", { key: "note:waiting-later", title: "Tidy old list colours", stage: "planning",
+      sessions: [], waiting_on: [], priority: "low" });
     const state = await fetch(`${info.origin}/api/state`, { headers: { cookie } }).then((response) => response.json());
     const waits = Object.fromEntries(state.items.map((item) => [String(item.id), item.wait]));
     const whys = Object.fromEntries(state.items.filter((item) => item.why).map((item) => [String(item.id), item.why]));
@@ -125,20 +127,43 @@ async function main() {
       const reminders = (seen.parts.find((part) => part.kind === "snoozed")?.rows || []).filter((row) => waits[row.item] === "snoozed");
       check(`${label}: ${reminders.length} reminders under Snoozed by you with a clock`,
         reminders.length > 0 && reminders.every((row) => row.clock), JSON.stringify(reminders));
+      const laterId = String(state.items.find((item) => item.title === "Tidy old list colours").id);
+      const inWaiting = seen.parts.some((part) => part.rows.some((row) => row.item === laterId));
+      const laterGroup = await page.evaluate((id) => {
+        const later = document.querySelector("#sidebar details.sidebar-group.later");
+        const waiting = document.querySelector("#sidebar details.sidebar-group.waiting");
+        if (!later) return null;
+        later.querySelector(":scope > summary").click();
+        return { after: Boolean(waiting.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING),
+          count: Number(later.querySelector(":scope > summary .group-count").textContent),
+          rows: [...later.querySelectorAll(":scope > .sidebar-list > li")].map((li) => li.dataset.item) };
+      }, laterId);
+      check(`${label}: low-priority work with no next move leaves Waiting for Later, below it`,
+        !inWaiting && laterGroup?.after && laterGroup.count === 1 && laterGroup.rows.includes(laterId), JSON.stringify(laterGroup));
       const counted = seen.parts.every((part) => part.count === part.rows.length);
       check(`${label}: each heading counts its rows`, counted, JSON.stringify(seen.parts.map((part) => [part.kind, part.count, part.rows.length])));
       const sum = seen.parts.reduce((total, part) => total + part.rows.length, 0);
       check(`${label}: Waiting's count is its rows (${seen.total})`, sum === seen.total, `${sum} rows, heading says ${seen.total}`);
       console.error(`    ${label}: ${seen.parts.map((part) => `${part.name} ${part.count}`).join(" | ")}`);
       // A poll can redraw the list while the shot is taken; try again on the new one.
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        try {
-          await group.screenshot({ path: path.join(work, `waiting-${width}-${scheme}.png`) });
-          break;
-        } catch (error) {
-          if (!/not attached/.test(error.message) || attempt === 2) throw error;
+      const shoot = async (locator, name) => {
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            await locator.screenshot({ path: path.join(work, `${name}-${width}-${scheme}.png`), animations: "disabled" });
+            return;
+          } catch (error) {
+            if (!/not attached/.test(error.message) || attempt === 2) throw error;
+          }
         }
-      }
+      };
+      await shoot(group, "waiting");
+      // The groups as they sit on screen, with Waiting folded so Later shows below it.
+      const foldWaiting = () => page.evaluate(() => document.querySelector("#sidebar details.sidebar-group.waiting > summary").click());
+      await foldWaiting();
+      await page.waitForTimeout(400);
+      await shoot(page.locator("#sidebar"), "groups");
+      await foldWaiting();
+      await page.waitForTimeout(400);
       if (width === 1280) {
         // J walks the rows; on the heading it would land on nothing. Walk the whole list and see no heading picked.
         await page.mouse.click(5, height - 5);

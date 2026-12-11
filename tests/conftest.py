@@ -20,6 +20,8 @@ from typing import Any
 
 import anyio.from_thread
 import pytest
+from fastapi import FastAPI
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from cockpit import accounts, auth, codex, config, db, delivery, github, parts, permissions, sessions, spend
@@ -101,7 +103,7 @@ class FakeCache:
         return self.sessions
 
     def snapshot(self, wait: bool) -> Listing:
-        return Listing(self.sessions, self.warnings, self.account_problems, frozenset())
+        return Listing(self.sessions, self.warnings, self.account_problems, frozenset(), db.now_iso())
 
     def invalidate(self) -> None:
         """Nothing to drop: tests set `sessions` directly."""
@@ -563,6 +565,14 @@ def shared_app_building() -> Generator[None]:
         yield
 
 
+def build_every_route(app: FastAPI) -> set[str]:
+    """Checks that FastAPI built every route of this app, as it does when the server starts, and returns their paths."""
+    routes = [route for route in app.routes if isinstance(route, APIRoute)]
+    for route in routes:
+        assert route.dependant.call is route.endpoint and callable(route.app)
+    return {route.path for route in routes}
+
+
 @pytest.fixture
 def world(tmp_path: Path, migrated_db: Path, spec_template: Path, app_parts) -> World:
     checkouts = tmp_path / "checkouts"
@@ -624,6 +634,7 @@ def world(tmp_path: Path, migrated_db: Path, spec_template: Path, app_parts) -> 
         short_id_to_uuid=lambda account, short_id: SESSION_B,
         pick=lambda: (config.ACCOUNTS[0], "the only account in use"),
         listed=cache.get,
+        checkouts_dir=checkouts,
     )
     spend_index = spend.SpendIndex(tmp_path / "projects")
     codex_index = codex.CodexIndex((tmp_path / "codex",))

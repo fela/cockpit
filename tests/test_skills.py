@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -288,6 +289,38 @@ def test_a_reference_that_links_out_of_the_references_folder_is_not_shown(world:
     assert world.client.get("/api/skills/cockpit/references/outside/SKILL.md").status_code == 404
 
 
+def test_a_reference_that_links_to_another_reference_is_not_shown(world: World, remote: Path, tmp_path: Path) -> None:
+    references = tmp_path / "skills-repo" / "skills" / "cockpit" / "references"
+    (references / "alias.md").symlink_to(references / "finishing.md")
+    files = [entry["file"] for entry in world.client.get("/api/skills/cockpit").json()["references"]]
+    assert "alias.md" not in files and "finishing.md" in files, files
+    assert world.client.get("/api/skills/cockpit/references/alias.md").status_code == 404
+
+
+def test_a_skill_whose_skill_file_is_a_link_is_not_listed(world: World, remote: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "secret.md"
+    outside.write_text("---\nname: secret\ndescription: Words from outside the checkout.\n---\n")
+    skill_md = tmp_path / "skills-repo" / "skills" / "example-skill" / "SKILL.md"
+    skill_md.unlink()
+    skill_md.symlink_to(outside)
+    assert [skill["name"] for skill in world.client.get("/api/skills").json()["skills"]] == ["cockpit"]
+
+
+def test_a_link_loop_the_pull_brought_stops_an_edit_as_a_conflict(world: World, remote: Path, tmp_path: Path) -> None:
+    other = clone(remote, tmp_path / "other")
+    loop = other / "skills" / "cockpit" / "references" / "finishing.md"
+    loop.unlink()
+    loop.symlink_to("finishing.md")
+    git(other, "add", str(loop))
+    git(other, "commit", "-qm", "finishing.md a loop")
+    git(other, "push", "-q", "origin", "skills")
+    edit = {"old": "# Finishing", "new": "# Finishing up"}
+    response = world.client.post("/api/skills/cockpit/references/finishing.md/part", json=edit, headers=world.user())
+    assert response.status_code == 409, response.json()
+    files = [entry["file"] for entry in world.client.get("/api/skills/cockpit").json()["references"]]
+    assert "finishing.md" not in files, files
+
+
 def test_a_references_folder_that_is_a_link_shows_no_references(world: World, remote: Path, tmp_path: Path) -> None:
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
@@ -295,6 +328,56 @@ def test_a_references_folder_that_is_a_link_shows_no_references(world: World, re
     (tmp_path / "skills-repo" / "skills" / "example-skill" / "references").symlink_to(elsewhere, target_is_directory=True)
     assert world.client.get("/api/skills/example-skill").json()["references"] == []
     assert world.client.get("/api/skills/example-skill/references/notes.md").status_code == 404
+
+
+def test_an_edit_writes_nothing_through_a_folder_the_pull_made_a_link(world: World, remote: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "README.md").write_text(GUIDE_REFERENCE)
+    other = clone(remote, tmp_path / "other")
+    pipelines = other / "skills" / "cockpit" / "references" / "pipelines"
+    git(other, "rm", "-rq", str(pipelines))
+    pipelines.symlink_to(outside, target_is_directory=True)
+    git(other, "add", str(pipelines))
+    git(other, "commit", "-qm", "pipelines elsewhere")
+    git(other, "push", "-q", "origin", "skills")
+    edit = {"old": "# Pipelines", "new": "# Pipelines guide"}
+    response = world.client.post("/api/skills/cockpit/references/pipelines/README.md/part", json=edit, headers=world.user())
+    assert response.status_code == 409, response.json()
+    assert (outside / "README.md").read_text() == GUIDE_REFERENCE
+
+
+def test_an_edit_writes_nothing_through_a_skill_folder_the_pull_made_a_link(world: World, remote: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    other = clone(remote, tmp_path / "other")
+    skill = other / "skills" / "cockpit"
+    shutil.copytree(skill, outside)
+    git(other, "rm", "-rq", str(skill))
+    skill.symlink_to(outside, target_is_directory=True)
+    git(other, "add", str(skill))
+    git(other, "commit", "-qm", "cockpit skill elsewhere")
+    git(other, "push", "-q", "origin", "skills")
+    edit = {"old": "Sessions post steps.", "new": "Sessions post short steps."}
+    response = world.client.post("/api/skills/cockpit/part", json=edit, headers=world.user())
+    assert response.status_code == 409, response.json()
+    assert (outside / "SKILL.md").read_text() == COCKPIT_SKILL
+
+
+def test_a_skill_file_the_pull_made_a_link_is_neither_edited_nor_shown(world: World, remote: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "secret.md"
+    outside.write_text(COCKPIT_SKILL)
+    other = clone(remote, tmp_path / "other")
+    skill_md = other / "skills" / "cockpit" / "SKILL.md"
+    skill_md.unlink()
+    skill_md.symlink_to(outside)
+    git(other, "add", str(skill_md))
+    git(other, "commit", "-qm", "SKILL.md elsewhere")
+    git(other, "push", "-q", "origin", "skills")
+    edit = {"old": "Sessions post steps.", "new": "Sessions post short steps."}
+    response = world.client.post("/api/skills/cockpit/part", json=edit, headers=world.user())
+    assert response.status_code == 409, response.json()
+    assert outside.read_text() == COCKPIT_SKILL
+    assert world.client.get("/api/skills/cockpit", headers=world.user()).status_code == 404
 
 
 def test_user_edit_of_a_reference_is_committed_and_pushed(world: World, remote: Path, tmp_path: Path) -> None:
@@ -353,6 +436,13 @@ def test_a_skill_file_outside_the_pattern_is_refused(tmp_path: Path) -> None:
         with pytest.raises(store.NotFound):
             spec.skill_doc(tmp_path, "skills", "skills", "cockpit", file)
     assert spec.skill_doc(tmp_path, "skills", "skills", "cockpit", "SKILL.md").key_prefix == "skill:cockpit:"
+
+
+def test_a_skills_folder_set_outside_the_checkout_lists_no_skill(tmp_path: Path) -> None:
+    (tmp_path / "repo").mkdir()
+    (tmp_path / "outside" / "secret").mkdir(parents=True)
+    (tmp_path / "outside" / "secret" / "SKILL.md").write_text("# Secret\n")
+    assert spec.skills(tmp_path / "repo", "../outside") == []
 
 
 def test_a_folded_description_reads_as_one_line() -> None:

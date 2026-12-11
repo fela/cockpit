@@ -25,7 +25,10 @@ ASK_AFTER = timedelta(hours=6)
 FORGET_AFTER = timedelta(days=2)
 # The kv key holding each reported zone whose clock differs from Cockpit's: {zone: {first, last, kept}}.
 SEEN_KEY = "browser_zones"
-TIMEZONE_LINE = re.compile(r'^timezone\s*=\s*"[^"\n]*"\s*$', re.MULTILINE)
+TIMEZONE_LINE = re.compile(
+    r"""^([ \t]*timezone[ \t]*=[ \t]*)(?:"[^"\n]*"|'[^'\n]*')([ \t]*(?:#[^\n]*)?)$""",
+    re.MULTILINE,
+)
 
 
 def iso(moment: datetime) -> str:
@@ -63,16 +66,26 @@ def state(conn: sqlite3.Connection, browser: str | None, now: datetime) -> dict[
     return {"zone": config.setup().timezone.key, "ask": ask}
 
 
+def _noted(conn: sqlite3.Connection, browser: str, now: datetime) -> tuple[Any, dict[str, Any]]:
+    """The stored zones, and what they become once a report of zone `browser` at `now` is noted."""
+    reported = zone(browser)
+    stored = db.kv_get(conn, SEEN_KEY)
+    seen = {name: entry for name, entry in (stored or {}).items()
+            if now - datetime.fromisoformat(entry["last"]) < FORGET_AFTER}
+    if not unreliable(browser) and not same_clock(reported, config.setup().timezone, now):
+        entry = seen.get(browser) or {"first": iso(now), "kept": False}
+        seen[browser] = {**entry, "last": iso(now)}
+    return stored, seen
+
+
 def report(conn: sqlite3.Connection, browser: str, now: datetime) -> dict[str, Any]:
     """Note that an open page's browser is in zone `browser`, and answer as `state` does."""
-    reported = zone(browser)
-    with db.transaction(conn):
-        seen = {name: entry for name, entry in (db.kv_get(conn, SEEN_KEY) or {}).items()
-                if now - datetime.fromisoformat(entry["last"]) < FORGET_AFTER}
-        if not unreliable(browser) and not same_clock(reported, config.setup().timezone, now):
-            entry = seen.get(browser) or {"first": iso(now), "kept": False}
-            seen[browser] = {**entry, "last": iso(now)}
-        db.kv_set(conn, SEEN_KEY, seen)
+    stored, seen = _noted(conn, browser, now)
+    # Most reports change nothing, so only a change waits for the write lock; it reads again under the lock.
+    if seen != stored:
+        with db.transaction(conn):
+            stored, seen = _noted(conn, browser, now)
+            db.kv_set(conn, SEEN_KEY, seen)
     return state(conn, browser if browser in seen else None, now)
 
 
@@ -95,7 +108,7 @@ def put(conn: sqlite3.Connection, path: Path, name: str, now: datetime) -> dict[
     text = path.read_text()
     if len(TIMEZONE_LINE.findall(text)) != 1:
         raise RuntimeError(f"{path} has no single timezone line to change")
-    written = TIMEZONE_LINE.sub(f'timezone = "{chosen.key}"', text)
+    written = TIMEZONE_LINE.sub(lambda match: f'{match[1]}"{chosen.key}"{match[2]}', text)
     # Written whole beside the file, then moved over it, so a reader never sees half a setup.
     handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=".setup-", suffix=".toml")
     try:

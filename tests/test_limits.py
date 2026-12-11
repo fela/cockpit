@@ -592,6 +592,23 @@ def test_a_dismissed_uncertain_delivery_still_blocks_another_automatic_retry(wor
     assert sync(world) == []
 
 
+def test_a_hand_off_taken_back_before_it_was_sent_leaves_automatic_recovery_on(world, stopped):
+    recoverable(world, stopped)
+    owned_item(world)
+    conn = db.connect(world.db_path)
+    try:
+        with db.transaction(conn):
+            mid = conn.execute(
+                "INSERT INTO messages (author, text, session_id, state, hands_off, take_back_until, created_at)"
+                " VALUES ('user', 'Over to you', ?, 'queued', 1, ?, ?)",
+                (SESSION_A, db.now_iso(), db.now_iso()),
+            ).lastrowid
+            assert store._set_aside_unsent(conn, mid, db.now_iso())
+    finally:
+        conn.close()
+    assert len(sync(world)) == 1
+
+
 def test_removing_an_owner_without_messages_still_preserves_the_assignment_history(world, stopped):
     from tests.test_api import put_item
     recoverable(world, stopped)

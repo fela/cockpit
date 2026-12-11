@@ -12,10 +12,13 @@
 //   in Finished this week puts it back;
 // - on a third item's step, a zip picked with an image waits above the box as a tile with its name and size beside the
 //   image's thumbnail; Send uploads it to the item as a file and the hand-off carries its id; Take back puts the tile
-//   back, and sending again carries the same file;
+//   back, and sending again carries the same file; a file whose name is over 200 characters is refused as it is
+//   picked, with a notice, at desktop and phone width;
+// - on a fourth item's last step, Task done with a file staged and no words keeps the task and the file, with a
+//   notice, at desktop and phone width;
 // - no sideways scroll and no page errors.
-// Saves screenshots of the open menu and of the box with its images, per width, and of the box with the zip, in the
-// work dir.
+// Saves screenshots of the open menu and of the box with its images, per width, of the box with the zip, and of the
+// two notices at each width, in the work dir.
 //
 // Starts serve_preview.py (this checkout's Cockpit on a synthetic database; README.md says what it needs) and drives a
 // headless Chromium. Prints one line per check and exits 1 when one failed.
@@ -30,15 +33,30 @@ const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 // serve_slow.py's working session, and the harness's agent token (tests/conftest.py).
 const SESSION_B = "22222222-2222-4222-8222-222222222222";
 const AGENT = { authorization: `Bearer ${"t".repeat(40)}`, "x-cockpit-as": "attach-images-test", "content-type": "application/json" };
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// The notice the page shows, once it reads `words`, shot with the page under it at 1440 and at 390 px wide; `show`
+// makes it show again at each width.
+async function noticeShots(page, work, name, words, show) {
+  const said = [];
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+    await show();
+    const text = page.locator("#toast:not([hidden]) .toast-text");
+    await text.filter({ hasText: words }).waitFor({ timeout: 5000 }).catch(() => {});
+    said.push(await text.innerText().catch(() => ""));
+    await page.screenshot({ path: path.join(work, `${name}-${width}.png`) });
+  }
+  await page.setViewportSize({ width: 1280, height: 1000 });
+  return said;
+}
 
 async function main() {
   const work = workFolder("cockpit-attach-images-");
@@ -253,6 +271,23 @@ async function main() {
       await strip.locator(".thumb-remove").nth(1).click();
       check("Remove takes the image away and leaves the zip", await strip.locator(".thumb").count() === 1 && await chip.count() === 1,
         `${await strip.locator(".thumb").count()} left`);
+      // store.FILE_NAME_MAX: the server would refuse the name at Send, after the files before it went up.
+      const longName = { name: `${"quarterly-export-".repeat(12)}final.zip`, mimeType: "application/zip", buffer: Buffer.alloc(1024, 7) };
+      const said = await noticeShots(page, work, "notice-long-name", "not added", () => composer.locator('input[type="file"]').setInputFiles([longName]));
+      check("a file whose name is over 200 characters is refused as it is picked", said.every((text) =>
+        /^File not added, name over 200 characters: quarterly-export-.*final\.zip$/.test(text)) && await chip.count() === 1,
+        JSON.stringify({ said, chips: await chip.count() }));
+      // store.file_name drops a name's leading dots before it counts, so this 201-character name is 200 to Cockpit.
+      await composer.locator('input[type="file"]').setInputFiles([{ name: `.${"d".repeat(200)}`, mimeType: "text/plain", buffer: Buffer.from("x") }]);
+      check("a dotfile whose name is 200 characters without its dot is added", await chip.count() === 2, `${await chip.count()} chips`);
+      await strip.locator(".thumb-remove").nth(1).click();
+      await page.waitForFunction((stagedKey) => document.querySelectorAll(`[data-staged="${stagedKey}"] .file-chip`).length === 1, key);
+      // store.file_name keeps nothing of this name and refuses it, so the picker refuses it too.
+      await composer.locator('input[type="file"]').setInputFiles([{ name: ".".repeat(201), mimeType: "text/plain", buffer: Buffer.from("x") }]);
+      const dots = page.locator("#toast:not([hidden]) .toast-text").filter({ hasText: "only dots" });
+      await dots.waitFor({ timeout: 5000 }).catch(() => {});
+      check("a name of only dots is refused as it is picked", /^File not added, name of only dots and spaces: \.+$/.test(await dots.innerText().catch(() => ""))
+        && await chip.count() === 1, JSON.stringify({ said: await dots.innerText().catch(() => ""), chips: await chip.count() }));
       const handing = () => ({
         request: page.waitForRequest((one) => one.method() === "POST" && /\/api\/steps\/\d+\/hand-off$/.test(one.url())),
         response: page.waitForResponse((one) => one.request().method() === "POST" && /\/api\/steps\/\d+\/hand-off$/.test(one.url())),
@@ -274,7 +309,62 @@ async function main() {
       const resent = JSON.parse((await again.request).postData());
       check("sending again carries the same file, not a copy", (await again.response).ok() && JSON.stringify(resent.files) === JSON.stringify(body.files),
         JSON.stringify({ first: body.files, again: resent.files }));
+      // A Take back still on its way when the page reloads: the next page sends it again and applies its answer.
+      const returning = /\/api\/steps\/\d+\/return$/;
+      // The first page's request is never answered, so only the reloaded page can apply the answer.
+      let holding = true;
+      await page.route(returning, (route) => { if (!holding) route.continue(); });
+      const held = page.waitForRequest((one) => returning.test(one.url()));
+      await page.locator('#sidebar button[aria-label^="Take back your message"]').first().click();
+      await held;
+      holding = false;
+      const replayed = page.waitForResponse((one) => returning.test(one.url()));
+      await page.reload();
+      await replayed;
+      await page.locator("#sidebar li[data-item]").first().waitFor({ state: "attached" });
+      await page.evaluate((id) => showInSidebar(id), asked.item_id);
+      const backAgain = page.locator(`[data-staged="${key}"] .file-chip`).first();
+      await backAgain.waitFor({ timeout: 10000 }).catch(() => {});
+      check("a Take back answered after a reload puts the zip back above the box",
+        (await backAgain.innerText().catch(() => "")).includes("build-logs.zip"), await backAgain.innerText().catch(() => "no file above the box"));
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+        await page.screenshot({ path: path.join(work, `take-back-reload-${width}.png`) });
+      }
       check("files: no page errors", errors.length === 0, errors.join("; "));
+      await context.close();
+    }
+    // Task done with a file staged and no words: the file goes only with words, so the task stays open with the file.
+    {
+      const keepKey = `note:attach-files-done-${Date.now()}`;
+      await call("PUT", "/api/items", AGENT, { key: keepKey, title: "Tasks crash report", sessions: [SESSION_B] });
+      const { step: last } = await call("POST", "/api/steps", AGENT,
+        { item_key: keepKey, need: "decide:data", ask: "Is the crash report ready to file?", score: 100, session_id: SESSION_B });
+      const context = await browser.newContext({ viewport: { width: 1280, height: 1000 } });
+      await context.setExtraHTTPHeaders({ cookie });
+      const page = await context.newPage();
+      page.setDefaultTimeout(90000);
+      const errors = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      const finishes = [];
+      page.on("request", (request) => { if (/\/api\/items\/\d+\/finish$/.test(request.url())) finishes.push(request.url()); });
+      await page.goto(`${info.origin}/`);
+      await page.locator("#sidebar li[data-item]").first().waitFor({ state: "attached" });
+      await page.evaluate((id) => showInSidebar(id), last.item_id);
+      const row = page.locator(`#next .next-card[data-step="${last.id}"]`).first();
+      await row.waitFor();
+      const key = `msg:step:${last.id}`;
+      await row.locator(".composer").first().locator('input[type="file"]').setInputFiles([{ name: "crash.log", mimeType: "text/plain", buffer: Buffer.from("trace") }]);
+      await page.locator(`[data-staged="${key}"] .file-chip`).first().waitFor();
+      const said = await noticeShots(page, work, "notice-task-done", "Not done", () => page.locator(`#next .next-card[data-step="${last.id}"] .task-done`).first().click());
+      await sleep(500);
+      const state = await getState();
+      check("Task done with a file and no words keeps the task, the file and says so", finishes.length === 0
+        && said.every((text) => text === "Not done: add words to send the file, or remove it")
+        && await page.locator(`[data-staged="${key}"] .file-chip`).count() === 1
+        && state.queue.some((one) => one.id === last.id),
+        JSON.stringify({ finishes, said, chips: await page.locator(`[data-staged="${key}"] .file-chip`).count() }));
+      check("Task done with a file: no page errors", errors.length === 0, errors.join("; "));
       await context.close();
     }
     console.error(`screenshots in ${work}`);

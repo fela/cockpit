@@ -19,12 +19,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder, screenshotRedrawn } = require("./work.cjs");
 
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 const PYTHON = path.join(__dirname, "..", "..", ".venv", "bin", "python");
 const TEXT = "Merge all current changes into main, please";
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

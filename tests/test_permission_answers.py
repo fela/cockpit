@@ -167,6 +167,29 @@ def test_a_held_withdrawal_ends_30_minutes_after_user_last_worked_on_the_card(wo
     assert len(events(world, "permission.withdrawn")) == 1
 
 
+def test_the_same_call_refused_after_a_held_withdrawal_gets_its_own_card(world: World) -> None:
+    held = report(world, "denied", PUSH)
+    on_card(world, held["id"])
+    by_session(world, held["id"], "withdraw", {"session_id": SESSION_A})
+    fresh = report(world, "denied", PUSH)
+    assert fresh["id"] != held["id"] and fresh["withdrawn_at"] is None and fresh["count"] == 1
+    response = answer(world, fresh["id"], "allow", {"rule": RULE, "list": "allow"})
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "allowed" and response.json()["message_id"] is not None
+
+
+def test_a_withdrawn_card_sends_as_the_user_once(world: World) -> None:
+    request = report(world, "denied", PUSH)
+    on_card(world, request["id"])
+    by_session(world, request["id"], "withdraw", {"session_id": SESSION_A})
+    first = answer(world, request["id"], "tell", {"text": "Push it to my branch."})
+    assert first.status_code == 200, first.text
+    second = answer(world, request["id"], "tell", {"text": "Push it to my branch, please."})
+    assert second.status_code == 409, second.text
+    assert messages(world) == 1
+    assert permissions.get_request(db.connect(world.db_path), request["id"])["message_id"] == first.json()["message_id"]
+
+
 def test_withdraw_all_holds_only_the_cards_user_works_on(world: World) -> None:
     worked = report(world, "denied", PUSH)
     untouched = report(world, "denied", {"command": "rm -rf build"})

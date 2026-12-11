@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from cockpit import config, gateway_claude, gateway_oauth
+from cockpit import config, gateway_agents, gateway_claude, gateway_oauth
 from cockpit.gateway_store import ACCESS, PROVIDERS, GatewayError, Store, _private
 
 
@@ -28,6 +28,11 @@ def main(argv: list[str]) -> int:
     access_update = clients.add_parser("access-update", help="change an existing client's access while preserving its token")
     access_update.add_argument("id")
     access_update.add_argument("--access", choices=sorted(ACCESS), required=True)
+    agents = commands.add_parser("agents", help="give Cockpit's Gemini sessions the gateway, with a client of their own")
+    agent_actions = agents.add_subparsers(dest="action", required=True)
+    agents_enable = agent_actions.add_parser("enable", help="make the agents' client and save its token; replaces any before")
+    agents_enable.add_argument("--access", choices=sorted(ACCESS), required=True)
+    agent_actions.add_parser("disable", help="revoke the agents' client and remove its saved token")
     share = commands.add_parser("share-claude", help="use an existing Cockpit-managed Claude connector sign-in")
     share.add_argument("provider", choices=PROVIDERS)
     share.add_argument("--account", required=True, help="configured Claude account name")
@@ -49,6 +54,8 @@ def main(argv: list[str]) -> int:
         store = Store(config.DB_PATH.parent / "connectors")
         if args.command == "client":
             if args.action == "create":
+                if args.name == gateway_agents.CLIENT_NAME:
+                    raise GatewayError(f"{args.name!r} is the agents' own client; run cockpit connectors agents enable")
                 identity, token = store.create_client(args.name, args.access)
                 print(json.dumps({"id": identity, "token": token}))
             elif args.action == "list":
@@ -59,6 +66,15 @@ def main(argv: list[str]) -> int:
             else:
                 store.revoke(args.id)
                 print("Client revoked")
+        elif args.command == "agents":
+            if args.action == "enable":
+                identity = gateway_agents.enable(store, args.access)
+                print(f"Gemini sessions started or loaded from now on get the gateway with {args.access}"
+                      f" access, as client {identity}")
+            elif gateway_agents.disable(store):
+                print("Agents' gateway client revoked; sessions no longer reach the gateway")
+            else:
+                print("Agents had no gateway client")
         elif args.command == "share-claude":
             gateway_claude.bind(store, args.provider, args.account, args.server)
             print(f"Sharing {args.provider} from the {args.account} Claude account; Claude Code owns renewal")

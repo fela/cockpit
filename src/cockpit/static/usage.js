@@ -89,7 +89,7 @@ const ui = {
   lineOn: false,
   tablesDirty: true,
   sort: { models: "value", origins: "value", session_kinds: "value", sessions: "value", skills: "value" },
-  all: { models: false, origins: false, session_kinds: false, top: false, sessions: false, skills: false, codex: false, other: false, agents: false },
+  all: { models: false, origins: false, session_kinds: false, top: false, sessions: false, skills: false, codex: false, other: false },
   // The rows whose breakdown is open, and the day whose figures show under the charts; a poll's redraw keeps them.
   opened: new Set(), day: null,
 };
@@ -882,7 +882,7 @@ function useTable(name, label, rows, keyOf, lead, extra) {
   return [
     h("div", { class: "table-scroll" },
       h("table", { class: `spend-table ${name}-table` },
-        h("thead", {}, h("tr", {}, h("th", { scope: "col", class: "name-col", text: label }), columns.map(header))),
+        h("thead", {}, h("tr", {}, nameHead(name, label), columns.map(header))),
         h("tbody", {}, shown.map((row) => openRow(`${name}:${keyOf(row)}`, columns.length + 1, useTitle(row.use), lead(row),
           columns.map((column) => cell(column, row))))))),
     showAll(name, rows.length, TOP_ROWS),
@@ -900,8 +900,14 @@ function openRow(key, width, more, name, cells) {
   ];
 }
 
+// The heading of a table's name column, where focus goes when a refresh leaves the table too short for its Show all.
+function nameHead(name, label) {
+  return h("th", { scope: "col", class: "name-col", tabindex: -1, "data-focus": `heading:${name}`, text: label });
+}
+
 function showAll(name, count, top) {
-  return count > top && h("button", { type: "button", class: "link-button", onclick: () => { ui.all[name] = !ui.all[name]; render(); } },
+  return count > top && h("button", { type: "button", class: "link-button", "data-focus": `show-all:${name}`,
+    onclick: () => { ui.all[name] = !ui.all[name]; render(); } },
     ui.all[name] ? "Show fewer" : `Show all ${count}`);
 }
 
@@ -978,7 +984,7 @@ function renderTop(data) {
       ? [
           h("div", { class: "table-scroll" },
             h("table", { class: "spend-table top-table" },
-              h("thead", {}, h("tr", {}, h("th", { scope: "col", class: "name-col", text: "Turn" }),
+              h("thead", {}, h("tr", {}, nameHead("top", "Turn"),
                 columns.map(([label, title, cls]) => h("th", { scope: "col", class: cls, title, text: label })))),
               h("tbody", {}, turns.map((turn) => openRow(`top:${turn.session_id}:${turn.start}`, columns.length + 1,
                 `${turn.prompt}\n\n${useTitle(turn.use)}`,
@@ -1064,7 +1070,7 @@ function otherModelUse(other) {
       + "above, and the share of Codex's weekly limit counts only Codex's own sessions." }),
     h("div", { class: "table-scroll" },
       h("table", { class: "spend-table codex-table" },
-        h("thead", {}, h("tr", {}, h("th", { scope: "col", class: "name-col", text: "Session" }),
+        h("thead", {}, h("tr", {}, nameHead("other", "Session"),
           h("th", { scope: "col", "aria-sort": "descending", text: "Calls" }),
           OTHER_KINDS.map(([, label, meaning]) => h("th", { scope: "col", title: meaning, text: label })))),
         h("tbody", {}, rows.map((row) => openRow(`other:${row.session_id}`, OTHER_KINDS.length + 2,
@@ -1114,7 +1120,8 @@ function renderAgents(data) {
     head("agents-title", names, `Counted apart from Claude and Codex, from the tokens each turn reported to Cockpit. Only sessions Cockpit runs count, and a reply sent after a turn ended is not counted. Cockpit has no price for these models, so their use shows in tokens.`),
     agents.map((agent) => {
       const sessions = agent.sessions;
-      const rows = ui.all.agents ? sessions : sessions.slice(0, TOP_ROWS);
+      const key = `agents:${agent.provider}`;
+      const rows = ui.all[key] ? sessions : sessions.slice(0, TOP_ROWS);
       const mostTurns = Math.max(0, ...sessions.map((row) => row.turns));
       const mostTotal = Math.max(0, ...sessions.map((row) => agentTotal(row.tokens)));
       const most = Object.fromEntries(AGENT_KINDS.map(([kind]) => [kind, Math.max(0, ...sessions.map((row) => row.tokens[kind]))]));
@@ -1130,7 +1137,7 @@ function renderAgents(data) {
                 + `${tokens(agentTotal(agent.total))} tokens in all.` }),
               h("div", { class: "table-scroll" },
                 h("table", { class: "spend-table codex-table" },
-                  h("thead", {}, h("tr", {}, h("th", { scope: "col", class: "name-col", text: "Session" }),
+                  h("thead", {}, h("tr", {}, nameHead(key, "Session"),
                     h("th", { scope: "col", "aria-sort": "descending", title: "Input and output; reasoning is included in Output", text: "Tokens" }),
                     h("th", { scope: "col", text: "Turns" }),
                     AGENT_KINDS.map(([, label, meaning]) => h("th", { scope: "col", title: meaning, text: label })))),
@@ -1140,11 +1147,11 @@ function renderAgents(data) {
                     [heatCell(tokens(agentTotal(row.tokens)), agentTotal(row.tokens), mostTotal, true),
                       heatCell(String(row.turns), row.turns, mostTurns, false),
                       AGENT_KINDS.map(([kind]) => heatCell(tokens(row.tokens[kind]), row.tokens[kind], most[kind], false))]))))),
+              showAll(key, sessions.length, TOP_ROWS),
             ]
           : h("p", { class: "note", text: `Choose a longer period to find ${agent.name} use` }),
       ];
-    }).flat(Infinity),
-    showAll("agents", Math.max(0, ...agents.map((agent) => agent.sessions.length)), TOP_ROWS));
+    }).flat(Infinity));
 }
 
 function renderCodex(data) {
@@ -1164,7 +1171,7 @@ function renderCodex(data) {
           h("p", { class: "spend-count", text: `${codex.calls.toLocaleString("en-US")} model calls in ${codex.sessions.length} sessions, ${percent(codex.week_percent)} of Codex's own weekly limit. ${CODEX_SHARE}` }),
           h("div", { class: "table-scroll" },
             h("table", { class: "spend-table codex-table" },
-              h("thead", {}, h("tr", {}, h("th", { scope: "col", class: "name-col", text: "Session" }),
+              h("thead", {}, h("tr", {}, nameHead("codex", "Session"),
                 h("th", { scope: "col", "aria-sort": "descending", text: "Of its week" }), h("th", { scope: "col", text: "Calls" }),
                 CODEX_KINDS.map(([, label, meaning]) => h("th", { scope: "col", title: meaning, text: label })))),
               h("tbody", {}, rows.map((row) => openRow(`codex:${row.session_id}`, CODEX_KINDS.length + 3, codexTitle(row),
@@ -1187,11 +1194,12 @@ function lede(data) {
 }
 
 // A redraw replaces the page's buttons; the one that had focus (by its `data-focus`) gets it back, so a key press
-// can open a breakdown and close it again.
+// can open a breakdown and close it again. A Show all that is gone hands focus to its table's heading.
 function render() {
   const focused = document.activeElement?.dataset?.focus;
   draw();
-  const again = focused && [...document.querySelectorAll("[data-focus]")].find((el) => el.dataset.focus === focused);
+  const find = (key) => [...document.querySelectorAll("[data-focus]")].find((el) => el.dataset.focus === key);
+  const again = focused && (find(focused) || (focused.startsWith("show-all:") && find(`heading:${focused.slice("show-all:".length)}`)));
   if (again) again.focus({ preventScroll: true });
 }
 
@@ -1287,8 +1295,14 @@ async function load() {
     for (const part of layout.querySelectorAll(":scope > :not(.usage-part)")) Loading.failed(part);
     showBanners(`Usage did not load: ${error.message}`);
   }
-  timer = setTimeout(load, wait);
+  if (!document.hidden) timer = setTimeout(load, wait);
 }
+
+// A hidden tab asks for no reports; it asks at once when it shows again.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) clearTimeout(timer);
+  else load();
+});
 
 function linkTo(name, value) {
   const url = new URL(location.href);

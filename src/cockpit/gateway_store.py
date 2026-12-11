@@ -16,7 +16,7 @@ import secrets
 import sqlite3
 import stat
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
 
@@ -44,15 +44,35 @@ def _private(path: Path, directory: bool) -> None:
         raise GatewayError(f"{path}: requires an owned {'0700 directory' if directory else '0600 file'}")
 
 
+def _private_database(path: Path) -> None:
+    _private(path, False)
+    for side in ("-wal", "-shm"):
+        try:
+            _private(path.with_name(path.name + side), False)
+        except FileNotFoundError:
+            pass
+
+
 class Store:
     def __init__(self, folder: Path) -> None:
         self.folder = folder
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         _private(folder, True)
         self.path = folder / "gateway.sqlite3"
-        descriptor = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        os.close(descriptor)
-        _private(self.path, False)
+        # Only a new file is opened here: closing any descriptor on an open database drops the locks of every
+        # connection this process holds on it, and another process can then delete the write-ahead log under them.
+        try:
+            descriptor = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(descriptor)
+        _private_database(self.path)
+        # Held open for the store's life: when the last open connection closes, SQLite moves the log back into the
+        # database and waits for the disk, which would make every transaction wait. It counts as open once it has read.
+        self.held_open = sqlite3.connect(self.path, timeout=20, isolation_level=None, check_same_thread=False)
+        self.held_open.execute("PRAGMA journal_mode = WAL")
+        self.held_open.execute("SELECT 1 FROM sqlite_schema").fetchall()
         with self.connection() as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS clients (
@@ -79,12 +99,22 @@ class Store:
                 )
             """)
 
+    def connection(self) -> contextlib.AbstractContextManager[sqlite3.Connection]:
+        """A transaction whose commit waits for the disk, so a power cut cannot undo a credential or access change."""
+        return self.transaction("FULL")
+
+    def call_log(self) -> contextlib.AbstractContextManager[sqlite3.Connection]:
+        """A transaction for a tool call's audit records. Its commit returns before the disk flush: a power cut can
+        lose the latest call records, while a crash of Cockpit loses none, and neither corrupts the database."""
+        return self.transaction("NORMAL")
+
     @contextlib.contextmanager
-    def connection(self) -> Generator[sqlite3.Connection]:
-        _private(self.path, False)
+    def transaction(self, synchronous: str) -> Generator[sqlite3.Connection]:
+        _private_database(self.path)
         conn = sqlite3.connect(self.path, timeout=20, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(f"PRAGMA synchronous = {synchronous}")
         try:
             # An immediate transaction serializes credential changes across server workers and CLI processes.
             conn.execute("BEGIN IMMEDIATE")
@@ -124,15 +154,42 @@ class Store:
                      (time.time(), client, provider, tool, status))
 
     def create_client(self, name: str, access: str) -> tuple[str, str]:
+        with self.connection() as conn:
+            return self._create_client(conn, name, access)
+
+    def replace_client(self, name: str, access: str, save: Callable[[str, str], None]) -> str:
+        """Make a client the only active one named `name`, and return its id. `save` gets its id and token before the
+        change commits, so a failed save leaves the clients as they were, and concurrent calls save in commit order."""
+        with self.connection() as conn:
+            self._revoke_named(conn, name)
+            identity, token = self._create_client(conn, name, access)
+            save(identity, token)
+        return identity
+
+    def revoke_named(self, name: str, forget: Callable[[], None]) -> int:
+        """Revoke every active client named `name`, and return how many. `forget` runs before the change commits,
+        so no concurrent `replace_client` saves between the two."""
+        with self.connection() as conn:
+            revoked = self._revoke_named(conn, name)
+            forget()
+        return revoked
+
+    def _revoke_named(self, conn: sqlite3.Connection, name: str) -> int:
+        active = conn.execute("SELECT id FROM clients WHERE name = ? AND revoked IS NULL", (name,)).fetchall()
+        for row in active:
+            conn.execute("UPDATE clients SET revoked = ? WHERE id = ?", (time.time(), row["id"]))
+            self.audit(conn, "client.revoked", row["id"], None, None)
+        return len(active)
+
+    def _create_client(self, conn: sqlite3.Connection, name: str, access: str) -> tuple[str, str]:
         if CLIENT_NAME.fullmatch(name) is None:
             raise GatewayError("Client name must use 1–80 letters, numbers, spaces, dots, underscores or hyphens")
         if access not in ACCESS:
             raise GatewayError("Client access must be read or read_write")
         identity, token = secrets.token_hex(12), "cgw_" + secrets.token_urlsafe(40)
-        with self.connection() as conn:
-            conn.execute("INSERT INTO clients (id, name, token_hash, created, revoked, access) VALUES (?, ?, ?, ?, NULL, ?)",
-                         (identity, name, hashlib.sha256(token.encode()).hexdigest(), time.time(), access))
-            self.audit(conn, "client.created", identity, None, None)
+        conn.execute("INSERT INTO clients (id, name, token_hash, created, revoked, access) VALUES (?, ?, ?, ?, NULL, ?)",
+                     (identity, name, hashlib.sha256(token.encode()).hexdigest(), time.time(), access))
+        self.audit(conn, "client.created", identity, None, None)
         return identity, token
 
     def clients(self) -> list[dict[str, Any]]:

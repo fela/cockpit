@@ -1,6 +1,6 @@
 "use strict";
 const assert = require("node:assert/strict");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const { startPreview } = require("./work.cjs");
 
 // Use a deterministic safe adapter to isolate durable queue behavior from a part's data rules.
@@ -25,6 +25,7 @@ async function adapter(page) {
     const request = route.request(), body = request.postDataJSON();
     calls.push({ action: request.headers()["x-cockpit-action"], body });
     if (mode === "malformed") await route.fulfill({ status: 200, contentType: "application/json", body: "{" });
+    else if (mode === "unconfirmed") await route.fulfill({ json: {} });
     else if (mode === "refuse-second" && body.score === 2) await route.fulfill({ status: 422, contentType: "application/json", body: '{"detail":"This value is no longer editable"}' });
     else await route.fulfill({ json: { ok: true } });
   });
@@ -65,6 +66,59 @@ async function adapter(page) {
       return (await CockpitOffline.peek("/api/example/counter")).data.score;
     });
     assert.equal(kept, 7);
+    // The same across two tabs: this tab saves a copy it read before a second tab's newer save, and both tabs and the
+    // stored copy keep the newer one.
+    {
+      const second = await context.newPage();
+      const openSecond = async () => {
+        await second.goto(info.origin);
+        await second.waitForFunction(() => Boolean(ui.state) && CockpitOffline.status().shellReady);
+        await adapter(second);
+      };
+      await openSecond();
+      const now = Date.now();
+      await second.evaluate((now) => CockpitOffline.save("/api/example/counter", { score: 9 }, now), now);
+      await page.evaluate((now) => CockpitOffline.save("/api/example/counter", { score: 8 }, now - 1000), now);
+      const score = (tab) => tab.evaluate(async () => (await CockpitOffline.peek("/api/example/counter")).data.score);
+      assert.equal(await score(page), 9);
+      assert.equal(await score(second), 9);
+      await openSecond();
+      assert.equal(await score(second), 9);
+      await second.close();
+    }
+    // A failed board save keeps its copy, and the tab's next save tries to write it again.
+    const retried = await page.evaluate(async () => {
+      const save = CockpitOffline.save, sent = [];
+      CockpitOffline.save = (path, board, readAt) => { sent.push(readAt); return sent.length === 1 ? Promise.reject(new Error("disk full")) : save(path, board, readAt); };
+      try {
+        boardToSave = { board: ui.state, readAt: 12345 };
+        saveBoard();
+        await new Promise((resolve) => setTimeout(resolve));
+        const kept = boardToSave?.readAt;
+        saveBoard();
+        return { kept, sent, after: boardToSave };
+      } finally { CockpitOffline.save = save; }
+    });
+    assert.deepEqual(retried, { kept: 12345, sent: [12345, 12345], after: null });
+    // When two board saves both fail, the newer copy waits for the next save, whichever failure comes back first.
+    for (const order of [[0, 1], [1, 0]]) {
+      const newest = await page.evaluate(async (order) => {
+        const save = CockpitOffline.save, fails = [];
+        CockpitOffline.save = () => new Promise((_, reject) => fails.push(() => reject(new Error("disk full"))));
+        try {
+          boardToSave = { board: ui.state, readAt: 1000 };
+          saveBoard();
+          boardToSave = { board: ui.state, readAt: 2000 };
+          saveBoard();
+          for (const which of order) {
+            fails[which]();
+            await new Promise((resolve) => setTimeout(resolve));
+          }
+          return boardToSave?.readAt;
+        } finally { CockpitOffline.save = save; boardToSave = null; }
+      }, order);
+      assert.equal(newest, 2000, `failures in order ${order}`);
+    }
     await page.evaluate(async () => {
       await CockpitOffline.save("/api/example/counter", { score: 0 }, Date.now());
     });
@@ -100,13 +154,36 @@ async function adapter(page) {
     assert.equal(await page.evaluate(async () => (await CockpitOffline.peek("/api/example/counter")).data.score), 1, "Accepting the first edit must not commit the later refused projection");
     mode = "malformed";
     const third = await page.evaluate(() => CockpitOffline.write("/api/example/counter/value", { score: 3 }));
-    await page.waitForFunction(() => CockpitOffline.status().error?.includes("incomplete"));
+    await page.waitForFunction(() => CockpitOffline.status().sendError?.includes("incomplete"));
     assert.equal(await page.evaluate(() => CockpitOffline.status().pending), 1);
-    mode = "ok";
+    // A reply that does not confirm the edit is the server's, not this device's storage, and the note says so.
+    mode = "unconfirmed";
     await page.evaluate(() => CockpitOffline.replay());
-    await page.waitForFunction(() => CockpitOffline.status().pending === 0);
-    assert.deepEqual(calls.slice(-2).map((entry) => entry.action), [third.action, third.action]);
-    console.log("pass: cached reads, secret stripping, reload-surviving ordered edits, refusal/discard isolation and truncated-ACK retry");
+    await page.waitForFunction(() => CockpitOffline.status().sendError?.includes("did not confirm"));
+    await page.waitForFunction(() => document.getElementById("offline-announcement").textContent.includes("did not confirm"));
+    const unconfirmed = await page.evaluate(() => ({ note: document.getElementById("offline-announcement").textContent, error: CockpitOffline.status().error }));
+    assert.match(unconfirmed.note, /Sending saved edits: Example did not confirm the saved edit; it will be checked again/);
+    assert.doesNotMatch(unconfirmed.note, /Device storage/);
+    assert.equal(unconfirmed.error, null);
+    // Another tab sends the edit; once it leaves the shared queue, this tab's warning goes too, and this tab hears that
+    // Cockpit took it.
+    await page.evaluate(() => { window.sentElsewhere = []; addEventListener("cockpit:offline-sent", (event) => window.sentElsewhere.push(event.detail.id)); });
+    const other = await context.newPage();
+    await other.route("**/api/example/queue", async (route) => {
+      calls.push({ action: route.request().headers()["x-cockpit-action"], body: route.request().postDataJSON() });
+      await route.fulfill({ json: { ok: true } });
+    });
+    await other.goto(info.origin);
+    await other.waitForFunction(() => Boolean(ui.state) && CockpitOffline.status().shellReady);
+    await adapter(other);
+    await other.evaluate(() => CockpitOffline.replay());
+    await other.waitForFunction(() => CockpitOffline.status().pending === 0);
+    await page.waitForFunction(() => CockpitOffline.status().pending === 0 && CockpitOffline.status().sendError === null);
+    await page.waitForFunction(() => window.sentElsewhere.length === 1);
+    await other.close();
+    mode = "ok";
+    assert.deepEqual(calls.slice(-3).map((entry) => entry.action), [third.action, third.action, third.action]);
+    console.log("pass: cached reads, secret stripping, reload-surviving ordered edits, refusal/discard isolation and truncated-ACK retry, with an unconfirmed reply worded apart from storage");
     // Drain any earlier replay before saving the next edit, so it cannot send using an already verified sign-in.
     await context.setOffline(true);
     await page.evaluate(() => {

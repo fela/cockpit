@@ -53,6 +53,17 @@ def test_a_zone_with_the_same_clock_never_asks(conn) -> None:
     assert db.kv_get(conn, zones.SEEN_KEY) == {}
 
 
+def test_a_report_that_changes_nothing_writes_nothing(conn) -> None:
+    zones.report(conn, "Asia/Jakarta", START)
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    assert zones.report(conn, "Asia/Jakarta", START + timedelta(minutes=1)) == {"zone": "Etc/GMT-7", "ask": None}
+    assert not [statement for statement in statements if statement.startswith(("BEGIN", "INSERT"))], statements
+    # A zone with another clock moves its last report on, so that report writes.
+    zones.report(conn, "Asia/Tokyo", START + timedelta(minutes=2))
+    assert db.kv_get(conn, zones.SEEN_KEY)["Asia/Tokyo"]["last"] == "2026-11-11T03:02:00Z"
+
+
 def test_utc_and_etc_zones_never_ask(conn) -> None:
     # A private window or a fingerprint blocker reports UTC wherever the user is.
     for zone in ("UTC", "Etc/GMT", "Etc/GMT+5"):
@@ -132,3 +143,17 @@ def test_only_the_user_changes_the_zone(world: World, own_setup: Path) -> None:
         kwargs = {} if method == "get" else {"json": {"zone": "Asia/Tokyo"}}
         assert getattr(world.client, method)(path, headers=world.agent(), **kwargs).status_code == 403
     assert 'timezone = "Etc/GMT-7"' in own_setup.read_text()
+
+
+@pytest.mark.parametrize("line", [
+    'timezone = "Etc/GMT-7" # home clock',
+    "timezone = 'Etc/GMT-7'",
+    "  timezone\t=\t'Etc/GMT-7'  # home clock",
+])
+def test_put_accepts_standard_toml_quoting_and_comments(conn, own_setup: Path, line: str) -> None:
+    own_setup.write_text(own_setup.read_text().replace('timezone = "Etc/GMT-7"', line))
+    assert config.setup().timezone == ZoneInfo("Etc/GMT-7")
+    assert zones.put(conn, own_setup, "Asia/Tokyo", START)["zone"] == "Asia/Tokyo"
+    assert config.setup().timezone == ZoneInfo("Asia/Tokyo")
+    if "# home clock" in line:
+        assert "# home clock" in own_setup.read_text()

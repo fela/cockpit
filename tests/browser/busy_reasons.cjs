@@ -3,7 +3,7 @@
 const { spawn } = require("node:child_process");
 const fs = require("node:fs"), path = require("node:path"), assert = require("node:assert/strict");
 const { workFolder } = require("./work.cjs");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const work = workFolder("cockpit-busy-reasons-");
 const blocked = "33333333-3333-4333-8333-333333333333";
 fs.writeFileSync(path.join(work, "sessions.json"), JSON.stringify([{

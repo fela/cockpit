@@ -161,6 +161,13 @@ def test_public_pages_refuse_shared_cookie_hosts_and_invalid_authorities(tmp_pat
         }), parts.setup_tables())
 
 
+def test_a_malformed_dashboard_port_is_named_as_the_dashboards(tmp_path: Path) -> None:
+    with pytest.raises(config.SetupError, match=": origin has an invalid host or port"):
+        config.read_setup(write_setup(tmp_path, {
+            "origin": "https://cockpit.example.test:invalid", "public_origin": "https://pages.example.test",
+        }), parts.setup_tables())
+
+
 def test_public_pages_allow_a_separate_hostname_with_a_port(tmp_path: Path) -> None:
     address = "https://pages.example.test:9443"
     assert config.read_setup(write_setup(tmp_path, {"public_origin": address}), parts.setup_tables()).public_origin == address
@@ -170,6 +177,7 @@ def test_public_pages_allow_a_separate_hostname_with_a_port(tmp_path: Path) -> N
     ("https://cockpit.example.test", "https://ｃockpit.example.test"),
     ("https://ｃockpit.example.test", "https://pages.example.test"),
     ("https://%63ockpit.example.test", "https://pages.example.test"),
+    ("https://coc\u212apit.example.test", "https://pages.example.test"),
 ])
 def test_public_pages_require_plain_ascii_hostname_spellings(tmp_path: Path, origin: str, address: str) -> None:
     with pytest.raises(config.SetupError, match="public_origin|origin"):

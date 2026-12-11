@@ -153,6 +153,13 @@ After an hour of inactivity, wake-ups slow. After two hours, Pause stops ordinar
 ### 1. Start the sweep
 
 Run `cockpit sweep start --as sweep` and retain its ID. A 409 means another sweep owns the run; stop and report it.
+Handle the closing answers that the command lists first. Check that the item is still closed with that answer.
+For an answer that requests action, find the owner and deliver the user's choice, or take responsibility for the work yourself.
+Keep the completed item closed and link any follow-up work.
+As soon as an answer's work has an owner, or you see it asks for none, run `cockpit sweep handled ID --as sweep`.
+Leave an answer unmarked while its work has no owner. Each sweep except a reorder lists unmarked answers again, however it finished.
+An earlier sweep may have stopped between delivering and marking, so check for an existing hand-off first.
+When writing a closing answer that requests action, say who will do it and attach the responsible session when available.
 Write as `sweep` throughout. Twenty minutes without a sweep write allows Cockpit to abandon the run.
 Your own sweep writes do not wake you again.
 
@@ -286,9 +293,9 @@ Close the session with `cockpit session close` only when its task is done and ev
 #### Work no one moves
 
 `cockpit sweep board` and `cockpit get` list open work no one has the next move on beyond untriaged to-dos, such as an agent's note left with no session, wait or step.
-Give each a next move in this run, as for an untriaged item: ask its session or start one in the project's checkout when agent work can move it.
+Give each a next move in this run, low-priority ones only while the queue is short, as for an untriaged item: ask its session or start one in the project's checkout when agent work can move it.
 Put the step only the user can take, or the finish step when the work is done.
-This work and stalled work fill the page's Stuck heading; an item still there after a sweep was missed.
+This work and stalled work fill the page's Stuck heading under Waiting, and its low-priority part fills the Later group; an item that stays under Stuck after it shows in these lists was missed.
 
 #### Waiting work and wake conditions
 
@@ -355,7 +362,8 @@ Mark handled feedback read with `cockpit feedback --mark-read sweep --ids ID,ID`
 
 Fill runs when the user views a queue with at most one ordinary step and nothing ready next.
 Use a requested full sweep instead when one is due. Aim to finish in a few minutes.
-Start and finish a registered sweep. Read state as step 2 says, starting from `cockpit sweep board`, then goals and Inbox settings; wake stalled owners first.
+Start and finish a registered sweep. Handle the closing answers printed at start as in [Start the sweep](#1-start-the-sweep).
+Read state as step 2 says, starting from `cockpit sweep board`, then goals and Inbox settings. Wake stalled owners first.
 Upgrade existing quick steps first, then check available assigned PRs, reviews, tickets, replies, withdrawn steps and idle work.
 Ask long-running sessions for useful early looks. Prepare one to three concrete short actions, still meeting readiness for their ask.
 

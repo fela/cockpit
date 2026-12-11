@@ -138,6 +138,29 @@ def test_a_retried_message_gets_its_own_hour(world: World, transcripts: Path) ->
     assert row == {"state": "sent"}
 
 
+def test_a_confirmation_from_a_stale_read_records_nothing(world: World, transcripts: Path) -> None:
+    """The wake loop and a step close can read the same failed message; a Retry can queue it meanwhile."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    confirmed, retried = _message(world, "Confirmed", now), _message(world, "Retried", now)
+    for message_id in (confirmed, retried):
+        _uncertain(world, message_id, now - timedelta(minutes=10), now - timedelta(minutes=10), dismissed=False)
+    transcript(transcripts, SESSION_A, arrived("Confirmed", now - timedelta(minutes=9)),
+               arrived("Retried", now - timedelta(minutes=8)))
+    conn = db.connect(world.db_path)
+    try:
+        stale = store.get_message(conn, confirmed)
+        assert store.confirm_delivery(conn, stale) and store.confirm_delivery(conn, stale)
+        stale = store.get_message(conn, retried)
+        _sql(world, "UPDATE messages SET state = 'queued', detail = '' WHERE id = ?", retried)
+        assert not store.confirm_delivery(conn, stale)
+    finally:
+        conn.close()
+    confirmations = query(world, "SELECT data FROM events WHERE kind = 'message.sent' AND data LIKE '%confirmed%'")
+    assert [row["data"]["message_id"] for row in confirmations] == [confirmed]
+    [row] = query(world, "SELECT state FROM messages WHERE id = ?", retried)
+    assert row == {"state": "queued"}
+
+
 def test_a_handed_step_whose_message_shows_in_the_transcript_closes(world: World, transcripts: Path) -> None:
     """A delivered message marked uncertain: its session could not close the step."""
     now = datetime.now(UTC).replace(microsecond=0)

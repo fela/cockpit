@@ -106,6 +106,15 @@ def next_slot(schedule: dict[str, Any], now: datetime, zone: ZoneInfo) -> dateti
     return datetime.combine(latest.date() + step, _clock(schedule["at"]), zone)
 
 
+def _next_run(schedule: dict[str, Any], now: datetime, zone: ZoneInfo) -> datetime:
+    """The first slot after `now` that will run: after a move to a zone behind, the next slots' dates and times may
+    have run in the old zone, and those are skipped."""
+    slot = next_slot(schedule, now, zone)
+    while _ran(schedule, slot):
+        slot = next_slot(schedule, slot, zone)
+    return slot
+
+
 def _timing(body: dict[str, Any]) -> tuple[str, int | None, str]:
     every = body.get("every")
     if every not in EVERY:
@@ -126,7 +135,7 @@ def _shown(conn: sqlite3.Connection, row: sqlite3.Row, now: datetime, zone: Zone
     schedule = dict(row)
     schedule["paused"] = bool(schedule["paused"])
     schedule["day"] = None if schedule["weekday"] is None else DAYS[schedule["weekday"]]
-    schedule["next_at"] = None if schedule["paused"] else _stamp(next_slot(schedule, now, zone))
+    schedule["next_at"] = None if schedule["paused"] else _stamp(_next_run(schedule, now, zone))
     message = None
     if schedule["last_message_id"] is not None:
         message = conn.execute(
@@ -335,13 +344,17 @@ def check_once(conn: sqlite3.Connection, checkouts_dir: Path, now: datetime, zon
     for name in due(conn, now, zone):
         try:
             message_id = start_run(conn, name, checkouts_dir, now, zone)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - logged below once per new error, as the schedule keeps it
             error = f"{type(exc).__name__}: {exc}" if not isinstance(exc, store.Invalid | store.NotFound) else str(exc)
-            held = conn.execute("SELECT error FROM schedules WHERE name = ?", (name,)).fetchone()
-            if held is not None and held["error"] != error:
-                log.error("starting the scheduled prompt %s failed: %s", name, error, exc_info=exc)
-                with db.transaction(conn):
-                    conn.execute("UPDATE schedules SET error = ? WHERE name = ?", (error, name))
+            # Saving the error can fail too, as on a locked database; the runs already started still go out.
+            try:
+                held = conn.execute("SELECT error FROM schedules WHERE name = ?", (name,)).fetchone()
+                if held is not None and held["error"] != error:
+                    log.error("starting the scheduled prompt %s failed: %s", name, error, exc_info=exc)
+                    with db.transaction(conn):
+                        conn.execute("UPDATE schedules SET error = ? WHERE name = ?", (error, name))
+            except Exception:
+                log.exception("saving why the scheduled prompt %s failed to start failed: %s", name, error)
             continue
         if message_id is not None:
             sent.append(message_id)

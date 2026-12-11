@@ -32,6 +32,15 @@
     return i;
   }
 
+  // Where a $'...' string whose ' is at `quote` ends: at the first ' no backslash escapes, as in $'it\'s'.
+  function ansiEnd(s, quote) {
+    for (let i = quote + 1; i < s.length; i++) {
+      if (s[i] === "\\") i++;
+      else if (s[i] === "'") return i + 1;
+    }
+    return s.length;
+  }
+
   // Find the matching } of a parameter expansion, past quoted text inside it such as ${DIR:-"tmp"}, or null when it
   // holds a command substitution or does not close, which are left to the original command.
   function parameterEnd(s, start) {
@@ -78,15 +87,28 @@
       }
       return s.length;
     }
-    // $( or <( or >(, with `start` at its (: to the matching ), past quotes inside. A heredoc inside it whose body
-    // holds a ) ends it early; the rest then shows as written, only laid out wrongly.
+    // $( or <( or >(, with `start` at its (: to the matching ), past quotes inside and a case pattern's ), as in
+    // $(case $x in a) echo;; esac). A heredoc inside it whose body holds a ) ends it early; the rest then shows as
+    // written, only laid out wrongly.
     let depth = 1;
+    // The depth at which each open `case` started: a ) at that depth ends a pattern.
+    const cases = [];
     for (let i = start + 1; i < s.length; i++) {
       const c = s[i];
       if (c === "\\") i++;
+      else if (c === "$" && s[afterDollar(s, i)] === "'") i = ansiEnd(s, afterDollar(s, i)) - 1;
+      // A ${ } is skipped whole, so a `;esac` in its default cannot end a case.
+      else if (c === "$" && s[afterDollar(s, i)] === "{" && parameterEnd(s, afterDollar(s, i))) {
+        i = parameterEnd(s, afterDollar(s, i)) - 1;
+      }
       else if (c === "'" || c === '"' || c === "`") i = closing(s, i) - 1;
       else if (c === "(") depth++;
+      else if (c === ")" && cases[cases.length - 1] === depth) continue;
       else if (c === ")" && --depth === 0) return i + 1;
+      else if (c === "c" && /^case\s/.test(s.slice(i, i + 5))
+          && /(^|[;&|(\n]|\b(then|do|else)|!)\s*$/.test(s.slice(start + 1, i))) cases.push(depth);
+      else if (c === "e" && cases.length && /^esac([\s;&|)]|$)/.test(s.slice(i, i + 5))
+          && /(^|[;\n])[ \t]*$/.test(s.slice(start + 1, i))) cases.pop();
     }
     return s.length;
   }
@@ -100,6 +122,10 @@
     let wordStart = true;
     // Open `( )` and `{ }` groups, innermost last: a `)` or `}` closes one only when one is open.
     const groups = [];
+    // Each open `case`: how many groups were open when it started, as a `)` while none has opened since ends a
+    // pattern, whether a pattern is being read, from `case` or a branch's `;;` to the pattern's `)`, and how many
+    // extended globs such as `+([0-9])` are open in it.
+    const cases = [];
     const push = (kind, text) => { out.push({ kind, text }); };
     // Whether a command may start here, so a `{` or `(` opens a group: at the start, after a separator, a group's
     // opening, `then`, `do`, `else`, or a function's `name()`, also across a `\` line end.
@@ -113,6 +139,10 @@
       }
       return true;
     };
+    // Whether the innermost open group, or the command itself, is in a case's patterns or branches.
+    const inCase = () => cases.length > 0 && cases[cases.length - 1].groups === groups.length;
+    // Whether a case pattern is being read here, where a | joins alternatives and a ( opens the pattern: `a|b)`, `(x)`.
+    const inPattern = () => inCase() && cases[cases.length - 1].pattern;
     const afterFor = () => {
       // A `\` line end between `for` and `((` is space too, also when the word holds it (`for\` then a newline).
       const last = out.filter((token) => token.kind !== "space" && token.kind !== "continue").pop();
@@ -156,13 +186,14 @@
         i = end;
       } else if ((m = /^(&&|\|\||\|&|\||&(?![>&]))/.exec(rest))) {
         // On the line that opens a heredoc, a break would put the rest of the line into the body.
-        push(heredocs.length ? "operator" : "join", m[0]);
+        push(heredocs.length || inPattern() ? "operator" : "join", m[0]);
         i += m[0].length;
         wordStart = true;
       } else if (c === ";") {
         m = /^(;;&|;&|;+)/.exec(rest);
         // `;;`, `;&` and `;;&` end a case branch: kept, as they read as part of the syntax.
         if (m[0].length > 1 || heredocs.length) push("operator", m[0]);
+        if (/^;[;&]/.test(m[0]) && inCase()) cases[cases.length - 1].pattern = true;
         if (!heredocs.length) push("break", ";");
         i += m[0].length;
         wordStart = true;
@@ -195,18 +226,22 @@
         push("close", c);
         i++;
         wordStart = true;
-      } else if (c === "(" && wordStart && commandStart()) {
+      } else if (c === "(" && wordStart && commandStart() && !inPattern()) {
         groups.push(")");
         push("open", c);
         i++;
         wordStart = true;
-      } else if (c === ")" && groups[groups.length - 1] === ")") {
+      } else if (c === ")" && groups[groups.length - 1] === ")" && !inCase()) {
         groups.pop();
         push("close", c);
         i++;
         wordStart = true;
       } else if (c === "(" || c === ")") {
         // A function's `name()`, or a case pattern's `x)`: part of the line.
+        const top = cases[cases.length - 1];
+        if (c === "(" && inPattern() && (top.globs || (!wordStart && "?*+@!".includes(s[i - 1])))) top.globs++;
+        else if (c === ")" && inPattern() && top.globs) top.globs--;
+        else if (c === ")" && inPattern()) top.pattern = false;
         push("operator", c);
         i++;
         wordStart = c === ")";
@@ -218,6 +253,11 @@
       } else if (c === "`" || /^[$<>]\(/.test(rest)) {
         const end = closing(s, c === "`" ? i : i + 1);
         push("variable", s.slice(i, end));
+        i = end;
+        wordStart = false;
+      } else if (c === "$" && s[afterDollar(s, i)] === "'") {
+        const end = ansiEnd(s, afterDollar(s, i));
+        push("string", s.slice(i, end));
         i = end;
         wordStart = false;
       } else if (c === "$") {
@@ -239,7 +279,10 @@
         // A backslash keeps the character after it in the word, such as find's `\;`.
         let end = c === "\\" ? i + 2 : i + 1;
         while (end < s.length && !WORD_END.test(s[end])) end += s[end] === "\\" ? 2 : 1;
-        push("word", s.slice(i, end));
+        const word = s.slice(i, end);
+        if (wordStart && word === "case" && commandStart()) cases.push({ groups: groups.length, pattern: true, globs: 0 });
+        else if (wordStart && word === "esac" && commandStart()) cases.pop();
+        push("word", word);
         i = end;
         wordStart = false;
       }

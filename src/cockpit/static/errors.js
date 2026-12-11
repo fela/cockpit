@@ -278,6 +278,8 @@
   // Presses this page holds back until Cockpit answered the one before them (`holdLeave`): not sent yet, so
   // not kept, and leaving the page would drop them.
   const holding = new Set();
+  // Presses held up before they reach `sendAction` (`beforeSend`): not kept either.
+  const heldUp = new Set();
   let kept = 0;
   if (keeping) navigator.locks.request(PAGE_LOCK + PAGE_ID, () => new Promise(() => {}));
 
@@ -456,15 +458,17 @@
       document.body.append(note);
     }
     note.hidden = unsent.size === 0;
-    note.textContent = `${unsent.size} waiting to send`;
+    // The phone bar can drop the words after "waiting" where it is narrow (UI-24).
+    note.replaceChildren(`${unsent.size} waiting`, Object.assign(document.createElement("span"), { className: "unsent-rest", textContent: " to send" }));
     const kept = [...unsent].every((action) => stored.has(action));
     note.title = kept ? "No connection; they go once Cockpit answers, also after a reload"
       : "No connection; they go once Cockpit answers";
   }
 
-  // Leaving the page drops the actions on their way that the browser could not keep (storage blocked or full)
-  // and the presses held back behind another, so the browser asks first while any is, and Reload greys (UI-13).
-  const losesActions = () => holding.size > 0 || [...sending].some((action) => !stored.has(action));
+  // Leaving the page drops the actions on their way that the browser could not keep (storage blocked or full),
+  // the presses held back behind another and those held up before they were sent, so the browser asks first while
+  // any is, and Reload greys (UI-13).
+  const losesActions = () => holding.size > 0 || heldUp.size > 0 || [...sending].some((action) => !stored.has(action));
   (window.leaveLoses ??= []).push(losesActions);
   addEventListener("beforeunload", (event) => {
     if (losesActions()) event.preventDefault();
@@ -476,6 +480,28 @@
     holding.add(sent);
     const drop = () => holding.delete(sent);
     sent.then(drop, drop);
+  }
+
+  // A press the page holds up before it reaches `sendAction`, until `work` settles, such as a save that first waits
+  // for this device's storage (offline.js) or a press queued behind an earlier one (app.js `inTurn`): nothing keeps it
+  // for a later try yet, so leaving the page asks first. Still held up after SLOW_MS, it counts in "N waiting to send"
+  // like an action with no answer, and is logged once with `what` it sends and the browser: a press stuck in the page
+  // is the page's fault, which the user may never notice (CODE-5).
+  function beforeSend(what, work) {
+    const press = crypto.randomUUID();
+    heldUp.add(press);
+    const slow = setTimeout(() => {
+      markUnsent(press, true);
+      logError("a press held up before it was sent",
+        new Error(`${what} was still not sent ${SLOW_MS / 1000} s after the press, in ${navigator.userAgent}`));
+    }, SLOW_MS);
+    const done = () => {
+      clearTimeout(slow);
+      heldUp.delete(press);
+      markUnsent(press, false);
+    };
+    work.then(done, done);
+    return work;
   }
 
   function fetchThroughRestart(path, options) {
@@ -1062,6 +1088,7 @@
   window.sendAction = sendAction;
   window.requireConnection = requireConnection;
   window.holdLeave = holdLeave;
+  window.beforeSend = beforeSend;
   window.tellPutBack = tellPutBack;
   window.unsentTarget = unsentTarget;
   window.TRY_MS = TRY_MS;

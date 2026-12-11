@@ -1033,3 +1033,22 @@ def test_lines_count_as_markdown_counts_them() -> None:
     assert questions.asks_in("One\u2028two\u2028three\nNeeds input: pick A or B\n\n```\ncode\n```")
     assert not questions.asks_in("One\u2028two\u2028three\n```\nNeeds input: example only\n```\n\nDone.")
     assert questions.asks_in("Here is the plan.\n\nContinue?\u2028\n\n```\ncode\n```")
+
+
+def test_split_question_uses_only_the_parts_that_ask():
+    progress = "I am checking the export."
+    question, options = "Which export format?", "- CSV\n- JSON"
+    assert questions.reply_question([progress, question]) == question
+    assert questions.reply_question([progress, question, options]) == question + "\n\n" + options
+    assert questions.reply_question([progress, question, "The export works."]) == ""
+    assert questions.reply_question(["Here is an example:\n```", "Needs input: an example\n```"]) == ""
+    assert questions.reply_question(["Needs input: Should I use CSV?", "The spec says CSV, so I used it."]) == ""
+
+    question, code = ["Should I use this configuration?\n```", "Needs input: sample value\n```"]
+    assert questions.reply_question([progress, question, code]) == question + "\n\n" + code
+
+
+def test_a_quote_holding_only_code_after_a_question_keeps_the_question():
+    question, quoted = "Should I use Postgres or SQLite?", "> ```\n> example\n> ```"
+    assert questions.asks_in(question + "\n\n" + quoted)
+    assert questions.reply_question([question, quoted]) == question + "\n\n" + quoted

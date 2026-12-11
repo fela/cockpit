@@ -23,7 +23,6 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 const AGENT = { authorization: `Bearer ${"t".repeat(40)}`, "x-cockpit-as": "reopen-test", "content-type": "application/json" };
 // The harness's fake session that keeps working, so the task stays in Busy as it does while a real session answers.
@@ -34,7 +33,7 @@ const LOOKS = [
   { name: "phone", width: 390, height: 844, colorScheme: "light", phone: true },
 ];
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -197,7 +196,7 @@ async function refusedAndInTurn(page, say, reopened, state, used, { done, busy, 
   let posted = 0;
   const posting = (request) => { if (request.method() === "POST" && request.url().endsWith("/api/messages")) posted = Date.now(); };
   page.on("request", posting);
-  const finishEnds = await page.evaluate(() => { inTurn(() => new Promise((resolve) => setTimeout(resolve, 1500))); return Date.now() + 1500; });
+  const finishEnds = await page.evaluate(() => { inTurn("a finish", () => new Promise((resolve) => setTimeout(resolve, 1500))); return Date.now() + 1500; });
   await sendOf(area2).click();
   await waitFor(() => posted, (at) => at > 0, 5000);
   page.off("request", posting);
@@ -209,7 +208,7 @@ async function refusedAndInTurn(page, say, reopened, state, used, { done, busy, 
   const postedAt = [];
   const counting = (request) => { if (request.method() === "POST" && request.url().endsWith("/api/messages")) postedAt.push(Date.now()); };
   page.on("request", counting);
-  const twiceEnds = await page.evaluate(() => { inTurn(() => new Promise((resolve) => setTimeout(resolve, 1500))); return Date.now() + 1500; });
+  const twiceEnds = await page.evaluate(() => { inTurn("a finish", () => new Promise((resolve) => setTimeout(resolve, 1500))); return Date.now() + 1500; });
   await sendOf(area3).click();
   await page.waitForTimeout(300);
   const again = page.locator(".item-card .composer textarea").first();

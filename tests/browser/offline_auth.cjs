@@ -1,7 +1,7 @@
 "use strict";
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const { startPreview } = require("./work.cjs");
 
 (async () => {

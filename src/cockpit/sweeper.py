@@ -109,6 +109,7 @@ QUIET_KINDS = (
     "message.retried",
     "sweep.started",
     "sweep.finished",
+    "sweep.closing_answer_handled",
     "sweep.paused",
     "step.updated",
     "step.checked",
@@ -336,7 +337,7 @@ def resumable(conn: sqlite3.Connection, exists: SessionExists, latest_model: Cal
                                    (session_id,)).fetchone()
             latest = (row[0] if row else None) or (started[0] if started else None)
         else:
-            latest = latest_model(session_id) or store.started_models(conn).get(session_id)
+            latest = latest_model(session_id) or store.started_models(conn, [session_id]).get(session_id)
         if latest is None or latest == intended:
             return True
         log.error("sweeper session %s answered on %s instead of %s; the next launch starts a new session",
@@ -551,7 +552,7 @@ def wake_due(conn: sqlite3.Connection, now: datetime) -> Wake | None:
     if changes:
         if now - rank.parse_time(changes[-1]["at"]) < timedelta(seconds=WAKE_QUIET_SECONDS):  # ty: ignore[unsupported-operator]
             return None
-    elif not (
+    elif not store.unassigned_closing_answers(conn) and not (
         user_present(conn, now) and patterns.full_sweep_due(conn, now)
         and not sweep_launched_since(conn, now - timedelta(minutes=SLOW_GAP_MINUTES))
     ):
@@ -598,6 +599,8 @@ def describe(conn: sqlite3.Connection, event: dict[str, Any]) -> str:
         return f"{at} {user} gave feedback{target} (feedback {data['feedback_id']})"
     if kind == "sweep.requested":
         return f"{at} {who} asked for a sweep: {data['reason']}"
+    if kind == "sweep.closing_answer":
+        return f"{at} {user} chose a closing answer on item {event['item_id']}, step {event['step_id']}."
     if kind == "message.failed":
         on = f" on item {event['item_id']}" if event["item_id"] is not None else ""
         return (
@@ -683,6 +686,8 @@ def wake_text(conn: sqlite3.Connection, wake: Wake, now: datetime) -> str:
     """The wake-up message. A restart asks first for why the sweep stopped, then for a full sweep."""
     skill = config.cockpit_skill_folder()
     read = f"{skill}/SKILL.md and {skill}/references/sweep.md, since they change between sweeps,"
+    closing_answers = bool(store.unassigned_closing_answers(conn))
+    answer_note = " Read the closing answers printed by `cockpit sweep start`." if closing_answers else ""
     if wake.stopped is not None:
         started = rank.parse_time(wake.stopped["started_at"])
         last = store.sweep_last_active(conn, wake.stopped)
@@ -702,15 +707,19 @@ def wake_text(conn: sqlite3.Connection, wake: Wake, now: datetime) -> str:
         else:
             kind = "a light sweep"
         if not wake.changes:
+            why = (
+                "a closing answer needs an owner" if closing_answers
+                else f"the board is quiet, and {user_name()} has Cockpit open"
+            )
             return (
-                f"Cockpit wake-up: the board is quiet, and {user_name()} has Cockpit open. Read {read} and run {kind}"
-                f' (section "Sweep"). {user_clock(now)}'
+                f"Cockpit wake-up: {why}. Read {read} and run {kind}"
+                f' (section "Sweep"). {user_clock(now)}{answer_note}'
             )
         header = (
             f"Cockpit wake-up: the board changed after the last sweep started. Read {read} and run {kind}"
             ' (section "Sweep"), starting from these changes.'
         )
-    header += " " + user_clock(now)
+    header += f" {user_clock(now)}{answer_note}"
     if not wake.changes:
         return header
     shown = wake.changes[-WAKE_LINES:]
@@ -951,7 +960,8 @@ def fill_text(full_due: bool, now: datetime) -> str:
         f" {name} has Cockpit open. Read"
         f" {config.cockpit_skill_folder()}/SKILL.md and {config.cockpit_skill_folder()}/references/sweep.md,"
         f" since they change between sweeps, and run {kind}: find work {name} can do now and get it ready, and"
-        f" prepare new work as a step when little else is coming. {user_clock(now)}"
+        " prepare new work as a step when little else is coming. Handle any closing answers printed by"
+        f" `cockpit sweep start` first. {user_clock(now)}"
     )
 
 

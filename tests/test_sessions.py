@@ -181,6 +181,22 @@ def test_listing_usage_searches_once_and_keeps_transcripts_current(tmp_path, mon
     assert sessions.last_message(SESSION_A) == "new session"
 
 
+def test_listing_usage_decodes_only_the_newest_entries_of_a_long_transcript(tmp_path, monkeypatch):
+    """Every page build reads each working session's usage, and its transcript tail holds many entries."""
+    monkeypatch.setattr(sessions, "PROJECTS_DIR", tmp_path)
+    newest = assistant("newest", text("Done.")) | {"effort": "high", "timestamp": "2026-01-06T10:00:00.500Z"}
+    newest["message"]["model"] = "claude-opus-5-5"
+    older = [{"type": "user", "message": {"role": "user", "content": f"step {n}"}} for n in range(500)]
+    write_transcript(tmp_path, [*older, newest])
+    loads = json.loads
+    decoded = []
+    monkeypatch.setattr(sessions.json, "loads", lambda line: decoded.append(line) or loads(line))
+    usage = sessions.transcript_usages([SESSION])[SESSION]
+    assert (usage.model, usage.effort, usage.stop) == ("claude-opus-5-5", "high", None)
+    assert usage.answer is not None
+    assert len(decoded) < 5
+
+
 def test_the_transcript_search_finds_what_the_glob_finds(tmp_path, monkeypatch):
     """The search replaced PROJECTS_DIR.glob("*/*.jsonl") and must find the same files."""
     monkeypatch.setattr(sessions, "PROJECTS_DIR", tmp_path)

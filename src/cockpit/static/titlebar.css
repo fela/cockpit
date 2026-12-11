@@ -1,0 +1,42 @@
+/* The installed app's window without Chrome's title bar (UI-79): the manifest asks Chrome for its window controls
+   overlay, so the page runs up to the window's top edge and Chrome draws the window's buttons over it. The main
+   page's task view moves up. A rail or header keeps its content below the buttons and stretches only its ground up
+   behind them, and that strip moves the window when dragged. A page inside the main page's frames or overlays
+   keeps its layout. */
+@media (display-mode: window-controls-overlay) {
+  :root:not(.center-frame) body:not(.pages-overlay-mode, .briefing-overlay-mode) .top { padding-top: env(titlebar-area-height, 0px); }
+  :root:not(.center-frame) body:not(.pages-overlay-mode, .briefing-overlay-mode) .rail { padding-top: calc(10px + env(titlebar-area-height, 0px)); }
+  :root:not(.center-frame) body:not(.pages-overlay-mode, .briefing-overlay-mode) :is(.top, .rail)::before {
+    content: ""; position: absolute; top: 0; left: 0; right: 0; height: env(titlebar-area-height, 0px);
+    -webkit-app-region: drag; app-region: drag;
+  }
+  /* A helper page beside its rail (page-rail.css) starts its controls near the top right, where Chrome's buttons
+     sit, so its content stays below the buttons too. */
+  @supports selector(::details-content) {
+    @media (min-width: 1280px) {
+      :root:not(.center-frame) body:not([data-layout="sidebar"], .pages-overlay-mode, .briefing-overlay-mode) { padding-top: env(titlebar-area-height, 0px); }
+    }
+  }
+  /* A narrow window shows the list and an item as two screens, as a phone does, so each screen's bar starts below
+     the buttons. */
+  @media (max-width: 1000px) {
+    body[data-layout="sidebar"] .phone-bar { min-height: calc(48px + env(titlebar-area-height, 0px)); padding-top: env(titlebar-area-height, 0px); }
+    body[data-layout="sidebar"] .session-head { top: calc(48px + env(titlebar-area-height, 0px)); }
+    body[data-layout="sidebar"]:not(.phone-list) .toast { top: calc(4px + env(titlebar-area-height, 0px)); }
+    body[data-layout="sidebar"] .next-card > .resorted-pin { top: calc(72px + env(titlebar-area-height, 0px) - var(--drop)); }
+    body[data-layout="sidebar"] .phone-bar::before {
+      content: ""; position: absolute; top: 0; left: 0; right: 0; height: env(titlebar-area-height, 0px);
+      -webkit-app-region: drag; app-region: drag;
+    }
+  }
+  /* A helper page opened over the main page, and a shared page opened from a step, keep their close keys below
+     Chrome's buttons; so does the step's card beside a shared page. */
+  .center-layer, .page-overlay { padding-top: env(titlebar-area-height, 0px); }
+  .center-layer::before, .page-overlay::before {
+    content: ""; position: absolute; top: 0; left: 0; right: 0; height: env(titlebar-area-height, 0px);
+    -webkit-app-region: drag; app-region: drag;
+  }
+  .page-overlay-frame.page-overlay-next { top: env(titlebar-area-height, 0px); }
+  .page-overlay-close { top: calc(10px + env(titlebar-area-height, 0px)); }
+  html.page-beside main.layout { padding-top: env(titlebar-area-height, 0px); }
+}

@@ -265,6 +265,8 @@ class Transcript:
     other: list[OtherCall] = field(default_factory=list)
     # What its priced calls, a subagent's too, cost per hour they ran in, keyed by the hour's start "YYYY-MM-DDTHH".
     by_hour: dict[str, float] = field(default_factory=dict)
+    # The message ids of all its replies, also those another transcript counted, as a copy of a session repeats them.
+    replies: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -534,7 +536,9 @@ class SpendIndex:
 
     def load(self, path: Path, now: datetime) -> None:
         """Start from what `save` saved in `path`, without the transcripts a fresh count would not read: those gone
-        from disk, unreadable or last written before HORIZON_DAYS, and the message ids they counted."""
+        from disk, unreadable or last written before HORIZON_DAYS, and the message ids they counted. A kept transcript
+        that shares a reply with a dropped one is dropped too, so the next refresh reads it again and counts the reply
+        from the transcripts that hold it, as a fresh count does."""
         state = resume.load(path, "Claude")
         if state is None:
             return
@@ -543,10 +547,22 @@ class SpendIndex:
         kept: dict[Path, Transcript] = {}
         for file, known in files.items():
             try:
-                if file.stat().st_mtime >= oldest:
-                    kept[file] = known
+                stat = file.stat()
             except OSError:
                 continue
+            if stat.st_mtime < oldest:
+                continue
+            if stat.st_size < known.offset:
+                # Replaced while Cockpit was down, as by a restore from a copy taken before Cockpit's last save.
+                log.warning("%s shrank from %d to %d bytes while Cockpit was down; Claude use keeps what it read",
+                            file, known.offset, stat.st_size)
+                known.offset = stat.st_size
+            kept[file] = known
+        # Several transcripts can add to one reply's count: one its call and input, others its later output.
+        lost = set().union(*(known.replies for file, known in files.items() if file not in kept))
+        while sharing := [file for file, known in kept.items() if known.replies & lost]:
+            for file in sharing:
+                lost |= kept.pop(file).replies
         counted_by = {id(known) for known in kept.values()}
         for model in sorted(unpriced):
             log.error("no price for Claude model %r; its calls count as $0", model)
@@ -688,6 +704,7 @@ class SpendIndex:
         # output count grows from entry to entry, so a later entry counts the output it adds.
         seen = self._seen.get(call.message_id)
         counted = None if seen is None else seen[0]
+        known.replies.add(call.message_id)
         output = int(call.usage.get("output_tokens") or 0)
         if call.model.startswith("<") or (counted is not None and output <= counted):
             return
@@ -878,7 +895,7 @@ class SpendIndex:
         chosen or not (`claude` false), and its `back` says whether the latest own call was on a Claude model again."""
         if self.ready_at is None:
             return None
-        since = (now - timedelta(hours=WRONG_MODEL_HOURS)).strftime("%Y-%m-%dT%H:%M:%S")
+        since = _wrong_model_since(now)
         rows = []
         # The settings files are read outside the lock, once per folder.
         settings_models: dict[str, list[str]] = {}
@@ -915,6 +932,13 @@ class SpendIndex:
             )
         rows.sort(key=lambda row: row["last"], reverse=True)
         return rows
+
+    def recent_sessions(self, now: datetime) -> list[str]:
+        """The sessions with an own call in the last WRONG_MODEL_HOURS, the only ones wrong_models can show, so a caller
+        reads the chosen models of these alone."""
+        since = _wrong_model_since(now)
+        return [session.session_id for session in self._session_models()
+                if any(calls.last >= since for calls in session.per_model.values())]
 
     def _session_models(self) -> list[SessionModels]:
         """Each session's own calls by model over all its transcripts, worked out once per change to the index."""
@@ -1051,6 +1075,10 @@ def _minutes_before(stamp: str, minutes: int) -> str:
     return at.strftime("%Y-%m-%dT%H:%M:%S")
 
 
+def _wrong_model_since(now: datetime) -> str:
+    return (now - timedelta(hours=WRONG_MODEL_HOURS)).strftime("%Y-%m-%dT%H:%M:%S")
+
+
 def _since(calls: list[tuple[str, float]], since: str) -> list[tuple[str, float]]:
     return [(stamp, usd) for stamp, usd in calls if stamp >= since]
 
@@ -1061,6 +1089,7 @@ def refresh_codex_forever(codex_index: codex.CodexIndex, saved: Path) -> None:
     except Exception:
         log.exception("resuming Codex use from %s failed; counting it all again", saved)
     saved_at: float | None = None
+    saved_version: int | None = None
     while True:
         started = time.monotonic()
         try:
@@ -1069,18 +1098,22 @@ def refresh_codex_forever(codex_index: codex.CodexIndex, saved: Path) -> None:
             log.exception("counting Codex use from its session files failed")
         else:
             log.info("Codex use counted in %.1f s", time.monotonic() - started)
-            if saved_at is None or time.monotonic() - saved_at >= SAVE_SECONDS:
+            version = codex_index.version()
+            if version != saved_version and (saved_at is None or time.monotonic() - saved_at >= SAVE_SECONDS):
                 saved_at = time.monotonic()
-                save_timed(codex_index.save, saved, "Codex")
+                if save_timed(codex_index.save, saved, "Codex"):
+                    saved_version = version
         time.sleep(REFRESH_SECONDS)
 
 
-def save_timed(save: Callable[[Path], None], path: Path, what: str) -> None:
-    """Run `save` on `path`, logging how long it took; a failed save is logged and the counting goes on."""
+def save_timed(save: Callable[[Path], None], path: Path, what: str) -> bool:
+    """Run `save` on `path`, logging how long it took, and say whether it saved; a failed save is logged and the
+    counting goes on."""
     started = time.monotonic()
     try:
         save(path)
     except Exception:
         log.exception("saving %s use to %s failed; a restart resumes from the last save", what, path)
-    else:
-        log.info("%s use saved in %.1f s (%.0f MB)", what, time.monotonic() - started, path.stat().st_size / 1e6)
+        return False
+    log.info("%s use saved in %.1f s (%.0f MB)", what, time.monotonic() - started, path.stat().st_size / 1e6)
+    return True

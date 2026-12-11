@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { startPreview } = require("./work.cjs");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 
 const ID = "11111111-1111-4111-8111-111111111111";
 const BASH_ID = "22222222-2222-4222-8222-222222222222";

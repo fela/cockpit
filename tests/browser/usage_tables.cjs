@@ -1,10 +1,10 @@
 // Usage builds its detailed tables on opening, and keeps period, measure and rank links current.
-// Run with PLAYWRIGHT_MODULE and BROWSER_EXECUTABLE as described in tests/browser/README.md.
+// Run with node tests/browser/usage_tables.cjs after scripts/install-playwright.sh (tests/browser/README.md).
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const STATIC = path.resolve(__dirname, "../../src/cockpit/static");
 const stamp = new Date().toISOString();
 const use = {
@@ -13,6 +13,15 @@ const use = {
   calls: 1, usd: 0.02, week_percent: 0.001, plan_usd: 0.0005,
   subagent_usd: 0, woken_usd: 0, misses: 0, miss_tokens: 0, miss_usd: 0, paused_miss_usd: 0,
 };
+// An agent's use over `count` sessions, the first using the most tokens.
+function agent(provider, name, count) {
+  const sessions = Array.from({ length: count }, (_, i) => ({ session_id: `${provider}-${i}`, name: `${name} session ${i + 1}`,
+    title: "", cwd: "/example/parser", models: ["default"], turns: 1, first: stamp, last: stamp,
+    tokens: { fresh: count - i, cached: 0, output: 1, reasoning: 0 } }));
+  const total = { fresh: sessions.reduce((sum, row) => sum + row.tokens.fresh, 0), cached: 0, output: count, reasoning: 0 };
+  return { provider, name, total, turns: count, sessions };
+}
+let geminiSessions = 30;
 function report(period) {
   return {
     period, ready_at: stamp, since: stamp, total: use,
@@ -25,6 +34,7 @@ function report(period) {
     codex: { calls: 0, sessions: [], accounts: [], total: { fresh: 0, cached: 0, output: 0, reasoning: 0 },
       week_percent: 0, weeks: 0 },
     daily: { since: new Date(Date.now() - 30 * 86400e3).toISOString(), hours: [], codex_hours: [], steps: [] },
+    agents: [agent("gemini", "Gemini", geminiSessions), agent("grok", "Grok", 27)],
   };
 }
 async function main() {
@@ -34,6 +44,7 @@ async function main() {
       const page = await browser.newPage({ viewport: { width, height: 900 } });
       const errors = [];
       let refreshing = true;
+      geminiSessions = 30;
       page.on("pageerror", (error) => { errors.push(error.message); console.error(error.message); });
       await page.route("http://localhost/**", async (route) => {
         const url = new URL(route.request().url());
@@ -61,6 +72,23 @@ async function main() {
       assert.match(await page.locator(".sessions-table").textContent(), /API price/);
       await page.getByRole("button", { name: "Plan price", exact: true }).click();
       assert.match(await page.locator(".sessions-table").textContent(), /Plan price/);
+      // Each agent's table has its own Show all, which opens that table alone.
+      const agentRows = () => page.$$eval("#spend-agents .codex-table", (tables) => tables.map((table) => table.tBodies[0].rows.length));
+      const agentButtons = page.locator("#spend-agents .link-button");
+      assert.deepEqual(await agentButtons.allTextContents(), ["Show all 30", "Show all 27"]);
+      assert.deepEqual(await agentRows(), [25, 25]);
+      await agentButtons.first().focus();
+      await page.keyboard.press("Enter");
+      assert.deepEqual(await agentRows(), [30, 25]);
+      assert.deepEqual(await agentButtons.allTextContents(), ["Show fewer", "Show all 27"]);
+      assert.equal(await page.evaluate(() => document.activeElement.dataset.focus), "show-all:agents:gemini",
+        "the redrawn Show fewer keeps focus");
+      // A refresh that leaves the table too short for its button hands focus to the table's heading.
+      geminiSessions = 20;
+      await page.evaluate(() => load());
+      await page.waitForFunction(() => document.querySelectorAll("#spend-agents .link-button").length === 1);
+      assert.deepEqual(await page.evaluate(() => [document.activeElement.dataset.focus, document.activeElement.textContent]),
+        ["heading:agents:gemini", "Session"], "focus moves to the table heading");
       await page.locator("#spend-more > summary").click();
       await page.getByRole("button", { name: "7 days", exact: true }).click();
       await page.waitForFunction(() => document.querySelector("#spend-lede").textContent.startsWith("The last 7 days"));
@@ -71,7 +99,7 @@ async function main() {
       const numbers = await page.evaluate(() => [dollars(4.2), dollars(138), percent(0.04), percent(4.3), tokens(175000), axisFigure(2000)]);
       assert.deepEqual(numbers, ["$4.20", "$138", "0.04 %", "4.3 %", "175 k", "2,000"]);
       assert.deepEqual(errors, []);
-      console.log(`pass: ${width}px deferred tables, current period and measure, rank links and figure text`);
+      console.log(`pass: ${width}px deferred tables, current period and measure, rank links, figure text, Show all per agent and its focus after a refresh`);
       await page.close();
     }
   } finally { await browser.close(); }

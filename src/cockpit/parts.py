@@ -5,6 +5,9 @@ file exists when the server starts. Its hooks here (provider_availability, codex
 without a hub unless the server built the hub's part for that database (hub.reader_for), so a setup read again later
 changes nothing until a restart.
 
+Flashcards are a public part too (flashcards.py), on when the setup file has a [flashcards] table
+(config.FlashcardsSetup). Their command is always in the CLI, and the part creates its tables as it starts (flashcards.create_tables).
+
 An install's own parts live in the package `cockpit.private`, which a copy of Cockpit may lack. Its `PARTS` lists the
 part factories, its `SETUP_TABLES` the setup-file tables the parts read, its `create_tables` the database tables the
 parts keep, its `HIDDEN_ITEMS` the items they keep off the main page, its `COMMANDS` the commands the parts add to
@@ -181,15 +184,21 @@ def _has_hub() -> bool:
 
 def installed() -> list[Factory]:
     """The part factories of this install: the hub's when the setup has a [hub] table whose key file exists, then the
-    private package's."""
-    public: list[Factory] = []
+    private package's, then the flashcards' when the setup has a [flashcards] table."""
+    from cockpit import config
+
+    factories: list[Factory] = []
     if _has_hub():
         from cockpit import hub_part
 
-        public.append(hub_part.part)
-    if importlib.util.find_spec(PACKAGE) is None:
-        return public
-    return public + importlib.import_module(PACKAGE).PARTS
+        factories.append(hub_part.part)
+    if importlib.util.find_spec(PACKAGE) is not None:
+        factories += importlib.import_module(PACKAGE).PARTS
+    if config.setup().flashcards is not None:
+        from cockpit import flashcards
+
+        factories.append(flashcards.part)
+    return factories
 
 
 def setup_tables() -> dict[str, TableReader]:
@@ -216,10 +225,12 @@ def hidden_items(conn: sqlite3.Connection) -> set[int]:
 
 
 def commands() -> list[Command]:
-    """The commands this install's parts add to the `cockpit` CLI: none in a copy without the private package."""
+    """The commands this install's parts add to the `cockpit` CLI: the private package's, then the flashcards'."""
+    from cockpit import flashcards_command
+
     if importlib.util.find_spec(PACKAGE) is None:
-        return []
-    return importlib.import_module(PACKAGE).COMMANDS
+        return [flashcards_command.COMMAND]
+    return [*importlib.import_module(PACKAGE).COMMANDS, flashcards_command.COMMAND]
 
 
 def model_routes() -> dict[tuple[str, str, str], str]:

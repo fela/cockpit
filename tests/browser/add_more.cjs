@@ -20,10 +20,9 @@ const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -126,7 +125,7 @@ async function main() {
       await add.click();
       await recent.waitFor();
       await recent.locator("button", { hasText: "Add more" }).click();
-      await page.locator("#add-box .add-head .link-button").click();
+      await page.locator("#add-box .add-page-head .link-button").click();
       check(`${width} px: New item instead goes back to a new item`, await page.locator('#add-box textarea[data-key="add:new"]').isVisible(), "no new-item box");
       await page.locator("#add-box .add-recent button", { hasText: "Open" }).click();
       check(`${width} px: Open closes the box`, await dialog.isHidden(), "still open");

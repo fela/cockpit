@@ -29,7 +29,7 @@ const context = vm.createContext({
   },
   location: {}, RESTARTING_WORDS: "Cockpit may be restarting",
   metAwaySince: (at) => awayFrom !== Infinity && awayFrom >= at,
-  setTimer() {},
+  setTimer() {}, drawNow() {},
 });
 for (const [name, prefix] of [["apiStart", "async "], ["answer", ""], ["refused", ""], ["sendTimer", ""]]) {
   vm.runInContext(extract(name, prefix), context);
@@ -122,4 +122,16 @@ for (const [name, prefix] of [["apiStart", "async "], ["answer", ""], ["refused"
   });
   assert.equal(requests.length, 15);
   console.log("pass: a queued press that expires while Cockpit was out of reach says so, for the restart filter");
+
+  // A late answer to the idle question pauses the step when a pause came after it (`answerIdle`), unless a play came
+  // later still: that play's timer runs on.
+  context.ui.timerSent = Promise.resolve(null);
+  context.ui.lastPause = { stepId: 621, at: now };
+  replies = [ok];
+  await context.sendTimer(622, true);
+  assert.equal(context.ui.lastPause?.stepId, 621, "a play of another step keeps this step's pause");
+  replies = [ok];
+  await context.sendTimer(621, true);
+  assert.equal(context.ui.lastPause, null, "a play of the step must clear its earlier pause");
+  console.log("pass: a play after a pause leaves no pause for a late idle answer to repeat");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

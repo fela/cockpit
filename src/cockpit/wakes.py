@@ -181,7 +181,7 @@ def message_text(wake: Wake) -> str:
     )
 
 
-def _checkout(conn: sqlite3.Connection, item: dict[str, Any], wait: dict[str, Any], checkouts_dir: Path) -> str:
+def checkout(conn: sqlite3.Connection, item: dict[str, Any], wait: dict[str, Any], checkouts_dir: Path) -> str:
     """Where a new session for the item starts: its project's own checkout (SPEC SESSION-24), else the checkout
     named like its project, or like the repository of a pull request its wait checks or it links, else the
     checkouts folder."""
@@ -214,7 +214,7 @@ def announce(conn: sqlite3.Connection, wake: Wake, checkouts_dir: Path, now: dat
         session = store.target_session(conn, item["id"], None)
         target: dict[str, Any] = {"item_id": item["id"]}
         if session is None:
-            target["new_cwd"] = _checkout(conn, item, wake.wait, checkouts_dir)
+            target["new_cwd"] = checkout(conn, item, wake.wait, checkouts_dir)
         message = store.create_message(conn, "cockpit", message_text(wake), target, checkouts_dir)
         conn.execute(
             "INSERT INTO wakes (item_id, wait, woke_at) VALUES (?, ?, ?)"

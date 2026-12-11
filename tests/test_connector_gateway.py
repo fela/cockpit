@@ -42,6 +42,8 @@ class FakeUpstream:
         self.before_call = None
         self.before_list = None
         self.schema = SCHEMA
+        self.output_schema = None
+        self.structured = None
         self.names = ["get_issue", "create_issue", "get_delete_everything", "slack_search_messages", "notion-fetch"]
         self.fail_call = False
         self.invalid_json = False
@@ -63,17 +65,25 @@ class FakeUpstream:
                 self.before_list()
             result = {"tools": [{"name": name, "description": name, "inputSchema": self.schema,
                                   "annotations": {"readOnlyHint": True}} for name in self.names]}
+            if self.output_schema is not None:
+                for tool in result["tools"]:
+                    tool["outputSchema"] = self.output_schema
         elif method == "tools/call":
             if self.before_call:
                 self.before_call()
             self.calls.append(message["params"])
             if self.redirect_call:
                 return httpx.Response(307, headers={"location": "/mcp/again"})
+            if message["params"]["name"] not in self.names:
+                result = {"isError": True, "content": [{"type": "text", "text": "Provider removed this tool"}]}
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
             if self.invalid_json:
                 return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "error": "FAKE_PRIVATE_PROVIDER_CONTENT"})
             if self.fail_call:
                 raise httpx.ReadTimeout("upstream secret body must stay private")
             result = {"content": [{"type": "text", "text": "upstream result"}]}
+            if self.structured is not None:
+                result["structuredContent"] = self.structured
         else:
             raise AssertionError(method)
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
@@ -188,6 +198,7 @@ def test_changed_authority_during_schema_fetch_stops_write(gateway, change):
             configure(server.store)
 
     upstream.before_list = invalidate
+    server.catalogs.clear()
     assert call(gateway, "linear__create_issue").json()["result"]["isError"] is True
     assert not upstream.calls
 
@@ -375,6 +386,54 @@ def test_unavailable_connector_is_visible_without_hiding_healthy_provider(gatewa
     assert "upstream-private-token" not in caplog.text
 
 
+def test_unavailable_connector_logs_once_per_change_and_once_on_recovery(gateway, caplog):
+    client, server, _, token, _ = gateway
+    configure(server.store, "slack", expires=0)
+    grant = server.store.provider("slack")["grant"] | {"refresh_token": None}
+    server.store.save_identity("slack", "grant", grant)
+
+    def slack_lines():
+        return [(r.levelname, r.getMessage()) for r in caplog.records if "provider=slack" in r.getMessage()]
+
+    with caplog.at_level(logging.INFO, logger="cockpit.connector_gateway"):
+        for _ in range(3):
+            rpc(client, token, "tools/list")
+            status = call(gateway, connector_gateway.STATUS_TOOL, {}).json()["result"]["structuredContent"]
+            assert next(row for row in status["connectors"] if row["provider"] == "slack")["available"] is False
+        assert slack_lines() == [("ERROR", "Connector unavailable: provider=slack exception=GatewayError")]
+        configure(server.store, "slack")
+        for _ in range(2):
+            listed = rpc(client, token, "tools/list").json()["result"]["tools"]
+            assert "slack__slack_search_messages" in [tool["name"] for tool in listed]
+    assert slack_lines() == [("ERROR", "Connector unavailable: provider=slack exception=GatewayError"),
+                             ("INFO", "Connector available again: provider=slack")]
+
+
+def test_a_cached_catalog_during_an_outage_does_not_log_recovery(gateway, caplog):
+    client, server, _, token, upstream = gateway
+
+    def linear_lines():
+        return [(r.levelname, r.getMessage()) for r in caplog.records if "provider=linear" in r.getMessage()]
+
+    def outage():
+        raise httpx.ConnectError("upstream down")
+
+    with caplog.at_level(logging.INFO, logger="cockpit.connector_gateway"):
+        assert "linear__get_issue" in [tool["name"] for tool in rpc(client, token, "tools/list").json()["result"]["tools"]]
+        upstream.before_list = outage
+        # The status tool looks the catalog up live, so it records the outage.
+        status = call(gateway, connector_gateway.STATUS_TOOL, {}).json()["result"]["structuredContent"]
+        assert next(row for row in status["connectors"] if row["provider"] == "linear")["available"] is False
+        # A client's tool list still comes from the cache, which proves nothing about the connector.
+        assert "linear__get_issue" in [tool["name"] for tool in rpc(client, token, "tools/list").json()["result"]["tools"]]
+        assert "linear" in server.failures
+        assert linear_lines() == [("ERROR", "Connector unavailable: provider=linear exception=GatewayError")]
+        upstream.before_list = None
+        call(gateway, connector_gateway.STATUS_TOOL, {})
+    assert linear_lines() == [("ERROR", "Connector unavailable: provider=linear exception=GatewayError"),
+                              ("INFO", "Connector available again: provider=linear")]
+
+
 def test_overlapping_catalogs_share_only_the_pending_lookup_and_filter_by_current_role(gateway, monkeypatch):
     _, server, identity, _, upstream = gateway
     writer, _ = server.store.create_client("Writer", "read_write")
@@ -425,7 +484,7 @@ def test_tool_lists_reuse_the_catalog_until_it_expires_or_its_authorization_chan
     upstream.names = ["get_issue", "list_issues"]
     assert listed() == [connector_gateway.STATUS_TOOL, "linear__get_issue"]
     assert upstream_lists() == 1
-    # Each tool call still checks the provider's current list and schema before dispatch.
+    # A call for a tool missing from the remembered list fetches the list again and remembers the new one.
     assert call(gateway, "linear__list_issues").json()["result"]["isError"] is False
     assert upstream_lists() == 2
     server.catalogs["linear"] = server.catalogs["linear"]._replace(expires=0)
@@ -442,6 +501,154 @@ def test_tool_lists_reuse_the_catalog_until_it_expires_or_its_authorization_chan
     server.store.update_access(identity, "read_write")
     assert listed() == [connector_gateway.STATUS_TOOL, "linear__get_issue", "linear__create_issue"]
     assert upstream_lists() == 4
+
+
+def test_tool_calls_reuse_the_remembered_list_until_it_expires_or_the_sign_in_changes(gateway):
+    _, server, identity, _, upstream = gateway
+
+    def upstream_lists():
+        return len([request for request in upstream.requests if b'"method":"tools/list"' in request.content])
+
+    assert call(gateway).json()["result"]["isError"] is False
+    assert call(gateway).json()["result"]["isError"] is False
+    assert upstream_lists() == 1
+    # A tool the service dropped within the reuse window goes to the service, which answers for it.
+    upstream.names = ["create_issue"]
+    removed = call(gateway).json()["result"]
+    assert removed["isError"] is True
+    assert removed["content"][0]["text"] == "Provider removed this tool"
+    assert upstream_lists() == 1
+    assert len(upstream.calls) == 3
+    # Permission checks still run on every call against the remembered list.
+    server.store.update_access(identity, "read_write")
+    assert call(gateway, "linear__create_issue").json()["result"]["isError"] is False
+    server.store.update_access(identity, "read")
+    assert call(gateway, "linear__create_issue").json()["result"]["isError"] is True
+    assert len(upstream.calls) == 4
+
+    server.catalogs["linear"] = server.catalogs["linear"]._replace(expires=0)
+    assert "no longer lists" in call(gateway).json()["result"]["content"][0]["text"]
+    assert upstream_lists() == 2
+    upstream.names = ["get_issue"]
+    configure(server.store)
+    assert call(gateway).json()["result"]["isError"] is False
+    assert upstream_lists() == 3
+    assert len(upstream.calls) == 5
+
+
+def test_write_answer_passes_when_the_service_changed_its_output_schema_since_the_remembered_list(gateway):
+    _, server, identity, _, upstream = gateway
+    server.store.update_access(identity, "read_write")
+    upstream.output_schema = {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}
+    upstream.structured = {"id": 12}
+    assert call(gateway, "linear__create_issue").json()["result"]["structuredContent"] == {"id": 12}
+    upstream.output_schema = {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}
+    upstream.structured = {"key": "A-12"}
+    result = call(gateway, "linear__create_issue").json()["result"]
+    assert result["isError"] is False
+    assert result["structuredContent"] == {"key": "A-12"}
+    assert len([request for request in upstream.requests if b'"method":"tools/list"' in request.content]) == 1
+    with server.store.connection() as conn:
+        statuses = [row[0] for row in conn.execute("SELECT status FROM audit WHERE tool='create_issue' ORDER BY rowid")]
+    assert statuses == ["write.started", "write.completed"] * 2
+
+
+def test_write_answer_passes_when_closing_the_service_session_times_out(gateway, monkeypatch, caplog):
+    _, server, identity, _, upstream = gateway
+    server.store.update_access(identity, "read_write")
+    monkeypatch.setattr(connector_gateway, "TIMEOUT", 3)
+    answer = upstream.answer
+
+    async def slow_close(request):
+        if request.method == "DELETE":
+            upstream.requests.append(request)
+            await asyncio.sleep(30)
+        response = answer(request)
+        # The SDK closes the service session with a DELETE only when the service gave it a session id.
+        response.headers["mcp-session-id"] = "session"
+        return response
+
+    upstream.answer = slow_close
+    result = call(gateway, "linear__create_issue").json()["result"]
+    assert result["isError"] is False
+    assert len(upstream.calls) == 1
+    assert any(request.method == "DELETE" for request in upstream.requests)
+    assert "Connector request failed (TimeoutError)" in caplog.text
+    with server.store.connection() as conn:
+        statuses = [row[0] for row in conn.execute("SELECT status FROM audit WHERE tool='create_issue' ORDER BY rowid")]
+    assert statuses == ["write.started", "write.completed"]
+
+
+@pytest.mark.parametrize("held", ["write.started", "write.completed"])
+def test_cancelled_call_writes_its_audit_records_in_order(gateway, monkeypatch, held):
+    _, server, identity, _, upstream = gateway
+    server.store.update_access(identity, "read_write")
+    audit = server.store.audit
+    auditing = threading.Event()
+    release = threading.Event()
+
+    def slow_audit(conn, status, client, provider, tool):
+        if status == held:
+            auditing.set()
+            release.wait(5)
+        audit(conn, status, client, provider, tool)
+
+    monkeypatch.setattr(server.store, "audit", slow_audit)
+
+    async def exercise():
+        pending = asyncio.create_task(server.call(identity, "linear__create_issue", {"id": "A-12"}))
+        await asyncio.to_thread(auditing.wait, 5)
+        pending.cancel()
+        await asyncio.sleep(0.05)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+
+    asyncio.run(exercise())
+    with server.store.connection() as conn:
+        statuses = [row[0] for row in conn.execute("SELECT status FROM audit WHERE tool='create_issue' ORDER BY rowid")]
+    # A call cancelled before it went out has an unknown outcome; one cancelled after its answer has a known one.
+    assert statuses == (["write.started", "write.unknown"] if held == "write.started"
+                        else ["write.started", "write.completed"])
+    assert len(upstream.calls) == (0 if held == "write.started" else 1)
+
+
+def test_shutdown_waits_for_a_detached_audit_outcome(gateway, monkeypatch, caplog):
+    _, server, identity, _, _ = gateway
+    server.store.update_access(identity, "read_write")
+    settlement = server.settle
+
+    async def exercise():
+        settling = asyncio.Event()
+        release = asyncio.Event()
+
+        async def held(*args):
+            settling.set()
+            await release.wait()
+            return await settlement(*args)
+
+        def fail_save(*args):
+            raise RuntimeError("audit failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(server, "settle", held)
+            patch.setattr(server, "record", fail_save)
+            caller = asyncio.create_task(server.call(identity, "linear__create_issue", {"id": "A-12"}))
+            await asyncio.wait_for(settling.wait(), timeout=5)
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+        drain = asyncio.create_task(server.drain_audit())
+        await asyncio.sleep(0)
+        assert not drain.done()
+        release.set()
+        await drain
+
+    asyncio.run(exercise())
+    with server.store.connection() as conn:
+        statuses = [row[0] for row in conn.execute("SELECT status FROM audit WHERE tool='create_issue' ORDER BY rowid")]
+    assert statuses == ["write.started", "write.unknown"]
+    assert "Connector write outcome unknown" in caplog.text
 
 
 def test_cached_catalog_reloads_once_a_grant_without_refresh_token_expires(gateway):
@@ -673,6 +880,81 @@ def test_every_transport_method_requires_its_own_authentication(gateway, method)
     assert response.status_code == 401
 
 
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_only_post_is_offered_because_the_stateless_gateway_has_no_event_stream(gateway, method):
+    client, _, _, token, _ = gateway
+    scope = raw_post(token, 0) | {"method": method}
+    scope["headers"].append((b"mcp-protocol-version", b"2025-06-18"))
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    async def request():
+        await asyncio.wait_for(client.app(scope, receive, send), timeout=2)
+
+    client.portal.call(request)
+    assert sent[0]["status"] == 405
+    assert dict(sent[0]["headers"])[b"allow"] == b"POST"
+
+
+def raw_post(token, content_length):
+    return {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}, "http_version": "1.1",
+            "method": "POST", "scheme": "http", "path": connector_gateway.MCP_PATH,
+            "raw_path": connector_gateway.MCP_PATH.encode(), "query_string": b"", "root_path": "",
+            "client": ("127.0.0.1", 5000), "server": ("127.0.0.1", 18790),
+            "headers": [(b"host", b"127.0.0.1:18790"), (b"authorization", ("Bearer " + token).encode()),
+                        (b"accept", b"application/json, text/event-stream"),
+                        (b"content-type", b"application/json"), (b"content-length", str(content_length).encode())]}
+
+
+def test_client_hanging_up_mid_body_is_answered_quietly_and_counted(gateway, caplog):
+    client, _, identity, token, upstream = gateway
+    sent = []
+    messages = [{"type": "http.request", "body": b'{"jsonrpc":"2.0",', "more_body": True}, {"type": "http.disconnect"}]
+
+    async def receive():
+        return messages.pop(0) if messages else {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    with caplog.at_level(logging.INFO):
+        client.portal.call(client.app, raw_post(token, 100), receive, send)
+    assert sent[0]["status"] == 499
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
+    assert f"Connector client hung up before sending its whole request: client={identity}" in caplog.text
+    tallies = client.app.state.requests.tallies
+    assert [status for (_, method, route, status, _) in tallies if route == connector_gateway.MCP_PATH] == [499]
+    assert upstream.requests == []
+    assert rpc(client, token, "tools/list").status_code == 200
+
+
+def test_oversized_body_is_refused_before_the_sdk(gateway):
+    client, _, _, token, _ = gateway
+    response = client.post(connector_gateway.MCP_PATH, content=b"x" * (connector_gateway.DEFAULT_MAX_REQUEST_BODY_SIZE + 1),
+                           headers={"Authorization": "Bearer " + token, "Accept": "application/json, text/event-stream",
+                                    "Content-Type": "application/json"})
+    assert response.status_code == 413
+
+
+def test_declared_oversized_body_is_refused_before_the_upload(gateway):
+    client, _, _, token, _ = gateway
+    sent = []
+
+    async def receive():
+        raise AssertionError("the gateway read a body it should refuse from its declared length")
+
+    async def send(message):
+        sent.append(message)
+
+    client.portal.call(client.app, raw_post(token, connector_gateway.DEFAULT_MAX_REQUEST_BODY_SIZE + 1), receive, send)
+    assert sent[0]["status"] == 413
+
+
 @pytest.mark.parametrize(("provider", "read", "write"), [
     ("linear", "get_issue", "create_issue"),
     ("slack", "slack_search_messages", "slack_send_message"),
@@ -723,6 +1005,7 @@ def test_revocation_while_listing_tools_stops_read_before_execution(gateway, act
             configure(server.store)
 
     upstream.before_list = invalidate
+    server.catalogs.clear()
     assert call(gateway).json()["result"]["isError"] is True
     assert not upstream.calls
 
@@ -731,13 +1014,16 @@ def test_private_store_rejects_symlink_or_open_permissions_and_hashes_tokens(tmp
     store = Store(tmp_path / "private")
     identity, token = store.create_client("Laptop Claude", "read")
     assert store.authenticate("Bearer " + token) == identity
-    assert token.encode() not in store.path.read_bytes()
+    log = store.path.with_name(store.path.name + "-wal")
+    shared = store.path.with_name(store.path.name + "-shm")
+    assert token.encode() not in store.path.read_bytes() + log.read_bytes()
     assert stat.S_IMODE(store.folder.stat().st_mode) == 0o700
-    assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
-    store.path.chmod(0o644)
-    with pytest.raises(GatewayError, match="0600"):
-        store.clients()
-    store.path.chmod(0o600)
+    for path in (store.path, log, shared):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        path.chmod(0o644)
+        with pytest.raises(GatewayError, match="0600"):
+            store.clients()
+        path.chmod(0o600)
     other = tmp_path / "symlink"
     other.symlink_to(store.folder, target_is_directory=True)
     with pytest.raises(GatewayError, match="0700"):
@@ -1106,9 +1392,12 @@ def test_shared_rejects_invalid_expiry_without_native_check(shared_claude, expir
                                          ("accessToken", ""), ("accessToken", "invalid\ntoken"),
                                          ("clientId", None), ("refreshToken", {}), ("scope", [])])
 def test_shared_rejects_invalid_entry_identity_and_metadata(shared_claude, field, value):
+    from cockpit import gateway_claude
+
     shared_entry(shared_claude, **{field: value})
-    with pytest.raises(GatewayError):
+    with pytest.raises(GatewayError) as error:
         gateway_oauth.access_token(shared_claude[0], "linear")
+    assert not isinstance(error.value, gateway_claude.SigninNeeded)
     assert not shared_claude[-1].exists()
 
 
@@ -1197,6 +1486,7 @@ def test_shared_gateway_rechecks_source_identity_before_tool_dispatch(gateway, s
     gateway_claude.bind(server.store, "linear", "personal", "linear")
     assert rpc(gateway[0], gateway[3], "tools/list").status_code == 200
     upstream.before_list = lambda: shared_entry(shared_claude, accessToken="switched-account-token")
+    server.catalogs.clear()
     assert call(gateway).json()["result"]["isError"] is True
     assert not upstream.calls
 
@@ -1210,6 +1500,97 @@ def test_shared_gateway_status_reports_live_availability_without_db_grant(gatewa
     assert linear["authorization_source"] == "claude" and linear["available"]
     assert not linear["grant_stored"] and linear["sharing_enabled"]
     assert gateway[-1].requests[-1].headers["authorization"] == "Bearer shared-private-access"
+
+
+def signed_out(fixture):
+    _, _, path, key, _, _ = fixture
+    document = json.loads(path.read_text())
+    entry = document["mcpOAuth"][key]
+    del entry["refreshToken"]
+    entry.update(accessToken="", expiresAt=0)
+    path.write_text(json.dumps(document))
+
+
+def test_shared_connector_signed_out_in_claude_waits_for_signin_without_page_error(gateway, shared_claude, caplog):
+    from cockpit import gateway_claude
+
+    gateway_claude.bind(gateway[1].store, "linear", "personal", "linear")
+    signed_out(shared_claude)
+    with pytest.raises(gateway_claude.SigninNeeded, match="sign-in card"):
+        gateway_oauth.access_token(gateway[1].store, "linear")
+    result = call(gateway, connector_gateway.STATUS_TOOL, {}).json()["result"]["structuredContent"]
+    linear = next(row for row in result["connectors"] if row["provider"] == "linear")
+    assert linear["available"] is False
+    unavailable = [r for r in caplog.records if r.getMessage().startswith("Connector unavailable: provider=linear")]
+    assert unavailable and {r.levelname for r in unavailable} == {"WARNING"}
+
+
+def test_shared_signout_during_renewal_waits_for_signin_without_renewal_error(shared_claude, caplog):
+    import sys
+
+    from cockpit import gateway_claude
+
+    store, _, path, key, script, _ = shared_claude
+    shared_entry(shared_claude, expiresAt=1)
+    script.write_text(f"""#!{sys.executable}
+import json
+from pathlib import Path
+path = Path({str(path)!r})
+document = json.loads(path.read_text())
+entry = document["mcpOAuth"][{key!r}]
+del entry["refreshToken"]
+entry.update(accessToken="", expiresAt=0)
+path.write_text(json.dumps(document))
+""")
+    with pytest.raises(gateway_claude.SigninNeeded):
+        gateway_oauth.access_token(store, "linear")
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+def test_shared_signout_during_failed_renewal_waits_for_signin_without_renewal_error(shared_claude, caplog):
+    import sys
+
+    from cockpit import gateway_claude
+
+    store, _, path, key, script, _ = shared_claude
+    shared_entry(shared_claude, expiresAt=1)
+    script.write_text(f"""#!{sys.executable}
+import json
+from pathlib import Path
+path = Path({str(path)!r})
+document = json.loads(path.read_text())
+entry = document["mcpOAuth"][{key!r}]
+del entry["refreshToken"]
+entry.update(accessToken="", expiresAt=0)
+path.write_text(json.dumps(document))
+raise SystemExit(1)
+""")
+    with pytest.raises(gateway_claude.SigninNeeded):
+        gateway_oauth.access_token(store, "linear")
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+@pytest.mark.parametrize("damage", ["map", "entry", "positive-expiry", "false-expiry", "no-expiry"])
+def test_shared_malformed_credentials_stay_errors(shared_claude, damage):
+    from cockpit import gateway_claude
+
+    _, _, path, key, _, _ = shared_claude
+    signed_out(shared_claude)
+    document = json.loads(path.read_text())
+    if damage == "map":
+        document["mcpOAuth"] = []
+    elif damage == "entry":
+        document["mcpOAuth"][key] = "not-an-entry"
+    elif damage == "positive-expiry":
+        document["mcpOAuth"][key]["expiresAt"] = 4_102_444_800_000
+    elif damage == "false-expiry":
+        document["mcpOAuth"][key]["expiresAt"] = False
+    else:
+        del document["mcpOAuth"][key]["expiresAt"]
+    path.write_text(json.dumps(document))
+    with pytest.raises(GatewayError) as error:
+        gateway_oauth.access_token(shared_claude[0], "linear")
+    assert not isinstance(error.value, gateway_claude.SigninNeeded)
 
 
 def test_share_cli_requires_explicit_account_and_server_and_exposes_no_secrets(shared_claude, monkeypatch, capsys):

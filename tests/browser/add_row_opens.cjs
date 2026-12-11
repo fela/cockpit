@@ -1,4 +1,4 @@
-// Run with PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node tests/browser/add_row_opens.cjs.
+// Run with node tests/browser/add_row_opens.cjs.
 // Uses the keyboard fixture's isolated database; never touches live work or real agents.
 //
 // CONTROL-18: a to-do just added opens from its row in Busy as soon as the server made it, also while the
@@ -18,7 +18,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 const { spawn } = require("node:child_process");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const root = path.resolve(__dirname, "../..");
 const work = workFolder("cockpit-add-row-opens-");
 const server = spawn(path.join(root, ".venv/bin/python"), [path.join(__dirname, "serve_keyboard.py"), work], {

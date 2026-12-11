@@ -22,7 +22,6 @@ const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -34,7 +33,7 @@ const AGENT = { authorization: `Bearer ${"t".repeat(40)}`, "x-cockpit-as": "repl
 const PHRASE = "Completed tasks appear in the CSV export";
 const PAUSED_TOAST = "Paused: you left the step";
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -134,11 +133,14 @@ async function main() {
     check("the command menu and a redraw keep the timer running", await running(), "the server's timer stopped");
     check("the command menu toasts no pause", !(await toastShown()), "the pause toast showed");
 
-    // Focus in a field outside the step, here the Add box's from the keyboard, leaves the timer running.
+    // Focus in a field outside the step leaves the timer running: here the Add box beside a part picked with Feedback,
+    // since Add alone takes the card's place and so stops its clock (CONTROL-8, TRACK-8).
     await card.getByRole("paragraph").filter({ hasText: PHRASE }).click();
-    await page.keyboard.press("a");
+    await page.locator("#feedback-mode").click();
+    await page.locator("#sidebar .side-row").first().click();
     await sleep(800);
-    check("the Add box's field outside the step has the cursor", !(await page.evaluate((step) => Boolean(document.activeElement.closest(`[data-step="${step}"]`)), id)), await focusedKey());
+    check("the Add box's field outside the step has the cursor", await focusedKey() === "add:new"
+      && !(await page.evaluate((step) => Boolean(document.activeElement.closest(`[data-step="${step}"]`)), id)), await focusedKey());
     check("focus in a field outside the step keeps the timer running", await running(), "the server's timer stopped");
     check("focus outside the step toasts no pause", !(await toastShown()), "the pause toast showed");
     await page.keyboard.press("Escape");

@@ -8,9 +8,10 @@
 @media (max-width: 1000px) {
   .center-layer { left: 0; }
 }
+/* The Tab key follows the head's keys in the order they are drawn, wherever a narrow layout moves one. */
 .center-head {
   display: flex; flex: none; align-items: center; gap: 12px; min-height: 52px; padding: 8px 12px 8px 24px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--line); reading-flow: flex-visual;
 }
 .center-title { margin: 0; font: 600 18px/1.2 var(--serif); }
 .center-tools { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; }
@@ -20,9 +21,9 @@
 .destination-navigation .button { width: 30px; height: 30px; padding: 5px; }
 .navigation-back > .icon { transform: rotate(180deg); }
 .rail-top > .destination-navigation { margin-left: 2px; }
-/* Beside the rail the center layer leaves the rail's pair in view, so its head shows none. */
+/* Beside the rail the center layer leaves the rail's pair and Feedback key in view, so its head shows neither. */
 @media (min-width: 1001px) {
-  .center-head > .destination-navigation { display: none; }
+  .center-head > :is(.destination-navigation, .center-feedback) { display: none; }
 }
 @media (max-width: 1000px) {
   /* The phone's list screen shows the rail without the bar; the task screen's bar holds the pair. */
@@ -30,7 +31,24 @@
   .destination-navigation .button { width: 44px; height: 44px; }
   .center-head { gap: 8px; padding-left: 12px; }
   .center-head > .destination-navigation { margin-left: -6px; }
+  .center-head > .center-feedback { flex: none; min-width: 44px; min-height: 44px; }
 }
+/* Above a phone's width Close is drawn 24 px wide, and its 44 px tap area reached past the 8 px gap onto the key
+   beside it, so there Close is as wide as its tap area. */
+@media (min-width: 640.02px) and (max-width: 1000px) {
+  .center-head > .center-close { flex: none; min-width: 44px; min-height: 44px; }
+}
+/* A narrow head has no room for both, so the lit connection warning takes Feedback's place while it shows (UI-56):
+   drawn where Feedback stood, with Close after it, so every key holds still as the warning comes and goes. */
+@media (max-width: 800px) {
+  .center-head:has(.offline-note-key.available) > .center-feedback { display: none; }
+  .center-head > :is(.offline-note-key, .center-feedback ~ *) { order: 1; }
+}
+/* Where a small key answers a tap 44 px across (style.css), Back and Forward stand 44 px apart middle to middle, so a
+   tap meant for one never lands on the other. As small icon keys they are 24 px wide, and 32 px on a phone: style.css's
+   `.button.small.icon-only` outranks the widths above. */
+@media (pointer: coarse) { .destination-navigation { gap: 20px; } }
+@media (max-width: 640px) { .destination-navigation { gap: 12px; } }
 .center-body { flex: 1; min-height: 0; overflow-y: auto; }
 .center-body.center-helper { display: flex; flex-direction: column; overflow: hidden; }
 .center-note { margin: 12px 24px 0; color: var(--text-2); font-size: 13px; }

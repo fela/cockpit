@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 import logging.config
+import os
 import re
+import sqlite3
 import threading
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Self
 
 import pytest
 import uvicorn.config
@@ -99,6 +104,51 @@ def test_an_agent_sending_agent_summary_back_is_told_to_send_summary(world: Worl
     detail = response.json()["detail"]
     assert "agent_summary: Cockpit sets this field; send summary" in detail
     assert "colour: Extra inputs are not permitted" in detail
+
+
+def refused(world: World, method: str, path: str, body: dict) -> str:
+    response = agent_client(world).request(method, path, json=body, headers=world.agent())
+    assert response.status_code == 400, response.text
+    return response.json()["detail"]
+
+
+def test_a_refused_item_put_names_the_limit_what_was_sent_and_what_to_send(world: World) -> None:
+    new = {"key": "note:x", "title": "X"}
+    assert refused(world, "PUT", "/api/items", new | {"summary": "s" * 301}) == (
+        "summary has 301 characters; the limit is 300")
+    assert refused(world, "PUT", "/api/items", new | {"waiting_on": [{"kind": "agent", "who": "app-pr", "what": "w" * 21}]}) == (
+        "waiting_on.0.what has 21 characters; the limit is 20")
+    stage = refused(world, "PUT", "/api/items", new | {"stage": "waiting"})
+    assert stage.startswith('stage: got "waiting"; send one of ') and stage.endswith(
+        ". A wait goes in waiting_on, not in stage")
+    assert refused(world, "PUT", "/api/items", new | {"links": ["https://example.com/a", "https://example.com/b"]}) == (
+        'links: each entry is an object, {"label": "...", "url": "https://..."}; got "https://example.com/a"')
+    assert refused(world, "PUT", "/api/items", new | {"links": [{"label": "PR", "url": "example.com/pull/1"}]}) == (
+        'links.0.url: "example.com/pull/1" is not a web address; send a full one starting with https://')
+
+
+def test_an_item_put_naming_the_item_by_number_is_told_to_name_its_key(world: World) -> None:
+    for field in ("item_id", "id"):
+        assert refused(world, "PUT", "/api/items", {field: 7, "summary": "CI green"}) == (
+            "key: an item put names the item by its key, such as gh:example-org/app#10 or note:<slug>, not by"
+            f" {field}; `cockpit item get 7` prints the item's key")
+    # With a key sent, item_id is a plain stray field.
+    assert refused(world, "PUT", "/api/items", {"key": "note:x", "title": "X", "item_id": 7}) == (
+        "item_id: Extra inputs are not permitted")
+
+
+def test_a_step_naming_its_item_as_item_is_told_the_two_fields_that_do(world: World) -> None:
+    put_item(world)
+    body = {"item": "gh:example-org/app#10", "need": "decide", "ask": "Keep the export?"}
+    assert refused(world, "POST", "/api/steps", body) == (
+        "item: name the step's item with item_id (its number) or item_key (its key)")
+
+
+def test_a_step_note_over_the_limit_is_told_its_length(world: World) -> None:
+    put_item(world)
+    step = put_step(world)["step"]
+    assert refused(world, "POST", f"/api/steps/{step['id']}/done", {"note": "n" * 320}) == (
+        "note has 320 characters; the limit is 300")
 
 
 def test_an_agents_title_names_the_item_in_a_few_words(world: World) -> None:
@@ -706,6 +756,18 @@ def test_an_item_in_the_state_lists_the_links_written_in_its_steps_and_the_user_
     ]
 
 
+def test_texts_without_links_leave_the_link_cache_to_texts_with_links() -> None:
+    """Each state reads many texts in the same order, many without a link; when they shared the cache, each
+    read pushed out the texts it would read next, and finding links slowed every build."""
+    store._links_in_text.cache_clear()
+    for n in range(5000):
+        assert store._links_in(f"Plain note {n}: see [the plan](plan.md) and www.example.test") == ()
+    assert store._links_in_text.cache_info().currsize == 0
+    assert store._links_in("Read [the plan](https://example.test/plan)") == (("the plan", "https://example.test/plan"),)
+    assert store._links_in("Read [the plan](https://example.test/plan)") == (("the plan", "https://example.test/plan"),)
+    assert store._links_in_text.cache_info().hits == 1
+
+
 def test_controls_and_queue_order(world: World) -> None:
     put_item(world)
     low = put_card(world, need="a", ask="low", score=10)["step"]
@@ -1053,6 +1115,34 @@ def run_sql(world: World, sql: str, params: tuple = ()) -> None:
         conn.execute(sql, params)
     finally:
         conn.close()
+
+
+def test_the_page_reads_every_sessions_last_sent_options_in_one_statement(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.cache.sessions = [make_session(SESSION_A, pid=None), make_session(SESSION_B, pid=None)]
+    run_sql(
+        world,
+        "INSERT INTO messages (author, session_id, text, state, via, created_at, sent_at, new_options)"
+        " VALUES ('user', ?, 'Go', 'sent', 'resume', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?)",
+        (SESSION_A, json.dumps({"model": "claude-fable-5-2", "effort": "max"})),
+    )
+    statements: list[str] = []
+    connect = db.connect
+
+    def traced(path: Path) -> sqlite3.Connection:
+        conn = connect(path)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(db, "connect", traced)
+    response = world.client.get("/api/state")
+    assert response.status_code == 200
+    rows = {row["session_id"]: row for row in response.json()["sessions"]}
+    assert rows[SESSION_A]["settings"]["model"] == "claude-fable-5-2"
+    assert rows[SESSION_A]["settings"]["effort"] == "max"
+    assert rows[SESSION_B]["settings"]["model"] is None
+    assert len([each for each in statements if "new_options IS NOT NULL ORDER BY id DESC LIMIT 1" in each]) == 1
 
 
 def test_concurrent_requests(world: World) -> None:
@@ -1527,6 +1617,22 @@ def test_an_agent_attaches_an_image_with_the_same_checks_and_removes_only_its_ow
     ]
 
 
+def test_a_full_item_tells_an_agent_which_of_its_images_it_can_remove(world: World) -> None:
+    item = put_item(world)
+    own = [agent_image(world, item["id"], PNG, "image/png", "app-pr").json()["id"] for _ in range(2)]
+    for _ in range(store.ITEM_IMAGES_MAX - 2):
+        assert add_image(world, item["id"], PNG, "image/png").status_code == 200
+    full = f"item {item['id']} already has 10 images, the most it holds"
+    mine = agent_image(world, item["id"], PNG, "image/png", "app-pr")
+    assert mine.status_code == 409
+    assert mine.json()["detail"] == (
+        f"{full}. Remove one you added first with `cockpit image remove ID` under the same --as name;"
+        f" yours on it are {own[0]}, {own[1]}")
+    assert agent_image(world, item["id"], PNG, "image/png", "sweep").json()["detail"] == (
+        f"{full}, and none is yours: an agent removes only the images it added")
+    assert add_image(world, item["id"], PNG, "image/png").json()["detail"] == f"{full}; remove one first"
+
+
 ZIP = b"PK\x03\x04" + b"\x00" * 60
 
 
@@ -1596,6 +1702,40 @@ def test_a_file_is_at_most_100_mb_and_needs_the_guard(
     agents = agent_client(world).post(f"/api/items/{item['id']}/files", params={"name": "log.txt"}, content=b"x",
                                       headers=world.agent("app-pr"))
     assert agents.status_code == 200 and agents.json()["added_by"] == "agent:app-pr"
+
+
+def test_an_upload_writes_its_file_off_the_event_loop(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A 100 MB upload written on the loop would hold up every other request while storage waits.
+    on_loop: list[bool] = []
+    fdopen = os.fdopen
+
+    class Recorded:
+        def __init__(self, file: Any) -> None:
+            self.file = file
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self.file.__exit__(*exc)
+
+        def write(self, chunk: bytes) -> int:
+            try:
+                asyncio.get_running_loop()
+                on_loop.append(True)
+            except RuntimeError:
+                on_loop.append(False)
+            return self.file.write(chunk)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.file, name)
+
+    monkeypatch.setattr(os, "fdopen", lambda *args, **kwargs: Recorded(fdopen(*args, **kwargs)))
+    item = add_item(world, "Look at my build logs")
+    added = add_file(world, item["id"], "build-logs.zip", ZIP, "application/zip")
+    assert added.status_code == 200, added.text
+    assert Path(added.json()["path"]).read_bytes() == ZIP
+    assert on_loop and not any(on_loop), on_loop
 
 
 REPORT = "<!doctype html><title>Report</title><h1>How task exports work</h1><script>document.title = 'x'</script>"
@@ -2069,6 +2209,25 @@ def test_step_target_session_counts_as_covered(world: World) -> None:
     assert state["queue"][0]["target"]["session_id"] == SESSION_A
 
 
+def test_step_target_of_a_session_off_the_list_names_its_model_and_effort(world: World) -> None:
+    """SESSION-27: a step's reply box names the model and effort of its session also once the session list leaves
+    the session out, a day after its last turn."""
+    put_item(world)
+    put_step(world, session_id=SESSION_A)
+    world.cache.sessions = [replace(make_session(SESSION_A, pid=None, state="done"), effort="high")]
+    run_sql(
+        world,
+        "INSERT INTO messages (author, session_id, text, state, via, created_at, sent_at, new_options)"
+        " VALUES ('user', ?, 'Go', 'sent', 'resume', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?)",
+        (SESSION_A, json.dumps({"model": "claude-fable-5-2"})),
+    )
+    state = world.client.get("/api/state").json()
+    assert state["sessions"] == []
+    settings = state["queue"][0]["target"]["settings"]
+    assert (settings["provider"], settings["model"], settings["effort"]) == ("claude", "claude-fable-5-2", "high")
+    assert "claude-fable-5-2" in settings["model_capacity"]
+
+
 def test_step_target_says_whether_its_session_works_now_and_is_the_sweep(world: World) -> None:
     """SESSION-4, MSG-11 : the page shows Ask while it works only while the session works now, and
     predicts no archive on the sweep's session, as the server archives none, also once the session list leaves it out."""
@@ -2091,6 +2250,9 @@ def test_snoozed_steps_do_not_put_the_ball_with_user(world: World) -> None:
     state = world.client.get("/api/state").json()
     assert state["counts"]["you"] == 0
     assert state["items"][0]["ball"] == "nobody"
+    # Low-priority work keeps its snoozed step in Waiting, out of Later (SPEC VIEW-33).
+    put_item(world, stage="building", priority="low")
+    assert state_item(world, state["items"][0]["id"])["group"] == "waiting"
 
 
 def test_a_read_step_leaves_the_work_with_the_agents_and_a_step_that_asks_puts_it_with_the_user(world: World) -> None:
@@ -2230,6 +2392,13 @@ def test_waiting_work_is_sorted_by_what_it_waits_for(world: World) -> None:
     assert wait(waiting_on=[], stage="dev") == ("waiting", "dev")
     assert wait(waiting_on=[{"kind": "release", "until": LOOK_AGAIN, "who": "Tasks release"}], stage="review") == ("waiting", "release")
     assert wait(waiting_on=[], stage="planning", sessions=[]) == ("waiting", "stuck")
+    # Low-priority work that would be stuck leaves Waiting for its own group, Later, also while its agent is stopped.
+    assert wait(waiting_on=[], stage="planning", sessions=[], priority="low") == ("later", None)
+    assert wait(stage="building", sessions=[SESSION_A]) == ("later", None)
+    state = world.client.get("/api/state").json()
+    assert state["counts"]["later"] == 1 and state["counts"]["waiting"] == 0
+    assert f"  later: {item['id']} " in cli.summary(state)
+    assert wait(waiting_on=[{"kind": "person", "until": LOOK_AGAIN, "who": "Alex", "what": "review"}]) == ("waiting", "person")
     assert set(store.WAIT_KINDS) == {"stuck", "blocked", "person", "bot", "staging", "dev", "release", "resumes", "command"}
 
 

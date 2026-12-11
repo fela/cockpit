@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -181,6 +182,17 @@ def test_a_new_zone_starts_no_slot_that_ran_and_runs_the_next(world: World) -> N
     assert len(schedules.check_once(conn, world.settings.checkouts_dir, MONDAY_RUN + timedelta(days=7, hours=3), west)) == 1
 
 
+def test_after_a_move_west_the_list_names_the_next_slot_that_will_run(world: World) -> None:
+    put(world, weekly(world, every="daily", day=None))
+    assert len(check(world, MONDAY_RUN)) == 1
+    # Monday 06:30 in the new zone: its Monday 09:00 already ran in the old zone, so Tuesday 09:00 runs next.
+    west = ZoneInfo("Etc/GMT-4")
+    moved = MONDAY_RUN + timedelta(minutes=30)
+    shown = schedules.get(db.connect(world.db_path), "app-review", moved, west)
+    assert shown["next_at"] == "2026-11-17T05:00:00Z"
+    assert schedules.get(db.connect(world.db_path), "app-review", moved, ZONE)["next_at"] == "2026-11-17T02:00:00Z"
+
+
 def test_a_new_zone_starts_no_slot_a_put_skipped(world: World) -> None:
     put(world, weekly(world), MONDAY_RUN + timedelta(hours=1))
     conn = db.connect(world.db_path)
@@ -272,6 +284,35 @@ def test_a_run_that_cannot_start_shows_its_error_and_tries_again(world: World, c
     assert schedules.warnings(conn) == []
 
 
+def test_a_run_whose_error_cannot_be_saved_still_returns_the_runs_started_before(world: World, monkeypatch) -> None:
+    put(world, weekly(world))
+    put(world, weekly(world, name="zz-review"))
+    real = store.create_message
+
+    def second_breaks(conn, *args, **kwargs):
+        if conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]:
+            raise store.Invalid("/gone is not a checkout")
+        return real(conn, *args, **kwargs)
+
+    class Locked:
+        """A connection whose writes of a schedule's error find the database locked."""
+
+        def __init__(self, conn) -> None:
+            self.conn = conn
+
+        def __getattr__(self, name: str):
+            return getattr(self.conn, name)
+
+        def execute(self, sql: str, *args):
+            if sql.startswith("UPDATE schedules SET error"):
+                raise sqlite3.OperationalError("database is locked")
+            return self.conn.execute(sql, *args)
+
+    monkeypatch.setattr(store, "create_message", second_breaks)
+    sent = schedules.check_once(Locked(db.connect(world.db_path)), world.settings.checkouts_dir, MONDAY_RUN, ZONE)  # ty: ignore[invalid-argument-type]
+    assert sent == [message["id"] for message in messages(world)] and len(sent) == 1
+
+
 def state_warnings(world: World) -> list[str]:
     return [each for each in world.client.get("/api/state").json()["warnings"] if "scheduled prompt" in each]
 
@@ -342,8 +383,9 @@ def test_a_run_takes_in_the_earlier_runs_the_user_never_answered(world: World) -
         assert len(check(world, MONDAY_RUN + timedelta(days=day))) == 1
     conn = db.connect(world.db_path)
     first, second, third = run_items(world)
-    # Each run took in the one before it, so the latest holds all three; the merges archive the earlier ones.
-    assert store.get_item(conn, first["id"])["merged_into"] == second["id"]
+    # Each run took in the one before it, so the latest holds all three; the merges archive the earlier ones, and the
+    # first, taken in by the second, now names the third, which holds its work.
+    assert store.get_item(conn, first["id"])["merged_into"] == third["id"]
     assert store.get_item(conn, second["id"])["merged_into"] == third["id"]
     assert store.get_item(conn, third["id"])["archived"] == 0
     text = messages(world)[-1]["text"]

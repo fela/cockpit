@@ -6,7 +6,8 @@ $FAKE_ACP_SIGNED_OUT set it refuses new sessions as Antigravity does before its 
 session/load answer offers the models in MODELS as Antigravity does, in groups, and session/set_config_option sets one.
 Each also offers Antigravity's modes (MODES), the session starting in `default`, and session/set_mode takes one; with
 $FAKE_ACP_NO_AUTO set the modes leave out `auto`. With $FAKE_ACP_GROK_SIGN_IN set it offers Grok Build's sign-in
-method and refuses new and loaded sessions until the client picks it with `authenticate`.
+method and refuses new and loaded sessions until the client picks it with `authenticate`. With $FAKE_ACP_HTTP_MCP set
+its `initialize` answer says it reaches MCP servers over HTTP, as Antigravity and Grok Build do.
 A prompt is answered by its words:
 - one holding "[[ASK]]": a tool call that asks permission first; the turn reports which option the client picked.
 - "[[EDIT]]": the same for a file edit, which names its file and proposes a diff.
@@ -169,12 +170,12 @@ def prompt(request_id: int, params: dict) -> None:
         words(session, f"You picked {picked}.")
         send({"id": request_id, "result": {"stopReason": "end_turn"}})
         return
-    words(session, "Hello ")
+    words(session, "Which export format?" if "[[SPLIT QUESTION]]" in text else "Hello ")
     update(session, {"sessionUpdate": "tool_call", "toolCallId": "c2", "title": "Read README.md", "kind": "read",
                      "status": "in_progress", "rawInput": {"path": "README.md"}})
     update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "c2", "status": "completed",
                      "content": [{"type": "content", "content": {"type": "text", "text": "# Readme"}}]})
-    words(session, "from the fake")
+    words(session, "- CSV\n- JSON" if "[[SPLIT QUESTION]]" in text else "from the fake")
     result: dict = {"stopReason": "end_turn"}
     if "[[USAGE]]" in text:
         result["usage"] = USAGE
@@ -215,7 +216,8 @@ def main() -> None:
         elif method == "initialize":
             time.sleep(float(os.environ.get("FAKE_ACP_SLOW_START") or 0))
             send({"id": message["id"], "result": {
-                "protocolVersion": 1, "agentCapabilities": {"loadSession": True},
+                "protocolVersion": 1, "agentCapabilities": {"loadSession": True, **(
+                    {"mcpCapabilities": {"http": True}} if os.environ.get("FAKE_ACP_HTTP_MCP") else {})},
                 "authMethods": [{"id": "grok.com", "name": "Grok", "description": "Sign in with Grok"}] if grok_sign_in else []}})
         elif method == "authenticate" and grok_sign_in and params.get("methodId") == "grok.com":
             signed_in = True

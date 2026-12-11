@@ -28,6 +28,8 @@
   // drafts.VALUE_CHARS: a longer entry stays in this browser. A function, as are the kinds, since app.js, which
   // declares what they name, runs after this file.
   const valueChars = () => 6 * ADD_MAX + 2;
+  // drafts.KEY_CHARS: Cockpit refuses a request with a longer key whole, so such an entry stays in this browser too.
+  const KEY_CHARS = "drafts/msg:warning:".length + 2000;
   // Each kind of entry: where storage keeps it and this tab's map of it.
   const kinds = () => ({
     drafts: [DRAFTS_KEY, ui.drafts],
@@ -201,10 +203,15 @@
       const value = entries.get(entry) || "";
       const [base, version] = record.entries.get(entry) || ["", 0];
       if (!keeps(entry) || value === (sentValues.has(entry) ? sentValues.get(entry) : base) || refused.has(entry)) continue;
-      if (value.length > valueChars()) {
+      // Counted in code points, as Cockpit counts them.
+      const keyChars = [...entry].length, valueLength = [...value].length;
+      const problem = keyChars > KEY_CHARS ? `its key has ${keyChars} characters`
+        : valueLength > valueChars() ? `it holds ${valueLength} characters` : "";
+      if (problem) {
         if (!tooLong.has(entry)) {
           tooLong.add(entry);
-          logError("keeping drafts on Cockpit", new Error(`${entry} holds ${value.length} characters, more than Cockpit keeps; it stays in this browser`));
+          // The kind alone: the key can hold a task's title or a path, and the log reaches Cockpit's server.
+          logError("keeping drafts on Cockpit", new Error(`A ${entry.slice(0, entry.indexOf("/"))} entry: ${problem}, more than Cockpit keeps; it stays in this browser`));
         }
         continue;
       }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -9,7 +10,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from cockpit import cli, db, delivery, store
+from cockpit import cli, db, delivery, sessions, store
 from cockpit.sessions import Session
 from tests.conftest import ORIGIN, SESSION_A, SESSION_B, World, make_session
 from tests.test_api import run_sql
@@ -57,6 +58,21 @@ def _turn_over(session: Session) -> Session:
 
 def _sessions_on_page(world: World) -> dict[str, dict]:
     return {entry["session_id"]: entry for entry in world.client.get("/api/state").json()["sessions"]}
+
+
+def test_done_while_the_session_listing_fails_closes_the_step_and_leaves_the_session(world: World, caplog) -> None:
+    step_id = _step(world, "review")
+
+    def broken(session_id):
+        raise sessions.LookupFailed("Listing the work account's Claude sessions failed: timed out after 30 seconds")
+
+    world.cache.sessions = []
+    world.deliverer.lookup = broken
+    with caplog.at_level(logging.ERROR):
+        step = _done(world, step_id)
+    assert step["status"] == "done" and step["session_end"] is None
+    assert _archives(world) == []
+    assert f"Done closed step {step_id} but did not archive session" in caplog.text
 
 
 def _told(world: World, monkeypatch) -> dict:

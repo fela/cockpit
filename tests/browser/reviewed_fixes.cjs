@@ -4,7 +4,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 const staticDir = process.argv[2] || path.join(__dirname, "../../src/cockpit/static");
 const source = (name) => fs.readFileSync(path.join(staticDir, name), "utf8");

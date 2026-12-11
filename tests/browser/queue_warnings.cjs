@@ -25,11 +25,10 @@ const path = require("node:path");
 const { workFolder, fullState } = require("./work.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 const ROOT = path.resolve(__dirname, "..", "..");
 const PYTHON = path.join(ROOT, ".venv", "bin", "python");
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -66,10 +65,12 @@ function check(ok, words) {
   if (!ok) failures += 1;
 }
 
-// The lightness of a computed oklch(), oklab() or rgb() colour, 0 to 1.
+// The lightness of a computed oklch(), oklab() or rgb() colour, or a custom property's hex one, 0 to 1.
 function lightness(color) {
   const oklch = /okl(?:ch|ab)\(([\d.]+)/.exec(color);
   if (oklch) return Number(oklch[1]);
+  const hex = /^#([\da-f]{2})([\da-f]{2})([\da-f]{2})/i.exec(color.trim());
+  if (hex) return (0.2126 * parseInt(hex[1], 16) + 0.7152 * parseInt(hex[2], 16) + 0.0722 * parseInt(hex[3], 16)) / 255;
   const [r, g, b] = (color.match(/[\d.]+/g) || []).map(Number);
   return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
 }
@@ -90,8 +91,10 @@ async function main() {
         const full = await fullState(route).catch(() => null);
         if (!full) return;
         const state = await full.response.json();
-        // The fixture can hold a question about time away, whose dialog would cover the page.
-        await route.fulfill({ ...full, json: { ...state, ...WARNINGS, away: null } }).catch(() => {});
+        // The fixture can hold a question about time away, whose dialog would cover the page. Each round starts on no
+        // step: the step an earlier round opened stays the one the user is on, which keeps Next up (NEXT-16, UI-52).
+        const queue = state.queue.map((step) => ({ ...step, started_in_place: false }));
+        await route.fulfill({ ...full, json: { ...state, ...WARNINGS, queue, away: null } }).catch(() => {});
       });
       const page = await context.newPage();
       const errors = [];
@@ -391,10 +394,13 @@ async function main() {
       await page.waitForSelector("#next > .warn-step .answers button", { timeout: 15e3 });
       check(await page.locator("#next > .warn-step .answers button", { hasText: "Close this warning" }).count() === 1, `${at}: the wrong-model warning keeps its close`);
       // The step picked earlier still holds its place; closing this warning goes on to the next warning.
+      await page.screenshot({ path: path.join(work, `queue-warnings-${width}-wrong-model.png`) });
       await page.locator("#next > .warn-step .answers button", { hasText: "Close this warning" }).click();
       await page.waitForFunction(() => !document.querySelector("#next > .warn-step[data-warning^='wrong-model']"), null, { timeout: 15e3 });
       const after = await page.evaluate(() => document.querySelector("#next > .next-card")?.dataset.warning || "");
       check(after === "claude:work", `${at}: closing a warning opens the next warning (${JSON.stringify(after)})`);
+      await sleep(600);
+      await page.screenshot({ path: path.join(work, `queue-warnings-${width}-closed.png`) });
       if (!phone) {
         // J/K reach the warning rows; Enter opens the highlighted one.
         await page.evaluate(() => { selectItem(null); document.activeElement?.blur(); });

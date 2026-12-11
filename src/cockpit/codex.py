@@ -104,6 +104,8 @@ class Session:
     total: dict[str, int] = field(default_factory=lambda: dict.fromkeys(KINDS, 0))
     total_at: datetime | None = None
     added: list[tuple[str, dict[str, int]]] = field(default_factory=list)
+    # Each count's time in `added` in epoch seconds, parsed once, since sharing out the hub's week sorts every call.
+    added_at: list[float] = field(default_factory=list)
     # The week each count's own line reported, by when it resets (epoch seconds); None without a reading.
     weeks: list[int | None] = field(default_factory=list)
     # The input of the latest call, cached part included, and that call's time; after a compaction, 0 and the
@@ -338,6 +340,8 @@ class AccountIndex:
         self._refused_file: float | None = None
         self._lock = threading.Lock()
         self._files: dict[Path, Session] = {}
+        # Grows with every read of a session file, so the checkpoint is saved only when what it holds changed.
+        self._version = 0
         # The latest weekly meter: {used, resets_at, plan, captured_at}, and the account it belongs to, which outlives
         # a sign-in that has not finished yet.
         self._week: dict[str, Any] | None = None
@@ -472,6 +476,7 @@ class AccountIndex:
         with self._lock:
             self._files[path] = known
             self._shares = None
+            self._version += 1
 
     def _line(self, path: Path, known: Session, entry: dict[str, Any]) -> None:
         payload, stamp = entry["payload"], str(entry["timestamp"])
@@ -508,7 +513,9 @@ class AccountIndex:
                 if lowered:
                     grew = total
                 if any(grew.values()):
+                    called_at = counted_at.timestamp()
                     known.added.append((stamp, grew))
+                    known.added_at.append(called_at)
                     known.weeks.append(readings[0][2] if readings else None)
                     self._shares = None
                 known.total = total
@@ -532,10 +539,17 @@ class AccountIndex:
         kept: dict[Path, Session] = {}
         for path, known in files.items():
             try:
-                if path.stat().st_mtime >= oldest:
-                    kept[path] = known
+                stat = path.stat()
             except OSError:
                 continue
+            if stat.st_mtime < oldest:
+                continue
+            if stat.st_size < known.offset:
+                # Replaced while Cockpit was down, as by a restore from a copy taken before Cockpit's last save.
+                log.warning("%s shrank from %d to %d bytes while Cockpit was down; Codex use keeps what it read",
+                            path, known.offset, stat.st_size)
+                known.offset = stat.st_size
+            kept[path] = known
         with self._lock:
             self._files, self._shares = kept, None
             if week is not None and not self.email and (self._week is None or week["captured_at"] > self._week["captured_at"]):
@@ -558,11 +572,17 @@ class AccountIndex:
         later week first read after the week before said it resets counts its calls from that reset, so the calls
         between the week before's last rise and its reset count toward nothing. A week that reset early gives no such
         time, so its next week's calls count from the week before's last rise."""
-        shares = {path: [0.0] * len(session.added) for path, session in self._files.items()}
+        # Calls point into the share lists by number, since hashing a Path per call is slow.
+        shares = [[0.0] * len(session.added) for session in self._files.values()]
         calls = sorted(
-            (datetime.fromisoformat(stamp).timestamp(), path, at, grew["fresh"] + grew["cached"] + grew["output"])
-            for path, session in self._files.items() for at, (stamp, grew) in enumerate(session.added))
+            (called_at, file, at, grew["fresh"] + grew["cached"] + grew["output"])
+            for file, session in enumerate(self._files.values())
+            for at, (called_at, (_, grew)) in enumerate(zip(session.added_at, session.added, strict=True)))
         times = [call[0] for call in calls]
+        # The tokens of the calls before each one, so a rise's total takes two lookups.
+        weight_before = [0]
+        for call in calls:
+            weight_before.append(weight_before[-1] + call[3])
         by_account: dict[str, list[HubReading]] = {}
         for reading in sorted(hub, key=lambda each: each.at):
             by_account.setdefault(reading.account, []).append(reading)
@@ -583,12 +603,15 @@ class AccountIndex:
                 if rise <= 0:
                     continue
                 highest[week] = reading.used
-                since = calls[bisect.bisect_right(times, counted_from):bisect.bisect_right(times, reading.at)]
+                first, end = bisect.bisect_right(times, counted_from), bisect.bisect_right(times, reading.at)
                 counted_from = reading.at
-                total_weight = sum(weight for *_, weight in since)
-                for _, path, at, weight in since if total_weight else ():
-                    shares[path][at] += rise * weight / total_weight
-        return shares
+                total_weight = weight_before[end] - weight_before[first]
+                if not total_weight:
+                    continue
+                for call in range(first, end):
+                    _, file, at, weight = calls[call]
+                    shares[file][at] += rise * weight / total_weight
+        return dict(zip(self._files, shares, strict=True))
 
     def _meter_shares(self) -> dict[Path, list[float]]:
         """Each call's share of the weekly limit, in percent: every rise of a week's meter shared out over that
@@ -785,6 +808,9 @@ class CodexIndex:
         # Worked out here and not per page poll: with many session files, building it is slow.
         # Built after ready_at, so a session whose state cannot be compared leaves the usage counted.
         self._caches = self._build_caches()
+
+    def version(self) -> int:
+        return sum(account._version for account in self.accounts)
 
     def save(self, path: Path) -> None:
         """Save every account's session files read, and its weekly meter, to `path`. Called by the thread that
