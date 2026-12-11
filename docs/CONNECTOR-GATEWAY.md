@@ -225,7 +225,8 @@ cockpit connectors agents disable
 mode 0600, next to the store. The store itself keeps only the token's hash, as for other clients. Running `enable`
 again creates a new client and revokes every earlier one of that name. `client list` shows the client, and
 `client access-update` changes its access. `disable` revokes every client of that name and removes the file.
-`client create` refuses the name, so these commands never revoke a client made by hand.
+`client create` refuses the name, so these commands leave clients made by hand alone. The one exception is a client
+given this name before `client create` refused it: `enable` and `disable` revoke it too.
 
 While the client is active, each session Cockpit starts or loads with `session/new` or `session/load` gets one HTTP
 MCP server named `connectors`, if the agent's `initialize` answer reports HTTP MCP support. The server's URL is this
