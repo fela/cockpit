@@ -109,6 +109,7 @@ QUIET_KINDS = (
     "message.retried",
     "sweep.started",
     "sweep.finished",
+    "sweep.closing_answer_handled",
     "sweep.paused",
     "step.updated",
     "step.checked",

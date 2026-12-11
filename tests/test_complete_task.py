@@ -346,8 +346,41 @@ def test_a_closing_answer_completes_a_task_with_no_session(world: World) -> None
         assert "closing answer needs an owner" in sweeper.wake_text(conn, wake, now)
         retry = store.start_sweep(conn, "agent:sweep", False)
         assert retry["closing_answers"] == [answer]
+        store.handle_closing_answer(conn, answer["id"], "agent:sweep")
         store.finish_sweep(conn, retry["id"], "Full: routed closing answer", "", "agent:sweep")
         assert store.unassigned_closing_answers(conn) == []
+
+
+@pytest.mark.parametrize("error", ["", "the second answer's session would not start"])
+def test_a_sweep_that_handles_one_of_two_closing_answers_gets_only_the_other_again(world: World, error: str) -> None:
+    agent = _agent(world)
+    items = []
+    for number in (1, 2):
+        key = f"note:unassigned-{number}"
+        item = agent.put("/api/items", json={"key": key, "title": f"Export notes {number}"}, headers=world.agent()).json()
+        put = {"item_key": key, "need": "decide:export", "ask": f"Export notes {number}?", "answers": [CLOSING]}
+        step = agent.post("/api/steps", json=put, headers=world.agent()).json()["step"]
+        finish = {"step_id": step["id"], "how": "complete", "answer": CLOSING["text"], "session_id": None,
+                  "reason": "", "note": ""}
+        closed = world.client.post(f"/api/items/{item['id']}/finish", json=finish, headers=world.user())
+        assert closed.status_code == 200, closed.text
+        items.append(item["id"])
+
+    def sweep(handle: int | None, error: str) -> list[int]:
+        started = agent.post("/api/sweeps/start", json={"reorder": False}, headers=world.agent("sweep")).json()
+        answers = {answer["item_id"]: answer["id"] for answer in started["closing_answers"]}
+        if handle is not None:
+            handled = agent.post("/api/sweeps/handled", json={"answer_id": answers[handle]}, headers=world.agent("sweep"))
+            assert handled.status_code == 200, handled.text
+        finish = {"sweep_id": started["id"], "summary": "" if error else "Full: done", "error": error}
+        assert agent.post("/api/sweeps/finish", json=finish, headers=world.agent("sweep")).status_code == 200
+        return list(answers)
+
+    assert sweep(None, "") == items  # a sweep that handles neither clears neither, though it reports success
+    assert sweep(items[0], error) == items
+    assert sweep(None, "") == items[1:]
+    unknown = agent.post("/api/sweeps/handled", json={"answer_id": 999999}, headers=world.agent("sweep"))
+    assert unknown.status_code == 404
 
 
 def test_undo_cancels_an_unassigned_closing_answer_before_the_sweep(world: World) -> None:

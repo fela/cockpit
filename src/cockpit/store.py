@@ -6190,15 +6190,28 @@ def stopped_sweep_warnings(conn: sqlite3.Connection, sweep: dict[str, Any], now:
 
 
 def unassigned_closing_answers(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """Closing answers with no agent, still in effect and waiting for a successful sweep."""
+    """Closing answers with no agent, still in effect, that no sweep has recorded as handled."""
     return db.rows(conn.execute(
         "SELECT e.id, e.item_id, e.step_id, i.title, s.ask, json_extract(e.data, '$.answer') AS answer"
         " FROM events e JOIN item_finishes f ON f.id = json_extract(e.data, '$.finish_id')"
         " JOIN items i ON i.id = e.item_id JOIN steps s ON s.id = e.step_id"
-        " WHERE e.kind = 'sweep.closing_answer' AND e.id > ? AND f.reopened_at IS NULL"
-        " AND i.stage = 'done' AND i.archived = 0 ORDER BY e.id",
-        (db.kv_get(conn, "sweep_closing_answers_seen") or 0,),
+        " WHERE e.kind = 'sweep.closing_answer' AND f.reopened_at IS NULL AND i.stage = 'done' AND i.archived = 0"
+        " AND NOT EXISTS (SELECT 1 FROM events h WHERE h.step_id = e.step_id AND h.kind = 'sweep.closing_answer_handled'"
+        " AND json_extract(h.data, '$.answer_id') = e.id) ORDER BY e.id"
     ).fetchall())
+
+
+def handle_closing_answer(conn: sqlite3.Connection, answer_id: int, actor: str) -> None:
+    """The sweep gave this closing answer's work an owner, or found it asks for none, so no later sweep gets it.
+    Recorded per answer and at once: a sweep that fails or stops afterwards leaves it handled."""
+    with db.transaction(conn):
+        answer = conn.execute(
+            "SELECT item_id, step_id, need FROM events WHERE id = ? AND kind = 'sweep.closing_answer'", (answer_id,)
+        ).fetchone()
+        if answer is None:
+            raise NotFound(f"there is no closing answer {answer_id}")
+        patterns.record(conn, "sweep.closing_answer_handled", actor, answer["item_id"], answer["step_id"],
+                        answer["need"], {"answer_id": answer_id})
 
 
 def start_sweep(conn: sqlite3.Connection, actor: str, reorder: bool) -> dict[str, Any]:
@@ -6216,8 +6229,6 @@ def start_sweep(conn: sqlite3.Connection, actor: str, reorder: bool) -> dict[str
             "reorder": reorder,
         }
         closing_answers = [] if reorder else unassigned_closing_answers(conn)
-        if closing_answers:
-            sweep["closing_answers_through"] = closing_answers[-1]["id"]
         db.kv_set(conn, "last_sweep", sweep)
         # The sweep reads the whole state now, so earlier changes no longer call for a wake-up. A reorder (SPEC SWEEP-25)
         # reads only what it scores, so they still do.
@@ -6244,8 +6255,6 @@ def finish_sweep(conn: sqlite3.Connection, sweep_id: str, summary: str, error: s
             raise Conflict(f"sweep {sweep_id} already finished")
         sweep |= {"finished_at": db.now_iso(), "summary": summary, "error": error}
         db.kv_set(conn, "last_sweep", sweep)
-        if not error and sweep.get("closing_answers_through"):
-            db.kv_set(conn, "sweep_closing_answers_seen", sweep["closing_answers_through"])
         db.kv_set(conn, "sweep_recovery", None)  # a finished sweep leaves no stopped one to restart
         _stronger_first(conn, datetime.now(UTC))  # the sweep's scores, all in (`_swap_places`)
         patterns.record(

@@ -1178,6 +1178,11 @@ class SweepFinish(Body):
     error: Line
 
 
+class SweepHandled(Body):
+    # Strict, so JSON true is not answer 1; bounded to what SQLite stores.
+    answer_id: Annotated[StrictInt, Field(ge=1, le=2**63 - 1)]
+
+
 class SweepRequest(Body):
     reason: Annotated[str, StringConstraints(min_length=1, max_length=300)]
 
@@ -3918,6 +3923,11 @@ def create_app(
     @app.post("/api/sweeps/finish")
     def sweep_finish(body: SweepFinish, request: Request, conn: Conn) -> dict[str, Any]:
         return store.finish_sweep(conn, body.sweep_id, body.summary, body.error, request.state.actor)
+
+    @app.post("/api/sweeps/handled")
+    def sweep_handled(body: SweepHandled, request: Request, conn: Conn) -> dict[str, int]:
+        store.handle_closing_answer(conn, body.answer_id, request.state.actor)
+        return {"answer_id": body.answer_id}
 
     @app.post("/api/sweeps/request")
     def sweep_request(body: SweepRequest, request: Request, conn: Conn) -> dict[str, str]:
