@@ -54,6 +54,8 @@ def main(argv: list[str]) -> int:
         store = Store(config.DB_PATH.parent / "connectors")
         if args.command == "client":
             if args.action == "create":
+                if args.name == gateway_agents.CLIENT_NAME:
+                    raise GatewayError(f"{args.name!r} is the agents' own client; run cockpit connectors agents enable")
                 identity, token = store.create_client(args.name, args.access)
                 print(json.dumps({"id": identity, "token": token}))
             elif args.action == "list":

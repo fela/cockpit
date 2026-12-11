@@ -34,7 +34,7 @@ log = logging.getLogger(__name__)
 MCP_PATH = "/api/connectors/mcp"
 # Both ends of the dedicated SSH tunnel use a literal loopback host. The ordinary reverse proxy uses the
 # configured Cockpit hostname and also blocks this route. Forwarded request headers never establish a role.
-# A server also accepts its own loopback host and port (hosts), which its Gemini and Grok sessions use (gateway_agents).
+# A server also accepts its own loopback host and port (hosts), which its Gemini sessions use (gateway_agents).
 HOSTS = frozenset({"127.0.0.1:8790", "127.0.0.1:18790"})
 
 

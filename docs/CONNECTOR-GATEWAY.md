@@ -210,15 +210,17 @@ cockpit connectors agents disable
 
 `enable` creates a client named **Cockpit agents** and keeps its raw token in `connectors/agents-client.json`,
 mode 0600, next to the store. The store itself keeps only the token's hash, as for other clients. Running `enable`
-again creates a new client and revokes the old one. `client list` shows the client, and `client access-update`
-changes its access. `disable` revokes the client and removes the file.
+again creates a new client and revokes every earlier one of that name. `client list` shows the client, and
+`client access-update` changes its access. `disable` revokes every client of that name and removes the file.
+`client create` refuses the name, so these commands never revoke a client made by hand.
 
 While the client is active, each session Cockpit starts or loads with `session/new` or `session/load` gets one HTTP
 MCP server named `connectors`, if the agent's `initialize` answer reports HTTP MCP support. The server's URL is this
 server's own loopback address and port, `http://127.0.0.1:PORT/api/connectors/mcp`, and its header carries the
 agents' token. For that reason the gateway also accepts the Host header `127.0.0.1:PORT` for the server's own
-configured port. A revoked client stops working for running sessions at their next request. If the file is missing,
-not private, or names a revoked client, sessions start without the gateway, and Cockpit logs why without the token.
+configured port. A revoked client stops working for running sessions at their next request. If the file is missing, sessions start
+without the gateway. They also do if the file is not private, if its token is revoked or unknown to the store, or if
+the store cannot be read, such as while it stays locked, and Cockpit then logs why without the token.
 
 Each agent process holds the token while it runs, and its CLI may save it in its own session files under the same
 OS account. This step does not change Claude or Codex sessions, which keep their own connector setup. It skips
