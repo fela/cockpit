@@ -1876,6 +1876,11 @@ def main(argv: list[str] | None = None) -> int:
     sweep_start = sweep_commands.add_parser("start", parents=[agent], help="claim the sweep; prints its id")
     sweep_start.add_argument("--reorder", action="store_true", help="a reorder: rescores only, and leaves the changes"
                              " since the last sweep for the next wake-up")
+    handled = sweep_commands.add_parser(
+        "handled", parents=[agent],
+        help="record one closing answer as handled; `sweep start` without --reorder lists it again until then",
+    )
+    handled.add_argument("answer_id", type=int, help="the number `sweep start` prints after 'Closing answer'")
     finish = sweep_commands.add_parser("finish", parents=[agent])
     finish.add_argument("sweep_id")
     outcome = finish.add_mutually_exclusive_group(required=True)
@@ -2192,7 +2197,20 @@ def run(args: argparse.Namespace) -> Any:
         if args.action == "board":
             return board_text(call("GET", "/api/sweeps/board", None, None))
         if args.action == "start":
-            return call("POST", "/api/sweeps/start", {"reorder": args.reorder}, args.agent)["id"]
+            sweep = call("POST", "/api/sweeps/start", {"reorder": args.reorder}, args.agent)
+            for answer in sweep.get("closing_answers", []):
+                print(
+                    f"Closing answer {answer['id']} on item {answer['item_id']}, step {answer['step_id']}"
+                    f" ({answer['title']}):"
+                    f" {answer['answer']!r}\n  Step asked: {answer['ask']!r}",
+                    file=sys.stderr,
+                )
+            if sweep.get("closing_answers"):
+                print("Once you have handled one, run `cockpit sweep handled ID --as sweep`.", file=sys.stderr)
+            return sweep["id"]
+        if args.action == "handled":
+            call("POST", "/api/sweeps/handled", {"answer_id": args.answer_id}, args.agent)
+            return f"closing answer {args.answer_id} handled"
         body = {"sweep_id": args.sweep_id, "summary": args.summary or "", "error": args.error or ""}
         finished = call("POST", "/api/sweeps/finish", body, args.agent)
         if finished["warning"]:

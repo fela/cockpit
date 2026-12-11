@@ -106,6 +106,24 @@ def test_summary_and_lean_json(world: World) -> None:
     assert all("last_message_html" not in session for session in lean["waiting_sessions"])
 
 
+def test_sweep_start_shows_a_closing_answer_and_keeps_the_id_on_stdout(monkeypatch, capsys) -> None:
+    result = {"id": "sweep-id", "closing_answers": [
+        {"id": 56, "item_id": 12, "step_id": 34, "title": "Export meeting notes", "ask": "Export the notes?", "answer": "Yes"},
+    ]}
+    monkeypatch.setattr(cli, "call", lambda *_args: result)
+    assert cli.main(["sweep", "start", "--as", "sweep"]) == 0
+    output = capsys.readouterr()
+    assert output.out == "sweep-id\n"
+    assert "Closing answer 56 on item 12, step 34 (Export meeting notes): 'Yes'" in output.err
+    assert "Step asked: 'Export the notes?'" in output.err
+    assert "cockpit sweep handled ID --as sweep" in output.err
+    posted = []
+    monkeypatch.setattr(cli, "call", lambda *args: posted.append(args))
+    assert cli.main(["sweep", "handled", "56", "--as", "sweep"]) == 0
+    assert posted == [("POST", "/api/sweeps/handled", {"answer_id": 56}, "sweep")]
+    assert capsys.readouterr().out == "closing answer 56 handled\n"
+
+
 def test_the_sweep_board_lists_the_page_queue_in_a_line_per_step(world: World) -> None:
     agent = TestClient(world.client.app, base_url=ORIGIN)
     steps = [("note:a", "Pick **A**", 80), ("note:b", "Read the long " + "b" * 100, 60)]

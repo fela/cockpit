@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import os
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 from cockpit import app as app_module
-from cockpit import db, delivery, store
+from cockpit import db, delivery, store, sweeper
 from tests.conftest import ORIGIN, SESSION_A, SESSION_B, World
 from tests.test_api import run_sql
 from tests.test_delivery import add_gif, add_zip, live, message, stops_and_resumes
@@ -137,6 +138,7 @@ def test_a_closing_answer_completes_the_item_and_tells_the_session(world: World,
     conn = db.connect(world.db_path)
     try:
         text = delivery.compose(conn, store.get_message(conn, answer["id"]))
+        assert store.unassigned_closing_answers(conn) == []
     finally:
         conn.close()
     assert "Sam completed this item with that message" in text
@@ -325,6 +327,76 @@ def test_a_closing_answer_completes_a_task_with_no_session(world: World) -> None
     assert response.json()["message"] is None
     assert _item_state(world, item_id)["stage"] == "done"
     assert _step_state(world, step["id"])["status"] == "done"
+
+    with db.connect(world.db_path) as conn:
+        reorder = store.start_sweep(conn, "agent:sweep", True)
+        assert reorder["closing_answers"] == []
+        store.finish_sweep(conn, reorder["id"], "Reorder: complete", "", "agent:sweep")
+        started = store.start_sweep(conn, "agent:sweep", False)
+        [answer] = started["closing_answers"]
+        assert (answer["item_id"], answer["step_id"], answer["ask"], answer["answer"]) == (
+            item_id, step["id"], step["ask"], CLOSING["text"],
+        )
+        store.finish_sweep(conn, started["id"], "", "reading failed", "agent:sweep")
+        assert sweeper.unseen_changes(conn) == []
+        assert sweeper.wake_due(conn, datetime.now(UTC)) is None  # still in the normal sweep gap
+        now = datetime.now(UTC) + timedelta(hours=1)
+        wake = sweeper.wake_due(conn, now)
+        assert wake is not None
+        assert "closing answer needs an owner" in sweeper.wake_text(conn, wake, now)
+        retry = store.start_sweep(conn, "agent:sweep", False)
+        assert retry["closing_answers"] == [answer]
+        store.handle_closing_answer(conn, answer["id"], "agent:sweep")
+        store.finish_sweep(conn, retry["id"], "Full: routed closing answer", "", "agent:sweep")
+        assert store.unassigned_closing_answers(conn) == []
+
+
+@pytest.mark.parametrize("error", ["", "the second answer's session would not start"])
+def test_a_sweep_that_handles_one_of_two_closing_answers_gets_only_the_other_again(world: World, error: str) -> None:
+    agent = _agent(world)
+    items = []
+    for number in (1, 2):
+        key = f"note:unassigned-{number}"
+        item = agent.put("/api/items", json={"key": key, "title": f"Export notes {number}"}, headers=world.agent()).json()
+        put = {"item_key": key, "need": "decide:export", "ask": f"Export notes {number}?", "answers": [CLOSING]}
+        step = agent.post("/api/steps", json=put, headers=world.agent()).json()["step"]
+        finish = {"step_id": step["id"], "how": "complete", "answer": CLOSING["text"], "session_id": None,
+                  "reason": "", "note": ""}
+        closed = world.client.post(f"/api/items/{item['id']}/finish", json=finish, headers=world.user())
+        assert closed.status_code == 200, closed.text
+        items.append(item["id"])
+
+    def sweep(handle: int | None, error: str) -> list[int]:
+        started = agent.post("/api/sweeps/start", json={"reorder": False}, headers=world.agent("sweep")).json()
+        answers = {answer["item_id"]: answer["id"] for answer in started["closing_answers"]}
+        if handle is not None:
+            handled = agent.post("/api/sweeps/handled", json={"answer_id": answers[handle]}, headers=world.agent("sweep"))
+            assert handled.status_code == 200, handled.text
+        finish = {"sweep_id": started["id"], "summary": "" if error else "Full: done", "error": error}
+        assert agent.post("/api/sweeps/finish", json=finish, headers=world.agent("sweep")).status_code == 200
+        return list(answers)
+
+    assert sweep(None, "") == items  # a sweep that handles neither clears neither, though it reports success
+    assert sweep(items[0], error) == items
+    assert sweep(None, "") == items[1:]
+    unknown = agent.post("/api/sweeps/handled", json={"answer_id": 999999}, headers=world.agent("sweep"))
+    assert unknown.status_code == 404
+
+
+def test_undo_cancels_an_unassigned_closing_answer_before_the_sweep(world: World) -> None:
+    agent = _agent(world)
+    key = "note:unassigned-answer"
+    item = agent.put("/api/items", json={"key": key, "title": "Export meeting notes"}, headers=world.agent()).json()
+    put = {"item_key": key, "need": "decide:export", "ask": "Export the notes?", "answers": [CLOSING]}
+    step = agent.post("/api/steps", json=put, headers=world.agent()).json()["step"]
+    item_id = item["id"]
+    finish = {"step_id": step["id"], "how": "complete", "answer": CLOSING["text"], "session_id": None,
+              "reason": "", "note": ""}
+    closed = world.client.post(f"/api/items/{item_id}/finish", json=finish, headers=world.user())
+    assert closed.status_code == 200, closed.text
+    assert world.client.post(f"/api/items/{item_id}/reopen", headers=world.user()).status_code == 200
+    with db.connect(world.db_path) as conn:
+        assert store.start_sweep(conn, "agent:sweep", False)["closing_answers"] == []
 
 
 def test_a_finish_reaches_only_the_session_the_page_showed(world: World) -> None:
