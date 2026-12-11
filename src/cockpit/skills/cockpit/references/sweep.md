@@ -157,7 +157,7 @@ Handle the closing answers that the command lists first. Check that the item is 
 For an answer that requests action, find the owner and deliver the user's choice, or take responsibility for the work yourself.
 Keep the completed item closed and link any follow-up work.
 As soon as an answer's work has an owner, or you see it asks for none, run `cockpit sweep handled ID --as sweep`.
-Leave an answer unmarked while its work has no owner. Each sweep lists unmarked answers again, however it finished.
+Leave an answer unmarked while its work has no owner. Each sweep except a reorder lists unmarked answers again, however it finished.
 An earlier sweep may have stopped between delivering and marking, so check for an existing hand-off first.
 When writing a closing answer that requests action, say who will do it and attach the responsible session when available.
 Write as `sweep` throughout. Twenty minutes without a sweep write allows Cockpit to abandon the run.

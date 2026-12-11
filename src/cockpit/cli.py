@@ -1841,7 +1841,7 @@ def main(argv: list[str] | None = None) -> int:
                              " since the last sweep for the next wake-up")
     handled = sweep_commands.add_parser(
         "handled", parents=[agent],
-        help="record one closing answer as handled; `sweep start` lists it again until then",
+        help="record one closing answer as handled; `sweep start` without --reorder lists it again until then",
     )
     handled.add_argument("answer_id", type=int, help="the number `sweep start` prints after 'Closing answer'")
     finish = sweep_commands.add_parser("finish", parents=[agent])
