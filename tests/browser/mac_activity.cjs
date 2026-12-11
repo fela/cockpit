@@ -21,7 +21,6 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -30,7 +29,7 @@ const SESSION_B = "22222222-2222-4222-8222-222222222222";
 const AGENT = { authorization: `Bearer ${"t".repeat(40)}`, "x-cockpit-as": "mac-activity-test", "content-type": "application/json" };
 const ZONE = "Asia/Jakarta";
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

@@ -23,10 +23,9 @@ const path = require("node:path");
 const { workFolder, screenshotRedrawn } = require("./work.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -148,7 +147,7 @@ async function main() {
         await mergedCard.waitFor();
         check(`${tag}: the merged task has no Unarchive`, (await mergedCard.locator('button[aria-label^="Unarchive"]').count()) === 0, "Unarchive shown");
         const mergedLine = await mergedCard.locator(".ended-line").textContent().catch(() => null);
-        check(`${tag}: the merged task names the task it joined`, mergedLine === `Merged into task ${main.id} by finished-week`, String(mergedLine));
+        check(`${tag}: the merged task names the task it joined`, mergedLine === `Now in task ${main.id}, merged by finished-week`, String(mergedLine));
         const mergedShot = path.join(work, `merged-card-${width}-${scheme}.png`);
         await screenshotRedrawn(page.locator("#next"), { path: mergedShot });
         console.error(`  screenshot ${mergedShot}`);

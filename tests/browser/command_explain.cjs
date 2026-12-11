@@ -1,4 +1,4 @@
-// Run with PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node tests/browser/command_explain.cjs.
+// Run with node tests/browser/command_explain.cjs.
 // Uses the keyboard fixture's isolated database; never touches live work or real agents.
 //
 // NEXT-40:
@@ -15,7 +15,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 const { spawn } = require("node:child_process");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const root = path.resolve(__dirname, "../..");
 
 // A command with its explanation on a step

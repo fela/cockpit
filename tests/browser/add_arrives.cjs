@@ -16,7 +16,8 @@
 // - it is never listed twice, also when a poll brings the server's item before the server answers the Add (held here
 //   for 3 s);
 // - two Adds of the same text, the second's answer held while polls bring both, show as two rows (1280 px);
-// - on a phone, with the page scrolled down to read a card, the page scrolls up to the new row and stays there;
+// - on a phone, sending shows the queue's top on the item screen; back on the list, scrolled far down before, Busy's
+//   heading is in view;
 // - a click on it shows it on the card.
 // Watches every drawing of the list, so it holds when the machine is slow. Saves screenshots in the work dir.
 //
@@ -29,9 +30,8 @@
 
 const { spawn } = require("node:child_process");
 const fs = require("node:fs"); const os = require("node:os"); const path = require("node:path");
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 const ROOT = path.join(__dirname, "..", "..");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Presses the button that matches `selector` and holds `text`, inside the page: the list redraws on every poll, and on
@@ -123,6 +123,12 @@ async function up(work, server) {
       }, title);
       const pressed = Date.now();
       await page.keyboard.press("Enter");
+      // On a phone, sending shows the queue's top on the item screen; the list is one tap back.
+      if (width === 390) {
+        await page.waitForFunction(() => !document.body.classList.contains("phone-list") && !document.body.classList.contains("viewing-add"));
+        await page.locator(".phone-back").click();
+        await page.waitForFunction(() => document.body.classList.contains("phone-list"));
+      }
       await page.locator("#sidebar li.side-item", { hasText: title }).first().waitFor({ state: "attached" });
       // Busy's heading is lit with its name and new count, its Undo at the right, with the bar running down and the
       // seconds left, and nothing sent yet.
@@ -229,7 +235,8 @@ async function up(work, server) {
         await barUndo.waitFor();
         const bar = await page.evaluate(() => ({ name: document.querySelector(".phone-items > .phone-back").innerText.trim(),
           close: document.querySelector(".phone-items").classList.contains("close"), toast: !document.getElementById("toast").hidden }));
-        check(`${width}: Your items keeps its name and holds the Undo, with no notice`, /^Your items/.test(bar.name) && !bar.close && !bar.toast, JSON.stringify(bar));
+        // At 390 px the name gives way to the Undo, so the link keeps its icon and count (UI-24).
+        check(`${width}: Your items holds the Undo beside its count, with no notice`, /^(Your items\s*)?\d+$/.test(bar.name) && !bar.close && !bar.toast, JSON.stringify(bar));
         await barUndo.click();
       } else {
         // Busy is open now: the Undo is the row in the list, and the heading shows its name.

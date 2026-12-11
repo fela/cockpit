@@ -20,7 +20,6 @@ const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 const ROOT = path.resolve(__dirname, "..", "..");
 const PYTHON = path.join(ROOT, ".venv", "bin", "python");
@@ -29,7 +28,7 @@ const GOOD_CODE = "good-code#state";
 // The work account's warning, and the code field on its card.
 const WARNING = "claude:work";
 const FIELD = `sign-in:${WARNING}`;
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let failures = 0;

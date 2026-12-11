@@ -101,7 +101,7 @@ class FakeCache:
         return self.sessions
 
     def snapshot(self, wait: bool) -> Listing:
-        return Listing(self.sessions, self.warnings, self.account_problems, frozenset())
+        return Listing(self.sessions, self.warnings, self.account_problems, frozenset(), db.now_iso())
 
     def invalidate(self) -> None:
         """Nothing to drop: tests set `sessions` directly."""
@@ -624,6 +624,7 @@ def world(tmp_path: Path, migrated_db: Path, spec_template: Path, app_parts) -> 
         short_id_to_uuid=lambda account, short_id: SESSION_B,
         pick=lambda: (config.ACCOUNTS[0], "the only account in use"),
         listed=cache.get,
+        checkouts_dir=checkouts,
     )
     spend_index = spend.SpendIndex(tmp_path / "projects")
     codex_index = codex.CodexIndex((tmp_path / "codex",))

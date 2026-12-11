@@ -12,7 +12,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 const { spawn } = require("node:child_process");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const root = path.resolve(__dirname, "../..");
 const work = workFolder("cockpit-blocked-warnings-");
 const python = path.join(root, ".venv/bin/python");
@@ -131,6 +131,13 @@ let browser;
     await page.locator(`#sidebar li.warn-row[data-request="${long}"]`).waitFor({ state: "detached" });
 
     // A dialog that came up on Next up by itself, then closed in its session, stays there marked closed (PERM-23).
+    // The step opened above is the one the user is on and would keep Next up (NEXT-16, UI-52); its snooze lets go of it.
+    const snoozed = await fetch(`${origin}/api/steps/${stepId}/snooze`, { method: "POST",
+      headers: { cookie, origin, "content-type": "application/json" }, body: JSON.stringify({ until: "2099-01-01T08:00:00Z" }) });
+    assert.equal(snoozed.ok, true, await snoozed.clone().text());
+    // The page lets go once it has the snooze, or it shows the step again and starts its timer on a snoozed step.
+    await page.evaluate(async () => { ui.pendingRender = true; await refresh(); });
+    await page.waitForFunction((id) => !ui.state.queue.some((step) => step.id === id), stepId);
     await page.evaluate(() => { ui.placed.clear(); selectItem(null); });
     await card.waitFor();
     const settled = await fetch(`${origin}/api/permissions/requests/${newer}/settle`, { method: "POST", headers: AGENT, body: JSON.stringify({ state: "answered" }) });

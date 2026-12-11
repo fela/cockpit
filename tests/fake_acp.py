@@ -170,12 +170,12 @@ def prompt(request_id: int, params: dict) -> None:
         words(session, f"You picked {picked}.")
         send({"id": request_id, "result": {"stopReason": "end_turn"}})
         return
-    words(session, "Hello ")
+    words(session, "Which export format?" if "[[SPLIT QUESTION]]" in text else "Hello ")
     update(session, {"sessionUpdate": "tool_call", "toolCallId": "c2", "title": "Read README.md", "kind": "read",
                      "status": "in_progress", "rawInput": {"path": "README.md"}})
     update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "c2", "status": "completed",
                      "content": [{"type": "content", "content": {"type": "text", "text": "# Readme"}}]})
-    words(session, "from the fake")
+    words(session, "- CSV\n- JSON" if "[[SPLIT QUESTION]]" in text else "from the fake")
     result: dict = {"stopReason": "end_turn"}
     if "[[USAGE]]" in text:
         result["usage"] = USAGE

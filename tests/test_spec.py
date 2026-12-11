@@ -36,7 +36,7 @@ def test_the_spec_template_is_built_in_its_own_repos_under_an_inherited_git_dir(
 
 @pytest.mark.parametrize("clean", [True, False])
 def test_first_document_save_pushes_a_branch_missing_from_remote(tmp_path, monkeypatch, clean):
-    doc = spec.Doc(tmp_path, "SPEC.md", "spec:", "the spec", "Spec", "my-main", clean, NO_LINKS)
+    doc = spec.Doc(tmp_path, "SPEC.md", "spec:", "the spec", "Spec", "my-main", clean, NO_LINKS, None)
     calls = []
 
     def git(repo, args):
@@ -54,7 +54,7 @@ def test_first_document_save_pushes_a_branch_missing_from_remote(tmp_path, monke
     assert result["committed"] and result["pushed"]
     assert (tmp_path / doc.file).read_text() == "after"
     assert ["ls-remote", "--heads", "origin", "refs/heads/my-main"] in calls
-    assert sum(args[0] == "ls-remote" for args in calls) == 2
+    assert sum(args[0] == "ls-remote" for args in calls) == 1
     assert not any(args[0] == "pull" for args in calls)
     assert calls[-1] == ["push", "-q", "origin", "HEAD:my-main"]
 
@@ -62,7 +62,7 @@ def test_first_document_save_pushes_a_branch_missing_from_remote(tmp_path, monke
 @pytest.mark.parametrize("remote", ["exists", "error", "pull error"])
 @pytest.mark.parametrize("clean", [True, False])
 def test_document_pull_preserves_existing_branch_and_remote_errors(tmp_path, monkeypatch, remote, clean):
-    doc = spec.Doc(tmp_path, "SPEC.md", "spec:", "the spec", "Spec", "my-main", clean, NO_LINKS)
+    doc = spec.Doc(tmp_path, "SPEC.md", "spec:", "the spec", "Spec", "my-main", clean, NO_LINKS, None)
     calls = []
 
     def git(repo, args):
@@ -138,6 +138,16 @@ def test_numbered_steps_are_items_of_their_own_with_their_number() -> None:
     assert spec.page_blocks("- One step at a time.\n", "skill:cockpit:", NO_LINKS)[0]["number"] is None
 
 
+def test_a_second_render_of_a_spec_sized_document_reuses_every_fragment() -> None:
+    # A large spec has many distinct parts; a cache smaller than that misses on every page build.
+    text = "".join(f"Paragraph {index} of the spec.\n\n| Row {index} | Cell {index} |\n\n" for index in range(700))
+    links = render.DocLinks("cache-test", ())
+    first = spec.page_blocks(text, "spec:", links)
+    misses = render._cached_doc_html.cache_info().misses
+    assert spec.page_blocks(text, "spec:", links) == first
+    assert render._cached_doc_html.cache_info().misses == misses
+
+
 def test_spec_page_shows_blocks_with_their_comments(world: World) -> None:
     posted = world.client.post(
         "/api/feedback",
@@ -210,6 +220,24 @@ def test_a_spec_edit_lands_on_top_of_code_pushed_elsewhere_and_is_pushed(world: 
     git(world.spec_repo, "fetch", "-q", "origin")
     assert git(world.spec_repo, "rev-list", "--left-right", "--count", "HEAD...origin/main").split() == ["0", "0"]
     assert (world.spec_repo / "code.py").is_file()
+
+
+def test_a_spec_edit_talks_to_the_remote_three_times(world: World, monkeypatch) -> None:
+    """Each round trip to GitHub is slow, so a save checks, pulls and pushes once each."""
+    real_git, remote_calls = spec._git, []
+
+    def counting_git(repo, args):
+        if args[0] in {"ls-remote", "fetch", "pull", "push"}:
+            remote_calls.append(args[0])
+        return real_git(repo, args)
+
+    monkeypatch.setattr(spec, "_git", counting_git)
+    row = block(world, "spec:ONE-2")
+    response = world.client.post("/api/spec/part", json={"old": row["text"], "new": row["text"].replace("Could", "Should")}, headers=world.user())
+    assert response.status_code == 200 and response.json()["pushed"] is True, response.json()
+    assert remote_calls == ["ls-remote", "pull", "push"]
+    git(world.spec_repo, "fetch", "-q", "origin")
+    assert git(world.spec_repo, "rev-list", "--left-right", "--count", "HEAD...origin/main").split() == ["0", "0"]
 
 
 def test_a_spec_edit_refuses_uncommitted_work_in_the_deploy_checkout_and_leaves_it_there(world: World) -> None:

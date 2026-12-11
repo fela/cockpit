@@ -8,7 +8,8 @@
 // - words typed on the phone while it was offline join the laptop's words when it comes back, the laptop's first,
 //   and the joined words reach the laptop too;
 // - a phone opened afresh shows the draft;
-// - a second laptop tab resting in the box leaves the words the first tab adds;
+// - a second laptop tab resting in the box leaves the words the first tab adds, also once its user leaves the box and
+//   types in another one, and the box it left then shows them;
 // - when Cockpit takes the laptop's words but the laptop misses the answer, and the phone then empties the box, the
 //   box stays empty on both devices and on Cockpit;
 // - words typed on the laptop while its last words are on their way, then the page goes away before their answer
@@ -31,7 +32,6 @@ const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -42,7 +42,7 @@ const TOKEN = { authorization: `Bearer ${"t".repeat(40)}`, "x-cockpit-as": "draf
 // A poll every 5 s and a push 0.8 s after the last change: words cross within two polls.
 const CROSS_MS = 15e3;
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -168,6 +168,26 @@ async function main() {
     check("a tab resting in the box leaves the words another tab added on Cockpit and the phone",
       held?.[0] === JSON.stringify(added) && await holds(phone, added),
       `${JSON.stringify(held)} / ${JSON.stringify(await phone.box.inputValue())}`);
+    // The resting tab's user then leaves the box and types in the Add box: the tab's older words of the box it left
+    // stay off Cockpit and the other devices, and that box shows the first tab's words.
+    await tab.evaluate(() => document.activeElement?.blur());
+    await tab.locator(".sidebar-add:visible").click();
+    const addArea = tab.locator('#add-box textarea[data-key="add:new"]');
+    await addArea.waitFor();
+    await addArea.pressSequentially("Buy stamps");
+    const addSent = await waitFor(async () => (await user("GET", "/api/state")).drafts.entries["drafts/add:new"]?.[0] === JSON.stringify("Buy stamps"));
+    await sleep(2e3);
+    const keptAdded = (await user("GET", "/api/state")).drafts.entries[entry];
+    check("a tab that rested in the box writes no older words back after the user types in another box",
+      addSent && keptAdded?.[0] === JSON.stringify(added) && await holds(phone, added) && await holds(laptop, added)
+        && await tabBox.inputValue() === added,
+      `${addSent} ${JSON.stringify(keptAdded)} / ${JSON.stringify(await phone.box.inputValue())} / ${JSON.stringify(await laptop.box.inputValue())} / ${JSON.stringify(await tabBox.inputValue())}`);
+    await addArea.fill("");
+    await addArea.press("Escape");
+    // Both laptop tabs send the emptied Add box; the checks below catch the laptop's next request, so they start
+    // once it has been sent.
+    await waitFor(async () => (await user("GET", "/api/state")).drafts.entries["drafts/add:new"] === undefined);
+    await sleep(12e3);
     await tab.close();
 
     // Cockpit takes the laptop's words, but their answer stays away until the phone has emptied the box, then is lost.

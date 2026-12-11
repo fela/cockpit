@@ -1,4 +1,4 @@
-// Run with PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node tests/browser/keyboard.cjs.
+// Run with node tests/browser/keyboard.cjs.
 // Uses an isolated database and browser profile; never touches live work or real agents.
 "use strict";
 
@@ -7,7 +7,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder, fullState } = require("./work.cjs");
 const { spawn } = require("node:child_process");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const root = path.resolve(__dirname, "../..");
 const work = workFolder("cockpit-keys-");
 const server = spawn(path.join(root, ".venv/bin/python"), [path.join(__dirname, "serve_keyboard.py"), work], {
@@ -319,6 +319,18 @@ let page;
   await page.waitForURL(/#home\/item\//);
   await page.locator("#next .next-card").filter({ hasText: "Beta CSV export" }).waitFor();
   console.log("PASS The switcher searches work from another page and follows its destination");
+
+  // A helper page's switcher offers its Feedback key's action, which starts picking a part of the page.
+  await page.goto(origin + "/usage");
+  await page.getByRole("button", { name: "Search commands", exact: true }).waitFor();
+  await press(`${mod}+k`);
+  await search.fill("feedback");
+  await palette.getByRole("option").filter({ hasText: "Feedback on part of the page" }).waitFor();
+  await press("Enter");
+  await page.locator("body.picking").waitFor();
+  await press("Escape");
+  await page.locator("body:not(.picking)").waitFor();
+  console.log("PASS The switcher on a helper page offers Feedback, which starts picking");
 
   for (const route of ["/spec", "/skills", "/briefing", "/usage"]) {
     await page.goto(origin + route);

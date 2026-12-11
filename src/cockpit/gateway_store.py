@@ -44,15 +44,35 @@ def _private(path: Path, directory: bool) -> None:
         raise GatewayError(f"{path}: requires an owned {'0700 directory' if directory else '0600 file'}")
 
 
+def _private_database(path: Path) -> None:
+    _private(path, False)
+    for side in ("-wal", "-shm"):
+        try:
+            _private(path.with_name(path.name + side), False)
+        except FileNotFoundError:
+            pass
+
+
 class Store:
     def __init__(self, folder: Path) -> None:
         self.folder = folder
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         _private(folder, True)
         self.path = folder / "gateway.sqlite3"
-        descriptor = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        os.close(descriptor)
-        _private(self.path, False)
+        # Only a new file is opened here: closing any descriptor on an open database drops the locks of every
+        # connection this process holds on it, and another process can then delete the write-ahead log under them.
+        try:
+            descriptor = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(descriptor)
+        _private_database(self.path)
+        # Held open for the store's life: when the last open connection closes, SQLite moves the log back into the
+        # database and waits for the disk, which would make every transaction wait. It counts as open once it has read.
+        self.held_open = sqlite3.connect(self.path, timeout=20, isolation_level=None, check_same_thread=False)
+        self.held_open.execute("PRAGMA journal_mode = WAL")
+        self.held_open.execute("SELECT 1 FROM sqlite_schema").fetchall()
         with self.connection() as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS clients (
@@ -79,12 +99,22 @@ class Store:
                 )
             """)
 
+    def connection(self) -> contextlib.AbstractContextManager[sqlite3.Connection]:
+        """A transaction whose commit waits for the disk, so a power cut cannot undo a credential or access change."""
+        return self.transaction("FULL")
+
+    def call_log(self) -> contextlib.AbstractContextManager[sqlite3.Connection]:
+        """A transaction for a tool call's audit records. Its commit returns before the disk flush: a power cut can
+        lose the latest call records, while a crash of Cockpit loses none, and neither corrupts the database."""
+        return self.transaction("NORMAL")
+
     @contextlib.contextmanager
-    def connection(self) -> Generator[sqlite3.Connection]:
-        _private(self.path, False)
+    def transaction(self, synchronous: str) -> Generator[sqlite3.Connection]:
+        _private_database(self.path)
         conn = sqlite3.connect(self.path, timeout=20, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(f"PRAGMA synchronous = {synchronous}")
         try:
             # An immediate transaction serializes credential changes across server workers and CLI processes.
             conn.execute("BEGIN IMMEDIATE")

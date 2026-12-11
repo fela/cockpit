@@ -119,7 +119,7 @@ def recent(conn: sqlite3.Connection, now: datetime) -> list[dict[str, Any]]:
             (since,),
         ).fetchall()
     )
-    refs = store.mention_refs(conn)
+    refs = store.mention_refs(conn) if any(chat["answer"] for chat in chats) else render.NO_REFS
     return [chat | {"answer_html": render.markdown_html(chat["answer"], refs) if chat["answer"] else ""} for chat in chats]
 
 

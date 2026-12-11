@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import os
@@ -81,6 +82,43 @@ def test_a_resumed_claude_count_drops_transcripts_gone_or_older_than_the_horizon
     assert "1 of 3 transcripts kept" in caplog.text
 
 
+def test_a_resumed_claude_count_counts_again_the_replies_of_a_deleted_transcript_its_copy_repeats(tmp_path: Path) -> None:
+    projects, saved = claude_projects(tmp_path), tmp_path / "claude-use.pickle"
+    before = spend.SpendIndex(projects)
+    before.refresh(NOW)
+    before.save(saved)
+    counted_by = before._seen["reply"][1]
+    original = next(path for path, known in before._files.items() if known is counted_by)
+    original.unlink()
+    index = resumed(projects, saved)
+    fresh = spend.SpendIndex(projects)
+    fresh.refresh(NOW)
+    assert index._seen.keys() == fresh._seen.keys()
+    assert claude_views(index) == claude_views(fresh)
+
+
+@pytest.mark.parametrize("deleted", range(3))
+@pytest.mark.parametrize("outputs", itertools.product((100, 150), repeat=3))
+def test_a_resumed_claude_count_matches_a_fresh_one_when_one_of_three_copies_of_a_reply_is_deleted(
+    tmp_path: Path, outputs: tuple[int, int, int], deleted: int
+) -> None:
+    """Three transcripts hold one reply: the first one read counts its call and input, a later one with more output
+    counts the output it adds. Every order of reading and every deleted copy gives a fresh count's totals."""
+    projects, saved = tmp_path / "projects", tmp_path / "claude-use.pickle"
+    sessions = [SESSION, COPY, "55555555-5555-4555-8555-555555555555"]
+    paths = [transcript(projects, session, [prompt(0, "Start"), call("reply", 1, usage(fresh=1000, output=output))])
+             for session, output in zip(sessions, outputs)]
+    before = spend.SpendIndex(projects)
+    before.refresh(NOW)
+    before.save(saved)
+    paths[deleted].unlink()
+    index = resumed(projects, saved)
+    fresh = spend.SpendIndex(projects)
+    fresh.refresh(NOW)
+    assert index._seen.keys() == fresh._seen.keys()
+    assert claude_views(index) == claude_views(fresh)
+
+
 def test_a_resumed_claude_count_names_its_unpriced_models_again(tmp_path: Path, caplog) -> None:
     projects, saved = tmp_path / "projects", tmp_path / "claude-use.pickle"
     transcript(projects, SESSION, [prompt(0, "Start"), call("reply", 1, usage(output=10), model="claude-x-9")])
@@ -153,6 +191,76 @@ def test_the_worker_saves_after_its_first_count(tmp_path: Path) -> None:
     index = spend.SpendIndex(projects)
     index.load(saved, NOW)
     assert index._files == actual._files
+
+
+class _Output:
+    def __init__(self) -> None:
+        self.sent: list = []
+
+    def send(self, message) -> None:
+        self.sent.append(message)
+
+    def close(self) -> None:
+        pass
+
+
+class _Stop(BaseException):
+    pass
+
+
+def _rounds(monkeypatch, change, saved: bool) -> list[str]:
+    """Let a refresh loop run four rounds with no wait between saves, calling `change` after the second, and
+    collect what it saves. `saved` is what each save reports: whether it worked."""
+    saves: list[str] = []
+    slept = 0
+
+    def save_timed(save, path, what) -> bool:
+        saves.append(what)
+        return saved
+
+    def sleep(seconds):
+        nonlocal slept
+        slept += 1
+        if slept == 2:
+            change()
+        if slept == 4:
+            raise _Stop
+
+    monkeypatch.setattr(spend, "SAVE_SECONDS", 0)
+    monkeypatch.setattr(spend, "save_timed", save_timed)
+    monkeypatch.setattr(time, "sleep", sleep)
+    return saves
+
+
+def test_the_worker_saves_again_only_after_its_count_changed(tmp_path: Path, monkeypatch) -> None:
+    projects, saved = claude_projects(tmp_path), tmp_path / "claude-use.pickle"
+    saves = _rounds(
+        monkeypatch, lambda: transcript(projects, SESSION, [call("later", 3, usage(fresh=10, output=5))]), saved=True
+    )
+    root = logging.getLogger()
+    handlers, level = root.handlers, root.level
+    try:
+        with pytest.raises(_Stop):
+            spend_worker._run(projects, saved, _Output())
+    finally:
+        root.handlers, root.level = handlers, level
+    assert saves == ["Claude", "Claude"]
+
+
+def test_codex_counting_saves_again_only_after_its_count_changed(tmp_path: Path, monkeypatch) -> None:
+    home = codex_home(tmp_path)
+    saves = _rounds(monkeypatch, lambda: rollout(home, CHILD, [count(2, 300, 0, 0, used=13.0)]), saved=True)
+    with pytest.raises(_Stop):
+        spend.refresh_codex_forever(codex.CodexIndex((home,)), tmp_path / "codex-use.pickle")
+    assert saves == ["Codex", "Codex"]
+
+
+def test_codex_counting_tries_a_failed_save_again_without_a_change(tmp_path: Path, monkeypatch) -> None:
+    home = codex_home(tmp_path)
+    saves = _rounds(monkeypatch, lambda: None, saved=False)
+    with pytest.raises(_Stop):
+        spend.refresh_codex_forever(codex.CodexIndex((home,)), tmp_path / "codex-use.pickle")
+    assert saves == ["Codex"] * 4
 
 
 def codex_home(tmp_path: Path) -> Path:
@@ -284,3 +392,42 @@ def test_a_folder_signed_out_since_the_save_does_not_take_its_former_accounts_me
     fresh = test_codex.indexed(home)
     assert index.accounts[0]._week == fresh.accounts[0]._week
     assert fresh.accounts[0]._week["used"] == 12.0
+
+
+def _cut_to_first_line(path: Path) -> None:
+    """As a restore from a copy taken before Cockpit's last save leaves it."""
+    path.write_bytes(path.read_bytes().split(b"\n", 1)[0] + b"\n")
+
+
+def test_a_transcript_replaced_by_a_shorter_copy_while_cockpit_was_down_is_a_warning_and_read_on(
+    tmp_path: Path, caplog
+) -> None:
+    projects, saved = claude_projects(tmp_path), tmp_path / "claude-use.pickle"
+    before = spend.SpendIndex(projects)
+    before.refresh(NOW)
+    before.save(saved)
+    path = projects / "-home-sam-dev-app" / f"{SESSION}.jsonl"
+    _cut_to_first_line(path)
+    index = spend.SpendIndex(projects)
+    with caplog.at_level(logging.WARNING):
+        index.load(saved, NOW)
+        index.refresh(NOW)
+    assert [record.levelname for record in caplog.records if "shrank" in record.message] == ["WARNING"]
+    assert "while Cockpit was down" in caplog.text
+    assert index._files[path].offset == path.stat().st_size
+    transcript(projects, SESSION, [prompt(5, "Next"), call("next", 6, usage(read=1500, output=100))])
+    index.refresh(NOW)
+    assert "next" in index._seen
+
+
+def test_a_codex_file_replaced_by_a_shorter_copy_while_cockpit_was_down_is_a_warning(tmp_path: Path, caplog) -> None:
+    home, saved = codex_home(tmp_path), tmp_path / "codex-use.pickle"
+    test_codex.indexed(home).save(saved)
+    child = next(path for path in home.glob("sessions/**/*.jsonl") if CHILD in path.name)
+    _cut_to_first_line(child)
+    index = codex.CodexIndex((home,))
+    with caplog.at_level(logging.WARNING):
+        index.load(saved, CODEX_NOW)
+        index.refresh(CODEX_NOW)
+    assert [record.levelname for record in caplog.records if "shrank" in record.message] == ["WARNING"]
+    assert index.accounts[0]._files[child].offset == child.stat().st_size

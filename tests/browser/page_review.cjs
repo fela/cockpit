@@ -1,6 +1,6 @@
 // Page action ordering and recovery checks (P1–P9). Uses the isolated keyboard fixture: no live data
 // or agents. Requests are held at named boundaries, so races do not depend on network timing.
-// PLAYWRIGHT_MODULE=/path/to/playwright node tests/browser/page_review.cjs [P1..P9]
+// node tests/browser/page_review.cjs [P1..P9]
 "use strict";
 
 const assert = require("node:assert/strict");
@@ -8,7 +8,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { workFolder } = require("./work.cjs");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const root = path.resolve(__dirname, "../..");
 const work = workFolder("cockpit-page-review-");
 let server;

@@ -1,7 +1,7 @@
 // Exercise the real page's incremental reads, full-state recovery and optional editor loading.
 "use strict";
 const assert = require("node:assert/strict");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const { startPreview, fullState } = require("./work.cjs");
 
 (async () => {
@@ -41,6 +41,24 @@ const { startPreview, fullState } = require("./work.cjs");
       if (!next.queue.length) throw new Error("local edits corrupted the server checkpoint");
     });
     console.log("PASS State changes omit unchanged cards, recover missing checkpoints, and preserve authoritative data");
+
+    // A slow read dates the board it saves by when it was sent, so it never counts as newer than a copy another tab
+    // saved while it was on its way (offline.js `save`).
+    const slow = async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      await route.continue();
+    };
+    await page.route(/\/api\/state(\?|$)/, slow);
+    const dated = await page.evaluate(async () => {
+      while (ui.refreshing) await new Promise((resolve) => setTimeout(resolve, 20));
+      boardSavedAt = Date.now();
+      const sent = Date.now();
+      await readState("/api/state");
+      return { sent, readAt: boardToSave.readAt, arrived: Date.now() };
+    });
+    await page.unroute(/\/api\/state(\?|$)/, slow);
+    assert.ok(dated.readAt - dated.sent < 100 && dated.arrived - dated.readAt >= 300, JSON.stringify(dated));
+    console.log("PASS A slow state read dates its saved board by when it was sent");
 
     await page.route("**/api/state", async (route) => {
       const full = await fullState(route);

@@ -24,10 +24,9 @@ const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -380,7 +379,9 @@ async function main() {
       const key = "msg:new-session";
       localStorage.setItem("cockpit.drafts", "[]");
       localStorage.setItem("cockpit.draft-starts", "[]");
-      localStorage.setItem("cockpit.outbox.start-test", JSON.stringify({
+      // The outbox replays only entries of the signed-in user and sign-in the page names.
+      const user = document.documentElement.dataset.offlineUser, until = Number(document.documentElement.dataset.offlineUntil);
+      localStorage.setItem(`cockpit.outbox.${user}.${until}.start-test`, JSON.stringify({ user, until,
         path: "/api/messages", method: "POST", headers: {}, body: "{}", tryMs: 30000,
         words: { store: "cockpit.drafts", targets: "cockpit.draft-targets", starts: "cockpit.draft-starts", key, text: "Left words",
                  choice: null, picks: { provider: "codex", model: "gpt-6.1-terra", effort: "xhigh", account: null } },

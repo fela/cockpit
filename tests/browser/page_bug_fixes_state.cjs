@@ -194,7 +194,7 @@ check("F8: words in a session view opened without an item mark no item and stay 
   const w = world({ ui: { navigations: 0, state, drafts, next: null, shownItem: 5 }, sessionView: { turn: 0, timer: null }, closeSettings: noop,
     hasDraft: () => false, addMoreKey: (id) => `more:${id}`, onPhone: () => false, phoneListAsked: () => false,
     drawn: () => ({ timer: null }), leaveTimedStep: noop, leaveFeedbackHoldStep: noop, slideView: (_way, show) => show(),
-    showPhoneItem: noop, clearTimeout: noop, document: { body: { classList: { add: noop } } }, keepSelected: noop,
+    showPhoneItem: noop, clearTimeout: noop, document: { body: { classList: { add: noop } } }, keepSelected: noop, leaveAddPage: noop,
     drawSessionView: noop, render: noop, scrollTo: noop, loadSessionLog: noop, saveDrafts: noop });
   w.run(part("sidebar.js", "function itemHasDraft(itemId)", "// Typing shows and hides"));
   w.run(part("sidebar.js", "function openSessionView(sessionId, itemId)", "// Back gives the focus"));
@@ -252,6 +252,29 @@ check("F11: opening another step lets the one opened before give way, unless it 
   assert.equal(run({ timer: { started_at: "2026-12-01T08:00:00Z" } }, new Map())[0], a, "a step whose timer runs gives way");
 });
 
+check("F12: a press that takes Next up's step away shows the step Inbox lists first, also over a step opened before (NEXT-54)", () => {
+  const step = (id, extra = {}) => ({ id, queued_at: "2026-12-01T08:00:00Z", ...extra });
+  const [a, b, c, d] = [1, 2, 3, 4];
+  const cases = [["nothing", {}, new Map()], ["a draft", {}, new Map([[`msg:step:${a}`, "Half a reply"]])],
+    ["a paused timer", { timer: { started_at: null } }, new Map()],
+    ["a running timer", { timer: { started_at: "2026-12-01T09:00:00Z" } }, new Map()]];
+  for (const [what, aExtra, drafts] of cases) {
+    // The user opened A at the top, then picked B lower down and sent on it, which took B off Inbox.
+    const ui = { next: step(b), removedByUser: new Map([[b, Date.now()]]), placed: new Map([[a, 0]]), drafts,
+      order: [a, b, c, d], holdAsks: new Map() };
+    const w = world({ ui });
+    w.run("const STEP_LISTS = [\"queue\", \"ready_next\", \"snoozed\", \"with_agents\"];");
+    w.run(part("app.js", "function releasePlaces(state", "\n}\n") + "\n}\n");
+    w.run(part("app.js", "function timerRuns(step)", "// The words of a step that the user reads."));
+    w.run(part("app.js", "function hasDraft(stepId)", "// A step that holds words the user wrote"));
+    w.run(part("app.js", "function shownOrder(queue)", "function displayedQueue(queue)"));
+    w.run(`function afterPress(state) {\n${part("app.js", "  const took = ui.next && ui.removedByUser", "  keepLeftSteps(state);")}}`);
+    w.context.state = { queue: [step(c), step(a, aExtra), step(d)], ready_next: [], snoozed: [], with_agents: [] };
+    w.run("afterPress(state); placeSteps(state.queue)");
+    assert.deepEqual(w.run("shownOrder(state.queue)"), [c, a, d], `A holding ${what} keeps Next up over Inbox's first step`);
+  }
+});
+
 // The card's choice of a picked task the page does not hold, as renderSelected makes it: the task it keeps, or null
 // once it dropped the selection for the queue's first step.
 function unarchiveWorld(answer, toast = noop) {
@@ -304,6 +327,24 @@ check("F10: a lookup that fails after a state holds the task again shows no erro
   await settle();
   assert.deepEqual(toasts, [], "a lookup the page no longer waits for shows its error");
   assert.equal(selected(), 7);
+});
+
+check("the saved page reads as last known once it has shown for OFFLINE_NOTE_MS, and stops when Cockpit answers", () => {
+  let clock = 0;
+  const w = world({ performance: { now: () => clock }, when: (date) => `at ${date.toISOString()}`, navigator: { onLine: true } });
+  w.run(part("app.js", "const OFFLINE_NOTE_MS", "// A saved page that has lasted OFFLINE_NOTE_MS"));
+  w.run(part("app.js", "function lastKnown()", "// A saved copy carries"));
+  w.run(`var ui = { state: { now: "2026-03-02T09:30:00Z" }, savedState: true, error: SAVED_PAGE_NOTE, lastOk: null, outOfTouchSince: null };`);
+  assert.equal(w.run("lastKnown()"), null, "the saved page's first moment reads as live");
+  clock = 1999;
+  assert.equal(w.run("lastKnown()"), null);
+  clock = 2000;
+  assert.equal(w.run("lastKnown()"), "at 2026-03-02T09:30:00.000Z", "a saved page still showing reads as when it was saved");
+  w.run(`ui.savedState = false; ui.error = ""; ui.lastOk = new Date("2026-03-02T10:00:00Z");`);
+  assert.equal(w.run("lastKnown()"), null, "a fresh state reads as live");
+  w.run("ui.savedState = true;");
+  clock = 3000;
+  assert.equal(w.run("lastKnown()"), null, "a saved page shown again waits OFFLINE_NOTE_MS again");
 });
 
 (async () => {

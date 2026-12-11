@@ -786,8 +786,19 @@ def _offset_case(zone: ZoneInfo, first: int, last: int) -> str:
 
 def report(conn: sqlite3.Connection, span: str, now: datetime, zone: ZoneInfo, cores: int,
            mem_total_mb: float) -> dict[str, Any]:
-    """The Server page's figures over the last `span` (a RANGES key). Sessions of one task add up to one row; a
-    session without a task is its own row. SQLite adds the rows up, so a month of them stays quick to read."""
+    """The Server page's figures over the last `span` (a RANGES key), read from one snapshot: the sampler may
+    commit between the reads, and a session that shows up only in a later read has no row to add to."""
+    conn.execute("BEGIN DEFERRED")
+    try:
+        return _report(conn, span, now, zone, cores, mem_total_mb)
+    finally:
+        conn.execute("COMMIT")
+
+
+def _report(conn: sqlite3.Connection, span: str, now: datetime, zone: ZoneInfo, cores: int,
+            mem_total_mb: float) -> dict[str, Any]:
+    """Sessions of one task add up to one row; a session without a task is its own row. SQLite adds the rows up,
+    so a month of them stays quick to read."""
     length, step = RANGES[span]
     begin = (int(now.timestamp()) - int(length.total_seconds())) // BUCKET_SECONDS * BUCKET_SECONDS
     offset = _offset_case(zone, begin, int(now.timestamp()))

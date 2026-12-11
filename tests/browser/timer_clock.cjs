@@ -29,7 +29,6 @@ const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -40,7 +39,7 @@ const AGENT = { authorization: `Bearer ${"t".repeat(40)}`, "x-cockpit-as": "time
 
 const CLOCK = /^(\d+:)?\d+:\d\d$/;
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -207,6 +206,14 @@ async function main() {
       const conversing = await user("GET", "/api/state");
       check(`${name}: another item's conversation stops the timer`, !conversing.timer, JSON.stringify(conversing.timer));
       await page.evaluate((id) => { closeSessionView(true); selectItem(id); }, answer.step.item_id);
+      if (width < 600) {
+        // Back steps through every task and view (navigation_history.cjs), so the item is picked from the list here:
+        // the back gestures below then go to the list.
+        await page.evaluate(() => showPhoneList());
+        await page.waitForFunction(() => document.body.classList.contains("phone-list"));
+        await page.evaluate((id) => { phoneRestoring = false; selectItem(id); }, answer.step.item_id);
+        await page.waitForFunction(() => !document.body.classList.contains("phone-list"));
+      }
       await user("POST", `/api/steps/${answer.step.id}/timer/start`);
       await running.waitFor({ state: "attached", timeout: 15000 });
       if (width < 600) {

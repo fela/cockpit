@@ -28,22 +28,34 @@ async function usageChecks() {
     SAVED_PAGE_NOTE: "Showing the saved page; checking for updates",
     commentDeletions: new Map(), noticeCodexSignIns: noop,
     forgetSentMarks: noop, forgetListedMentions: noop, settleUploads: noop, noticeSideAnswers: noop, noticeSnoozeReads: noop,
-    renderStatus: noop, caughtUp: noop, lastKnown: () => null,
+    renderStatus: noop, caughtUp: noop, lastKnown: () => null, shownOrder: () => [],
     fill: () => calls.usage++, usagePill: noop,
     logError: (_label, error) => { throw error; }, Motion: { redraw: (work) => work() }, renderBanner: noop,
   });
   w.run(part("app.js", "let usageGeneration =", "function usagePill("));
   w.run(part("app.js", "async function refresh(saved = null)", "// Resolves to whether the work went through."));
+  w.run(part("app.js", "function drawnPrint(state)", "// `keepFocused`"));
   w.context.safeRender = () => { calls.render++; w.run("renderUsage(ui.state)"); };
   await w.run("refresh()");
   assert.deepEqual(calls, { usage: 1, render: 1 }, "full render repeats usage work");
   state = { ...state, usage: { accounts: [1] } };
   await w.run("refresh()");
   assert.deepEqual(calls, { usage: 2, render: 1 }, "usage-only change fails to draw");
+  // The server's new minute redraws the board, for the labels that show a clock time.
+  state = { ...state, local_now: "Thu 12:01" };
+  await w.run("refresh()");
+  assert.deepEqual(calls, { usage: 3, render: 2 }, "the server's new minute left the board as it was");
+  // Nothing draws the user's input count or the oldest step's wait (SPEC UI-94).
+  const drawnBefore = w.run("drawnPrint(ui.state)");
+  state = { ...state, input: { last: "2026-01-01T00:00:00Z", count: 4 }, oldest_waiting_minutes: 7 };
+  await w.run("refresh()");
+  assert.deepEqual(calls, { usage: 3, render: 2 }, "a part nothing shows redrew the board");
+  assert.equal(ui.state.input.count, 4, "the idle check reads an old input count");
+  assert.equal(w.run("drawnPrint(ui.state)"), drawnBefore, "a part nothing shows counts as not drawn yet");
   w.context.safeRender = () => { ui.pendingRender = true; };
   state = { ...state, queue: [1], usage: { accounts: [2] } };
   await w.run("refresh()");
-  assert.deepEqual(calls, { usage: 3, render: 1 }, "deferred render loses usage update");
+  assert.deepEqual(calls, { usage: 4, render: 2 }, "deferred render loses usage update");
   const prefetched = { state: Promise.resolve({ response: {}, data: {} }) };
   w.context.window.CockpitBoot = prefetched;
   const liveAt = ui.lastOk, offset = ui.clockOffset;
@@ -130,6 +142,29 @@ function timerChecks() {
   console.log("pass: unchanged timer text, hidden ticks, freshness and visibility catch-up");
 }
 
-(async () => { await usageChecks(); sidebarChecks(); timerChecks(); })().catch((error) => {
+// The body's "You wrote" quote goes when it repeats the latest message: whole, or cut short at the server's 300
+// characters (store.py `_clip`). A short message that ends in "…" is no cut quote of a longer one.
+function historyQuoteChecks() {
+  let text = "";
+  const w = world({ historyOf: () => ({ data: { entries: [{ at: "2026-01-01T10:00:00Z", you: { kind: "message", text } }], start: null } }),
+    historyVersion: noop, historyDrawn: () => null, saidLine: () => null, mergedFrom: () => null, disclosure: () => null, ago: () => "",
+    h: () => ({}), Loading: { arrive: (_key, value) => value } });
+  w.run(part("app.js", "function historyFold(", "// Words of the user's latest message"));
+  const removed = (quoted, latest) => {
+    text = latest;
+    let gone = false;
+    w.context.fold = [quoted, { remove: () => { gone = true; } }];
+    w.run("historyFold({ id: 1 }, {}, 2, ...fold)");
+    return gone;
+  };
+  const long = "word ".repeat(80).trim();
+  assert.equal(removed("Please wait…", "Please wait until tests pass"), false, "a short quote ending in … was taken for a cut one");
+  assert.equal(removed("Please wait…", `Please wait ${long}`), false, "a short quote ending in … was taken for a cut long one");
+  assert.equal(removed(`${long.slice(0, 299).trimEnd()}…`, long), true, "a quote cut at 300 characters stayed");
+  assert.equal(removed("Please wait until tests pass", "Please wait until tests pass"), true, "a whole quote stayed");
+  console.log("pass: the body's quote goes only when it repeats the latest message, whole or cut at 300 characters");
+}
+
+(async () => { await usageChecks(); sidebarChecks(); timerChecks(); historyQuoteChecks(); })().catch((error) => {
   console.error(error); process.exitCode = 1;
 });

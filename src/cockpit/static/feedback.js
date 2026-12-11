@@ -192,6 +192,9 @@
     key.title = count > 0 ? `Feedback: ${count} not picked up yet` : "Feedback";
   }
   showCount();
+  // The command palette (keyboard.js) offers picking as an action on these tabs.
+  window.CockpitFeedback = { start: startPicking };
+
   setInterval(() => { if (!document.hidden) showCount(); }, 60e3);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) showCount(); });
 
@@ -490,7 +493,7 @@
     if (!first) return;
     const last = ui.guess;
     const same = last && (keyboard ? last.target === event.target : !last.target && Math.hypot(event.clientX - last.x, event.clientY - last.y) <= 8);
-    const again = same && last.parts.every((part) => part.isConnected);
+    const again = same && last.parts.every((part) => Pick.alive(part));
     if (again) last.index = (last.index + 1) % last.parts.length;
     else ui.guess = { x: event.clientX, y: event.clientY, target: keyboard ? event.target : null, parts: Pick.guesses(first, PICKABLE, CONTROLS), index: 0 };
     const el = ui.guess.parts[ui.guess.index];

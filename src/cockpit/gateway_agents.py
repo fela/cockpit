@@ -1,4 +1,4 @@
-"""The connector gateway for Cockpit's Gemini sessions, which it runs over ACP (SPEC SESSION-39).
+"""The connector gateway for Cockpit's Gemini sessions, which it runs over ACP (SPEC SESSION-40).
 
 An administrator turns it on with `cockpit connectors agents enable --access read|read_write`. That makes one
 gateway client, "Cockpit agents", a name `client create` refuses, and keeps its token in a private file beside the gateway's store, since the store

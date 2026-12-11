@@ -344,13 +344,19 @@ def validate_public_origin(path: Path, public_origin: str, origin: str, auth_mod
     """A page anyone can open runs on a host of its own, never Cockpit's, so a hostile one can't pose as Cockpit."""
     if auth_mode == "local":
         raise SetupError(f"{path}: local mode has no public pages, so leave public_origin out")
+    # urlsplit lowercases hostnames, which turns some non-ASCII letters, such as the Kelvin sign, into ASCII ones.
+    if not origin.isascii() or not public_origin.isascii():
+        raise SetupError(f"{path}: origin and public_origin must use plain ASCII hostnames; use punycode for international names")
     try:
         parts = urlsplit(public_origin)
         port = parts.port
+    except ValueError as exc:
+        raise SetupError(f"{path}: public_origin has an invalid host or port: {exc}") from exc
+    try:
         origin_parts = urlsplit(origin)
         origin_port = origin_parts.port
     except ValueError as exc:
-        raise SetupError(f"{path}: public_origin has an invalid host or port: {exc}") from exc
+        raise SetupError(f"{path}: origin has an invalid host or port: {exc}") from exc
     if (parts.scheme != "https" or not parts.hostname or parts.path or parts.query or parts.fragment
             or parts.username is not None or parts.password is not None or port == 0 or "%" in parts.hostname):
         raise SetupError(f"{path}: public_origin must be an https:// address with a plain hostname and without credentials, a path or a trailing /")

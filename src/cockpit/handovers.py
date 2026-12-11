@@ -50,6 +50,15 @@ def awaits_context(conn: sqlite3.Connection, target: str, message_id: int) -> bo
     ).fetchone() is not None
 
 
+def gone_source(conn: sqlite3.Connection, message: dict[str, Any]) -> str | None:
+    """The Claude session whose task `message` takes over in a new session because that session is gone from this
+    machine (delivery.SessionGone, SPEC MSG-20); None for any other message."""
+    if message["provider"] != "claude" or message.get("handover_context"):
+        return None
+    found = conn.execute("SELECT source_session_id FROM session_handovers WHERE message_id = ?", (message["id"],)).fetchone()
+    return found[0] if found is not None else None
+
+
 def items(conn: sqlite3.Connection, source: str) -> list[dict[str, Any]]:
     return db.rows(conn.execute(
         "SELECT i.* FROM items i WHERE i.archived = 0 AND COALESCE(i.stage, '') != 'done' AND ("
@@ -159,10 +168,23 @@ def _turn(provider: str, entry: Any) -> tuple[str, str] | None:
     if role not in ("user", "assistant"):
         return None
     blocks = payload.get("content") if isinstance(payload.get("content"), list) else []
-    texts = [block["text"] for block in blocks if isinstance(block, dict) and isinstance(block.get("text"), str)
-             and block.get("type") == ("input_text" if role == "user" else "output_text")]
-    if role == "user":
-        texts = [text.split(CONTROL_PLANE)[0] for text in texts if not text.lstrip().startswith(CODEX_INJECTED)]
+    text_kind = "input_text" if role == "user" else "output_text"
+    metadata = payload.get("internal_chat_message_metadata_passthrough")
+    kinds = metadata.get("content_item_kinds") if isinstance(metadata, dict) else None
+    tagged = isinstance(kinds, list) and len(kinds) == len(blocks)
+    texts = []
+    for index, block in enumerate(blocks):
+        if not isinstance(block, dict) or block.get("type") != text_kind or not isinstance(block.get("text"), str):
+            continue
+        words = block["text"]
+        if role == "user":
+            kind = kinds[index] if tagged else None
+            if kind in ("agents_md.instructions", "environments.environment_context"):
+                continue
+            if kind != "user.text" and words.lstrip().startswith(CODEX_INJECTED):
+                continue
+            words = words.split(CONTROL_PLANE, 1)[0]
+        texts.append(words)
     text = "\n".join(texts)
     # Codex marks the text it writes while working "commentary" and a turn's answer "final_answer". A turn stopped
     # before its answer ends on commentary, and so does an occasional finished turn, so that text is labelled as a

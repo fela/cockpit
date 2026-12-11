@@ -117,4 +117,16 @@ async function deadline() {
   finishOld(new Response("old sign-in refused", { status: 401 })); await olderNavigation.background();
   assert.equal(await (await (await cacheAPI.open(`cockpit-shell-v1-${newerOwner}-${until}`)).match("/")).text(), "newer account shell");
   console.log("pass: an old navigation deadline and late auth refusal preserve a newer account's saved shell");
+
+  let forgotten;
+  listeners.message({ data: { cockpitOffline: "forget" }, source: { url: origin + "/" }, ports: [], waitUntil: (promise) => { forgotten = promise; } });
+  await forgotten;
+  let finishShell;
+  network.set(origin + "/", new Promise((resolve) => { finishShell = resolve; }));
+  const firstTab = prepare(); await tick();
+  const secondTab = navigate();
+  finishShell(shell("new", "new-build"));
+  assert.equal((await secondTab.response).status, 200); await secondTab.background();
+  assert.equal(JSON.stringify(await firstTab), JSON.stringify({ ok: true }));
+  console.log("pass: a second tab opened while the first saves the offline shell, before any owner is stored, leaves that save running");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

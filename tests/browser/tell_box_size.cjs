@@ -1,4 +1,4 @@
-// Run with PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node tests/browser/tell_box_size.cjs. Uses the keyboard
+// Run with node tests/browser/tell_box_size.cjs. Uses the keyboard
 // fixture's isolated database; never touches live work or real agents. PERM-13: a blocked call's "Ask for it
 // yourself" box opens showing its whole message, and a height the user drags its corner to stays through the polls
 // that draw the card again, at desktop and phone width, on Next up. A box the user scrolled without clicking into it
@@ -10,7 +10,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 const { spawn, spawnSync } = require("node:child_process");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const root = path.resolve(__dirname, "../..");
 const work = workFolder("cockpit-tell-size-");
 const python = path.join(root, ".venv/bin/python");

@@ -343,6 +343,21 @@ def test_old_requests_drop_off_the_page(world: World) -> None:
             ["Bash(uv run python scripts/run.py --limit 5)", "Bash(uv run python scripts/run.py *)"],
         ),
         ("Bash", {"command": "python3 -m pytest -q"}, ["Bash(python3 -m pytest -q)"]),
+        # A word after an interpreter that names no file runs what follows it: no rule for the rest of the line.
+        ("Bash", {"command": "deno eval 'Deno.exit(0)'"}, ["Bash(deno eval 'Deno.exit\\(0\\)')"]),
+        ("Bash", {"command": 'deno "eval" "1 + 2"'}, ['Bash(deno "eval" "1 + 2")']),
+        ("Bash", {"command": "bun run ./report.ts"}, ["Bash(bun run ./report.ts)"]),
+        ("Bash", {"command": "node server.js --port 3"}, ["Bash(node server.js --port 3)", "Bash(node server.js *)"]),
+        ("Bash", {"command": "npm test>/dev/null -- --watch"}, ["Bash(npm test>/dev/null -- --watch)", "Bash(npm test *)"]),
+        ("Bash", {"command": "python3 run.py>/dev/null a"}, ["Bash(python3 run.py>/dev/null a)", "Bash(python3 run.py *)"]),
+        ("Bash", {"command": "./php artisan migrate"}, ["Bash(./php artisan migrate)"]),
+        ("Bash", {"command": "uv run ./node inspect ./x.js"}, ["Bash(uv run ./node inspect ./x.js)"]),
+        ("Bash", {"command": 'uv run "./.venv/bin/python3.12" --version'}, ['Bash(uv run "./.venv/bin/python3.12" --version)']),
+        ("Bash", {"command": '"./php8.3" --version'}, ['Bash("./php8.3" --version)']),
+        ("Bash", {"command": "./python3.13t --version"}, ["Bash(./python3.13t --version)"]),
+        ("Bash", {"command": "./node. --version"}, ["Bash(./node. --version)", "Bash(./node. *)"]),
+        ("Bash", {"command": "./.venv/bin/python3.12 tools/run.py a"}, ["Bash(./.venv/bin/python3.12 tools/run.py a)", "Bash(./.venv/bin/python3.12 tools/run.py *)"]),
+        ("Bash", {"command": "npm run do>/dev/null -- --watch"}, ["Bash(npm run do>/dev/null -- --watch)", "Bash(npm run do *)", "Bash(npm run *)"]),
         # Claude Code reads a rule's backslashes and parentheses escaped.
         ("Bash", {"command": "python3 -c 'print(1)'"}, ["Bash(python3 -c 'print\\(1\\)')"]),
         ("Bash", {"command": "grep -n 'a\\|b' x.py"}, ["Bash(grep -n 'a\\\\|b' x.py)"]),
@@ -365,6 +380,27 @@ def test_old_requests_drop_off_the_page(world: World) -> None:
 def test_suggested_rules_go_from_narrow_to_wide(tool_name: str, tool_input: dict, rules: list) -> None:
     suggested = permissions.suggest_rules(tool_name, tool_input, "/home/sam/dev/app", HOME)
     assert [rule["rule"] for rule in suggested["rules"]] == rules
+
+
+# Claude Code matches a rule against the command's text, quotes included: Bash(python3 "my dir/x.py" *) matches
+# python3 "my dir/x.py" a, and neither Bash(python3 my dir/x.py *) nor Bash(python3 'my dir/x.py' *) does.
+@pytest.mark.parametrize(
+    ("command", "wider"),
+    [
+        ('python3 "my dir/x.py" a', ['python3 "my dir/x.py" *']),
+        ("python3 'my dir/x.py' a", ["python3 'my dir/x.py' *"]),
+        ('"./my dir/run.sh" a', ['"./my dir/run.sh" *']),
+        ('uv run python "my dir/x.py" --limit 5', ['uv run python "my dir/x.py" *']),
+        ('git "push" origin main', ['git "push" origin main *', 'git "push" origin *', 'git "push" *']),
+        # Claude Code asks for any command with a backslash before a space, whatever the rules say.
+        ("python3 my\\ dir/x.py a", []),
+    ],
+)
+def test_a_wider_rule_keeps_the_quotes_of_the_command(command: str, wider: list) -> None:
+    rules = [rule["rule"] for rule in permissions.suggest_rules("Bash", {"command": command}, "/srv/tasks", HOME)["rules"]]
+    assert rules == [f"Bash({command.replace('\\', '\\\\')})", *(f"Bash({rule})" for rule in wider)]
+    assert all(permissions._addable(rule) for rule in rules)
+    assert all(f"{command} ".startswith(rule.removesuffix("*")) for rule in wider)
 
 
 SECRET_COMMANDS = [

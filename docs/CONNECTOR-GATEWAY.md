@@ -18,14 +18,20 @@ The ordinary Cockpit agent token and browser cookies cannot enter the gateway. G
 authenticate ordinary Cockpit API requests, even when such a request also carries a browser cookie.
 The SSH credential provides transport access only. Each MCP HTTP request checks its gateway token again.
 
+The gateway is stateless and answers each request on its own POST. It offers no server-sent event stream,
+so a GET, which some clients send to open that optional stream, gets 405, as MCP allows. A DELETE gets 405
+because a stateless gateway has no session to end. A client that hangs up before its whole request arrives
+is logged at info level and counted with status 499; the gateway sends nothing upstream. A request body over
+4 MiB gets 413, before the upload when its declared length is already too large.
+
 Names have a service prefix, such as `linear__get_issue`. Permissions are enforced on the server:
 
 | Client access | Tools available |
 | --- | --- |
 | `read` | The reviewed read list in `connector_gateway.py`, intersected with the provider's published tools. Notion data-source queries require explicit `rows` or `view` mode. |
-| `read_write` | Every valid tool the provider currently publishes, using its original input schema. Calls can create, update, delete or publish without individual approval, within the service's OAuth permissions. |
+| `read_write` | Every valid tool in the provider's published list, using its original input schema. Calls can create, update, delete or publish without individual approval, within the service's OAuth permissions. |
 
-Both roles require a currently published tool and valid arguments. External schema references are refused.
+Both roles require a tool from the provider's published list, kept as described below, and valid arguments. External schema references are refused.
 The gateway treats unfamiliar names and unreviewed query modes as requiring write authority, regardless
 of a provider's `readOnlyHint`. A write token grants connector operations only; administration remains a
 local CLI action on the server.
@@ -38,9 +44,16 @@ gateway keeps each provider's published tool list for 10 minutes. It reloads the
 sign-out or shared Claude token change, once a shared token is due for renewal, or within 60 seconds of expiry
 for a grant without a refresh token. Every list still filters it by the client's current role. A kept list can
 outlive a provider outage or a revocation made at the provider until its 10 minutes run out; the status tool
-reports such a failure at once. A tool call always fetches the provider's current list and schema before it
-runs, and is refused with "Connector no longer lists this tool" when that successful lookup omits the tool. It
-has a 60-second deadline, including credential acquisition.
+reports such a failure at once. A provider tool call uses the same kept list and its input schemas. It fetches
+the list again when the kept list has expired, belongs to an earlier sign-in or lacks the tool, and is refused
+with "Connector no longer lists this tool" when that fresh list omits the tool. Within the 10 minutes, a tool
+the provider dropped reaches the provider, which answers for it, and arguments that only the provider's newer
+input schema accepts are refused until the list reloads. The client's token, role and sign-in are checked on
+every call. The gateway passes the provider's answer on without checking it against the tool's output schema,
+and the tools it lists carry no output schema, so no one checks a provider's answer against one. Once the
+provider has answered and the gateway has recorded the outcome, the gateway returns that answer even when
+closing the provider session then fails or times out. The gateway gives credential acquisition, the provider
+call and session close 60 seconds in total. It can then wait longer to save the final audit record.
 
 The gateway sends a tool call once and refuses tool-call redirects. If a write loses its result, times out or
 cannot record completion, it reports **may have happened** and logs the unknown outcome. A client that
@@ -106,7 +119,7 @@ follow that provider's own flow.
 
 Run the commands as the server's trusted administrator from the deployed Cockpit environment. These
 commands manage a separate `connectors/gateway.sqlite3` beside Cockpit's main database. The directory
-requires mode 0700; the database and lock files require mode 0600. Existing open permissions are refused.
+requires mode 0700; the database, its `-wal` and `-shm` log files and the lock files require mode 0600. Existing open permissions are refused.
 For an independent authorization, configure a dedicated Cockpit client ID. This optional path stores
 its own grant and uses its own refresh handling, separately from a shared Claude binding.
 

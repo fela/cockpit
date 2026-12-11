@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from cockpit import cli, config, db, sessions, spec, sweep_lists
+from cockpit import cli, config, db, sessions, spec, store, sweep_lists
 from tests.conftest import ORIGIN, PUBLIC_ORIGIN, SESSION_A, SESSION_B, World
 from tests.test_hub import until
 
@@ -63,6 +63,23 @@ def test_help_works_without_a_valid_setup(tmp_path, monkeypatch, capsys, content
             cli.main(["get"])
     finally:
         config.setup.cache_clear()
+
+
+@pytest.mark.parametrize("args, rules", [
+    (["item", "put", "--help"], ["item_id or id is refused", "agent_summary, where Cockpit keeps it, is refused",
+                                 "A wait is not a stage: it goes in waiting_on", "each url a full https:// address",
+                                 "one line, at most 300 characters: why the work is finished"]),
+    (["step", "put", "--help"], ["item_id or item_key required: the item, by its number or its key"]),
+    (["step", "done", "--help"], ["at most 300 characters"]),
+    (["step", "return", "--help"], ["at most 300 characters"]),
+    (["image", "add", "--help"], [f"An item holds at most {store.ITEM_IMAGES_MAX} images"]),
+])
+def test_help_states_the_rules_a_write_is_refused_for(capsys, args, rules):
+    with pytest.raises(SystemExit):
+        cli.main(args)
+    out = " ".join(capsys.readouterr().out.split())
+    for rule in rules:
+        assert rule in out
 
 
 def test_summary_and_lean_json(world: World) -> None:
@@ -178,6 +195,22 @@ def test_the_sweep_board_says_an_archive_failed_without_its_error() -> None:
     part = sweep_lists.board_part(state, datetime.now(UTC))
     assert [archive["failure"] for archive in part["recent_archives"]] == ["", "the stop failed (`cockpit get` has the error)"]
 
+
+def test_waiting_review_leaves_out_work_waiting_on_a_quiet_sessions_command() -> None:
+    """The quiet list already shows the session (SPEC SWEEP-33), so its command wait is not listed twice."""
+    old = "2026-01-01T00:00:00Z"
+    item = {"group": "waiting", "archived": 0, "updated_at": old, "wait": "command", "related_sessions": ["s1"]}
+    other = item | {"related_sessions": ["s2"]}
+    stuck = item | {"wait": "stuck"}
+    sessions = [{"session_id": "s1", "quiet_busy_since": old}, {"session_id": "s2", "quiet_busy_since": None}]
+    now = datetime(2026, 1, 3, tzinfo=UTC)
+    assert sweep_lists.waiting_review([item, other, stuck], sessions, now) == [other, stuck]
+    # A board from a server older than the wait field still lists the item, as before.
+    unmarked = {key: value for key, value in item.items() if key != "wait"}
+    assert sweep_lists.waiting_review([unmarked], sessions, now) == [unmarked]
+    # Later's old notes are listed too: one whose session Cockpit no longer lists shows in no other list.
+    later = item | {"group": "later", "wait": None}
+    assert sweep_lists.waiting_review([later], sessions, now) == [later]
 
 def test_get_lists_items_user_added_first_while_they_wait_for_the_sweeper(world: World) -> None:
     head = (
@@ -670,6 +703,52 @@ def test_a_link_inside_an_allowed_folder_cannot_lead_a_download_out(download_pla
     assert (download_places["checkouts"] / "app" / "docs" / "report.html").read_text() == "<p>got</p>"
 
 
+@pytest.mark.parametrize("command", DOWNLOADS)
+def test_a_download_replaces_a_hard_link_instead_of_writing_through_it(download_places, command) -> None:
+    profile = download_places["temp"] / "profile"
+    profile.hardlink_to(download_places["home"] / ".bashrc")
+    assert cli.main([*DOWNLOADS[command], str(profile)]) == 0
+    assert profile.read_text() == "<p>got</p>"
+    assert (download_places["home"] / ".bashrc").read_text() == "# profile\n"
+    assert profile.stat().st_mode & 0o777 == 0o600
+    assert sorted(path.name for path in download_places["temp"].iterdir()) == ["profile"]
+
+
+@pytest.mark.parametrize("command", DOWNLOADS)
+def test_a_link_placed_after_the_check_is_replaced_not_followed(download_places, monkeypatch, command) -> None:
+    target = download_places["temp"] / "report.html"
+    bashrc = download_places["home"] / ".bashrc"
+    real_fetch, real_call = cli.fetch, cli.call
+
+    def link_then(real):
+        return lambda *args: target.symlink_to(bashrc) or real(*args)
+
+    monkeypatch.setattr(cli, "fetch", link_then(real_fetch))
+    monkeypatch.setattr(cli, "call", link_then(real_call))
+    assert cli.main([*DOWNLOADS[command], str(target)]) == 0
+    assert not target.is_symlink()
+    assert target.read_text() == "<p>got</p>"
+    assert bashrc.read_text() == "# profile\n"
+
+
+@pytest.mark.parametrize("command", DOWNLOADS)
+def test_a_download_into_a_missing_folder_says_so_before_fetching(download_places, capsys, command) -> None:
+    out = download_places["temp"] / "missing" / "report.html"
+    assert cli.main([*DOWNLOADS[command], str(out)]) == 1
+    assert capsys.readouterr().err == (
+        f"cockpit: --out {out}: {download_places['temp'] / 'missing'} is not an existing folder; create it first\n"
+    )
+    assert download_places["requests"] == []
+
+
+@pytest.mark.parametrize("command", DOWNLOADS)
+def test_a_download_onto_a_folder_fails_with_a_message(download_places, capsys, command) -> None:
+    docs = download_places["checkouts"] / "app" / "docs"
+    assert cli.main([*DOWNLOADS[command], str(docs)]) == 1
+    assert capsys.readouterr().err == f"cockpit: cannot write {docs}: Is a directory\n"
+    assert list(docs.iterdir()) == [] and list(docs.parent.glob(".cockpit-download-*")) == []
+
+
 def test_a_refused_download_names_the_places_downloads_go(download_places, tmp_path: Path, capsys) -> None:
     out = download_places["checkouts"] / "app" / ".git" / ".." / ".git" / "config"
     assert cli.main(["page", "get", "7", "--out", str(out)]) == 1
@@ -751,11 +830,16 @@ def test_readme_example_creates_an_item_and_step_and_reads_them(world, monkeypat
 
 def test_the_cli_starts_without_the_servers_modules() -> None:
     # Every agent command pays for what `cockpit` loads before it runs; the store alone pulls in most of the server.
+    # Reading the tests' setup runs the parts' setup-table readers too, which a missing setup file skips.
     script = (
         "import contextlib, io, sys\n"
+        "from pathlib import Path\n"
+        "from cockpit import config\n"
+        f"config.SETUP_PATH = Path({str(Path(__file__).parent / 'setup.toml')!r})\n"
         "from cockpit import cli\n"
         "with contextlib.suppress(SystemExit), contextlib.redirect_stdout(io.StringIO()):\n"
         "    cli.main([\"--help\"])\n"
+        "config.setup()\n"
         "print(\" \".join(sys.modules))"
     )
     source = str(Path(cli.__file__).parents[1])
@@ -766,13 +850,16 @@ def test_the_cli_starts_without_the_servers_modules() -> None:
 
 def test_the_model_switch_hook_allows_only_the_switch_cockpit_makes(world: World, monkeypatch, capsys) -> None:
     allowed = {"hookSpecificOutput": {"hookEventName": "PreModelSwitch", "permissionDecision": "allow"}}
-    for session_id, model, printed in (
-        (SESSION_A, "claude-sonnet-5-5", allowed),
-        (SESSION_B, "claude-sonnet-5-5", None),
-        (SESSION_A, "claude-haiku-5-5", None),
+    monkeypatch.setattr(cli.time, "time", lambda: 1000)
+    for session_id, model, expiry, printed in (
+        (SESSION_A, "claude-sonnet-5-5", ["--expires-at", "1001"], allowed),
+        (SESSION_B, "claude-sonnet-5-5", ["--expires-at", "1001"], None),
+        (SESSION_A, "claude-haiku-5-5", ["--expires-at", "1001"], None),
+        (SESSION_A, "claude-sonnet-5-5", ["--expires-at", "1000"], None),
+        (SESSION_A, "claude-sonnet-5-5", [], None),
     ):
         payload = {"session_id": session_id, "hook_event_name": "PreModelSwitch", "requested_model": model}
         monkeypatch.setattr(cli.sys, "stdin", io.StringIO(json.dumps(payload)))
-        assert cli.main(["allow-model-switch", SESSION_A, "claude-sonnet-5-5"]) == 0
+        assert cli.main(["allow-model-switch", SESSION_A, "claude-sonnet-5-5", *expiry]) == 0
         out = capsys.readouterr().out
         assert (json.loads(out) if out else None) == printed, (session_id, model)

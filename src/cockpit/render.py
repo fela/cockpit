@@ -52,8 +52,9 @@ FRAME_SANDBOX = "allow-scripts allow-popups allow-popups-to-escape-sandbox"
 # A mention of other items: the word, then one number ("item 10", "to-do #10") or a list of them ("items 10, 12 and 14").
 _ONE_NUMBER = r"#?\d{1,9}(?!\d|[.,]\d)"
 _LIST_GAP = r"(?:\s*,\s*(?:and\s+|or\s+)?|\s+and\s+|\s+or\s+|\s*[–-]\s*)"
+# The lookahead lets the scan skip every position that cannot start a mention, which speeds it up on long text.
 MENTION = re.compile(
-    rf"\b(?:(?P<one>item|to-?do|step)(?:\s+|(?<=todo)-)(?P<single>{_ONE_NUMBER})"
+    rf"(?=[its])\b(?:(?P<one>item|to-?do|step)(?:\s+|(?<=todo)-)(?P<single>{_ONE_NUMBER})"
     rf"|(?P<many>items|to-?dos|steps)\s+(?P<numbers>{_ONE_NUMBER}(?:{_LIST_GAP}{_ONE_NUMBER})*))\b",
     re.IGNORECASE,
 )
@@ -416,7 +417,7 @@ def doc_inline_html(text: str, links: DocLinks) -> str:
     return _cached_doc_html(text, "inline", links)
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=4096)
 def _cached_doc_html(text: str, kind: str, links: DocLinks) -> str:
     env = {"refs": NO_REFS, "links": links}
     if kind == "inline":

@@ -30,6 +30,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 
+from cockpit import agent_git
 from cockpit.standing_rules import COCKPIT_COMMANDS
 
 # Characters a safe command never holds: expansions, a second line, a carriage return that hides text, and NUL.
@@ -375,11 +376,8 @@ def _git_grep_reaches_secrets(args: list[str], folders: set[str]) -> bool:
                    for operand in _grep_files(before, _GIT_GREP_VALUED, _GIT_GREP_VALUED_LONG)):
             return True
         try:
-            # This runs as Cockpit, outside the agent's sandbox, and the agent can write the repository's config:
-            # core.fsmonitor is the one setting `ls-files` runs as a program.
-            listed = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", folder, "ls-files", "-z", "--full-name",
-                                     ":/"], capture_output=True, stdin=subprocess.DEVNULL, timeout=_LIST_TIMEOUT,
-                                    check=False)
+            listed = subprocess.run([*agent_git.GIT, "-C", folder, "ls-files", "-z", "--full-name", ":/"],
+                                    capture_output=True, stdin=subprocess.DEVNULL, timeout=_LIST_TIMEOUT, check=False)
         except subprocess.TimeoutExpired:
             return True
         if listed.returncode != 0 or _paths_reach_secrets(listed.stdout.decode(errors="replace").split("\0")):
@@ -407,6 +405,9 @@ def _split(command: str) -> list[_Word] | None:
 
     while index < len(command):
         char = command[index]
+        if tilde and text == "~" and char in "'\"\\":
+            # A quote before the slash that ends `~` makes bash keep the `~` as written.
+            tilde = False
         if char in " \t":
             finish()
             index += 1

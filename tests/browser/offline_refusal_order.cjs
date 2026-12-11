@@ -1,6 +1,6 @@
 "use strict";
 const assert = require("node:assert/strict");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const { startPreview } = require("./work.cjs");
 (async () => {
   const { info } = await startPreview("cockpit-offline-refusal-order-");
@@ -35,6 +35,15 @@ const { startPreview } = require("./work.cjs");
     await page.evaluate(() => CockpitOffline.replay());
     await page.waitForFunction(() => CockpitOffline.status().refused === 1 && CockpitOffline.status().pending === 1 && !CockpitOffline.status().replaying);
     assert.deepEqual(sent, [{ score: 2, action: receipts[0].action }]);
+    // The key and its note say the refused edit holds the later one back, and the note gives the reason first.
+    await page.waitForFunction(() => document.querySelector(".offline-note-key")?.getAttribute("aria-label") === "1 edit refused, holding back 1 later edit");
+    assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("#offline-note > p, #offline-note .offline-refusal p")].map((p) => p.textContent)),
+      ["1 edit refused, holding back 1 later edit", "Counter: This edit was refused"]);
+    await page.locator(".offline-note-key:visible").first().click();
+    for (const shown of [page.locator("#offline-note .offline-refusal p"), page.getByRole("button", { name: "Try again" }), page.getByRole("button", { name: "Discard edit" })]) {
+      await shown.waitFor({ state: "visible", timeout: 5e3 });
+    }
+    await page.keyboard.press("Escape");
     assert.equal(await page.evaluate(async () => (await CockpitOffline.peek("/api/example/counter")).data.score), 3, "Latest pending intent stays visible");
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.waitForFunction(() => CockpitOffline.status().refused === 1 && CockpitOffline.status().pending === 1 && !CockpitOffline.status().replaying);

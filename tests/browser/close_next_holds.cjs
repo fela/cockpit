@@ -1,21 +1,19 @@
-// After a close, Next up shows the queue's first step by rank and keeps it, also while the server is slow to answer
-// (SPEC NEXT-16). On a synthetic database, each round snoozes the steps there, puts four queued steps, each on an
-// item of its own and the first a finish step, and a fifth, higher-scored step that waits in Ready next because a sweep
-// runs, which holds swaps until it finishes (store._swap_places). It starts the first step's timer, presses Task done and
-// checks:
-// - Next up shows the step that ranks first once the freed place is filled, and no other, until the close's answer came
-//   and the page polled: the step that waited, which takes the freed place;
-// - the page asks the server to hold that step: before the close's answer comes when the step had a place already
-//   (round three), and within a few seconds after it when the step takes the freed place, which it has only then;
+// After a close, Next up shows the step the list showed second and keeps it, also while the server is slow to answer
+// (SPEC NEXT-16, NEXT-54). On a synthetic database, each round snoozes the steps there, puts four queued steps, each on
+// an item of its own and the first a finish step, and a fifth step that waits in Ready next because a sweep runs, which
+// holds swaps until it finishes (store._swap_places). It starts the first step's timer, presses Task done and checks:
+// - Next up shows the step listed second before the press, and no other, until the close's answer came and the page
+//   polled;
+// - the page asks the server to hold that step before the close's answer comes, since it had a place already;
 // - Next up shows no Resorted key, since nothing ranks above it;
-// - the close re-sorts the queue (SPEC RANK-19), also while the sweep runs: a sixth step, scored 72, waits above the
-//   lowest queued step it can replace and takes that step's place with the close, and the list at the left changes once
-//   from the press to the server's answer and after.
+// - the close re-sorts the queue (SPEC RANK-19), also while the sweep runs: the fifth step, scored below the new top,
+//   takes the freed place, and a sixth step, scored 72, waits above the lowest queued step it can replace and takes
+//   that step's place with the close; the list at the left changes once from the press to the server's answer and after.
 // Each round also withdraws the blocked calls the fixture holds, which Next up would show first.
 // Round one keeps the page focused, so the next step's timer starts too, also before the close's answer, and runs on
 // the server after it. Round two takes the page's focus away right after the press, so no timer starts. Round three,
 // focused, has the user open the second queued step and go back to the first before a higher step joins the queue; the
-// step they left gives way to it (NEXT-16), and Next up then shows the higher step.
+// step they left gives way to it (NEXT-16), and Next up then shows the higher step, listed second by then.
 //
 // Starts serve_slow.py (this checkout's Cockpit on a synthetic database, every non-GET /api/ request held 2 s;
 // README.md says what it needs) and drives a headless Chromium at 1280 px on the page at /. Prints one line per check
@@ -30,10 +28,9 @@ const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -94,7 +91,8 @@ async function closeRound({ browser, info, user, call, check, work, round, focus
   await call(AGENT, "PUT", "/api/items", { key: keys.jump, title: "Export button disabled", stage: "building", sessions: [SESSION_B] });
   const put = async (body) => (await call(AGENT, "POST", "/api/steps", { session_id: SESSION_B, ...body })).step;
   const finish = await put({ item_key: keys.finish, need: "complete", ask: "Weekly reminders are ready: confirm it is done", score: 90 });
-  const second = await put({ item_key: keys.lists, need: "n1", ask: "Show shared lists in exports?", score: 70 });
+  // Above the fifth and sixth steps, so the close may let them in (NEXT-54: none that would rank above the new top).
+  const second = await put({ item_key: keys.lists, need: "n1", ask: "Show shared lists in exports?", score: 80 });
   await put({ item_key: keys.completed, need: "n2", ask: "Export completed tasks too?", score: 69 });
   // Round three puts the rest once the user opened the second step.
   let sweep = null;
@@ -122,7 +120,7 @@ async function closeRound({ browser, info, user, call, check, work, round, focus
   page.on("pageerror", (error) => errors.push(error.message));
   // When the close's answer comes and when the page asks to hold the next step, on the test's clock (the page's is the same).
   const times = { closeAnswered: null, holdAsked: null };
-  // The step Next up should show after the close: the one that waited, or in round three the higher step.
+  // The step Next up should show after the close: the one listed second before it, in round three the higher step.
   let expected = null;
   page.on("request", (request) => {
     if (expected && request.method() === "POST" && request.url().endsWith(`/api/steps/${expected.id}/hold`) && !times.holdAsked) times.holdAsked = Date.now();
@@ -147,7 +145,7 @@ async function closeRound({ browser, info, user, call, check, work, round, focus
       const order = await page.evaluate(() => ui.order);
       check(named("before the close, the step the user left gives way to the higher step"), order.indexOf(placed.jump.id) < order.indexOf(second.id), JSON.stringify(order));
     }
-    expected = placed.jump || placed.late;
+    expected = placed.jump || second;
     // The user works on the finish step: its timer runs, on the page at once and on the server 2 s later.
     await page.evaluate((id) => setTimer(id, true), finish.id);
     await page.waitForFunction(async (id) => {
@@ -181,17 +179,11 @@ async function closeRound({ browser, info, user, call, check, work, round, focus
       clearInterval(window.__looking);
       return { steps: window.__seen, started: window.__started, orders: window.__orders.map((order) => JSON.parse(order)) };
     });
-    check(named("Next up shows the first step by rank and nothing else after the close"), seen.steps.length === 1 && seen.steps[0] === expected.id,
-      `Next up showed ${JSON.stringify(seen.steps)}; the first step by rank is ${expected.id}`);
+    check(named("Next up shows the step listed second and nothing else after the close"), seen.steps.length === 1 && seen.steps[0] === expected.id,
+      `Next up showed ${JSON.stringify(seen.steps)}; the step listed second is ${expected.id}`);
     check(named("the close's answer came"), Boolean(times.closeAnswered), "no answer seen");
-    if (opened) {
-      check(named("the page asks to hold that step before the close's answer comes"),
-        Boolean(times.holdAsked) && Boolean(times.closeAnswered) && times.holdAsked < times.closeAnswered, JSON.stringify(times));
-    } else {
-      check(named("the page asks to hold that step once the server gives it the freed place"),
-        Boolean(times.holdAsked) && Boolean(times.closeAnswered) && times.holdAsked >= times.closeAnswered && times.holdAsked - times.closeAnswered < 6000,
-        JSON.stringify(times));
-    }
+    check(named("the page asks to hold that step before the close's answer comes"),
+      Boolean(times.holdAsked) && Boolean(times.closeAnswered) && times.holdAsked < times.closeAnswered, JSON.stringify(times));
     const after = await call(user, "GET", "/api/state");
     if (focused) {
       check(named("its timer starts on the page before the close's answer comes"),

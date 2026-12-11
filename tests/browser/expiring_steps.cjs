@@ -25,7 +25,6 @@ const path = require("node:path");
 const { startPreview, fullState } = require("./work.cjs");
 
 // Browser dependencies can be selected through the environment (README.md).
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
 // The harness's agent token and second fake session (tests/conftest.py).
@@ -55,7 +54,7 @@ const LOOKS = [
   { name: "phone-dark", width: 390, height: 844, colorScheme: "dark", reducedMotion: "no-preference", phone: true },
 ];
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -134,7 +133,7 @@ async function main() {
           const soon = new Date(Date.now() + ui.clockOffset + 300000).toISOString();
           const lists = { snoozed: [], with_agents: [], counts: {}, now: at };
           const waiting = [one(5, 59, { queued_at: null }), one(6, 55, { queued_at: null })];
-          const closed = resorted({ ...lists, queue: [one(1, 1, { expires_at: soon }), one(2, 70), one(3, 60), one(4, 50)], ready_next: waiting },
+          const closed = pressed({ ...lists, queue: [one(1, 1, { expires_at: soon }), one(2, 70), one(3, 60), one(4, 50)], ready_next: waiting },
             { ...lists, queue: [one(1, 1, { expires_at: soon }), one(3, 60), one(4, 50)], ready_next: waiting }, 0);
           const newest = one(1, 1, { expires_at: soon, queued_at: "2026-01-02T00:00:00Z" });
           const undone = givenBack({ ...lists, queue: [one(2, 70), one(3, 60), one(4, 50), newest], ready_next: [] },
@@ -299,11 +298,12 @@ function rowLook(page, id) {
   }, id);
 }
 
-// The lightness of a computed oklch(), oklab() or rgb() colour, 0 to 1.
+// The lightness of a computed oklch(), oklab() or rgb() colour, or of a #rrggbb token, 0 to 1.
 function lightness(color) {
   const oklch = /okl(?:ch|ab)\(([\d.]+)/.exec(color);
   if (oklch) return Number(oklch[1]);
-  const [r, g, b] = (color.match(/[\d.]+/g) || []).map(Number);
+  const hex = /^#([\da-f]{2})([\da-f]{2})([\da-f]{2})$/i.exec(color);
+  const [r, g, b] = hex ? hex.slice(1).map((part) => parseInt(part, 16)) : (color.match(/[\d.]+/g) || []).map(Number);
   return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
 }
 

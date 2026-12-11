@@ -1,4 +1,4 @@
-"""The connector gateway for Cockpit's Gemini sessions (gateway_agents.py, SPEC SESSION-39)."""
+"""The connector gateway for Cockpit's Gemini sessions (gateway_agents.py, SPEC SESSION-40)."""
 
 from __future__ import annotations
 

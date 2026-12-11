@@ -365,6 +365,22 @@ def test_the_cli_stores_the_weekly_digest_and_prints_the_newest(world: World, mo
 
 
 @pytest.mark.usefixtures("team")
+def test_the_cli_prints_the_newest_daily_briefing_past_a_newer_digest(world: World, monkeypatch, capsys) -> None:
+    brief(world, SUNDAY, summary("Alex merged list sharing."))
+    digest(world, at(SUNDAY, 8))
+    conn = db.connect(world.db_path)
+    try:
+        briefing.put_digest(conn, config.setup(), "agent:briefing", "2026-01-11", summary("List sharing shipped."))
+    finally:
+        conn.close()
+    route_cli_to(world, monkeypatch)
+    assert cli.main(["briefing", "get", "--daily"]) == 0
+    printed = capsys.readouterr().out
+    assert "Briefing for 2026-01-11" in printed and "Alex merged list sharing." in printed
+    assert "Weekly digest" not in printed and "List sharing shipped." not in printed
+
+
+@pytest.mark.usefixtures("team")
 def test_with_the_digest_off_nothing_of_it_runs_or_shows(world: World, monkeypatch) -> None:
     brief(world, 5, summary("Alex started list sharing."))
     brief(world, SUNDAY, summary("Alex merged list sharing."))

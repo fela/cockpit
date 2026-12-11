@@ -20,8 +20,8 @@ explicit refreshes keep one immediate follow-up, and an old prefetched history r
   when `PLAYWRIGHT_MODULE` is set.
 
 The other checks run by hand from the checkout, one at a time: `node tests/browser/<name>.cjs`. Each needs
-Node 18 or later, Playwright and Chromium (the setup is under Keyboard navigation; every check reads
-`PLAYWRIGHT_MODULE` and `BROWSER_EXECUTABLE`).
+Node 20 or later, Playwright and Chromium (the setup is under Keyboard navigation; every check loads Playwright
+through `playwright.cjs`, and every check except `state_sync.cjs` reads `BROWSER_EXECUTABLE`).
 
 - `icon_warming.cjs`, `local_login.cjs`, `reviewed_fixes.cjs`, `usage_tables.cjs` and `usage_day_tip.cjs` start no
   server and need nothing more.
@@ -94,7 +94,7 @@ IME-safe sending, and dark/light/mobile layout without CSP violations or page er
 Use the Playwright setup below, then run:
 
 ```bash
-PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/vim_editor.cjs
+node tests/browser/vim_editor.cjs
 ```
 
 `BROWSER_EXECUTABLE` also works here. The checked-in editor bundle is ready to test; after
@@ -106,6 +106,12 @@ editing its source, run `npm ci && npm run build` in `frontend/` first.
 Delete retries and 404 responses, Run/Allow ordering with Take back, and retrying a failed closed-work search.
 It runs without a server or account files: `node tests/browser/reviewed_defects_state.cjs`. An optional static
 source directory argument runs the same checks against an earlier copy of the JavaScript.
+
+`draft_twin_boxes_state.cjs` checks that a task's two reply boxes, in Next up and in Search, show the same draft
+while one is typed in: `node tests/browser/draft_twin_boxes_state.cjs`.
+
+`page_sharing_state.cjs` checks that two quick Add or Remove changes in a page's Share menu both keep their
+effect: `node tests/browser/page_sharing_state.cjs`.
 
 `page_review.cjs` uses the isolated keyboard fixture for these behavior cases:
 
@@ -120,7 +126,7 @@ source directory argument runs the same checks against an earlier copy of the Ja
 - P9: overlapping briefing loads preserve the latest article and navigation.
 
 ```bash
-PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node tests/browser/page_review.cjs
+node tests/browser/page_review.cjs
 node tests/browser/page_review_state.cjs
 ```
 
@@ -136,12 +142,14 @@ not copy live data or send messages to real agents. It checks command search, pa
 J/K and arrow navigation, opening/replying to rows, focus restoration, typing and IME guards,
 modal isolation, invalid chords and navigation from every page.
 
-It needs this checkout's test virtualenv and Playwright. For example:
+It needs this checkout's test virtualenv and Playwright. `scripts/install-playwright.sh` installs the Playwright
+version pinned in `shared-playwright/package-lock.json`, with its Chromium, once per machine in
+`~/.local/share/cockpit-playwright`, where `playwright.cjs` loads it for every check. Set `PLAYWRIGHT_MODULE` to
+load another Playwright instead.
 
 ```bash
-npm install --prefix /tmp/cockpit-browser-tests playwright
-/tmp/cockpit-browser-tests/node_modules/.bin/playwright install chromium
-PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/keyboard.cjs
+scripts/install-playwright.sh
+node tests/browser/keyboard.cjs
 ```
 
 Set `BROWSER_EXECUTABLE` to use an existing Chromium-compatible browser instead of downloading
@@ -151,9 +159,9 @@ diagnostics and the path of a screenshot.
 ## State synchronization and performance
 
 `state_sync.cjs` checks incremental state reads, missing-checkpoint recovery,
-isolation from local edits, and enabling Vim while its bundle loads or browser
+isolation from local edits, that a slow read dates its saved board by when it was sent, and enabling Vim while its bundle loads or browser
 storage is blocked. `render_work_state.cjs` checks folded row construction,
-usage redraw counts and clock updates without a browser. `performance.cjs`
+usage redraw counts, clock updates and when a card's quote of the latest message goes, without a browser. `performance.cjs`
 compares this checkout with a supplied baseline on the same synthetic board:
 `node tests/browser/performance.cjs BASELINE_CHECKOUT OUTPUT_JSON`. It alternates
 five cold loads per version and records compressed bytes, redraws and polls.
@@ -186,10 +194,9 @@ about 2000 ms whatever the load.
 ### What it needs
 
 - The checkout's virtualenv (`uv sync --extra test`), which `serve_slow.py` runs in as `.venv/bin/python`.
-- Node 18 or later, for `fetch`.
+- Node 20 or later, which the pinned Playwright needs.
 - Playwright and Chromium installed as described under Keyboard navigation. Every check
-  uses `PLAYWRIGHT_MODULE` (default `playwright`) and `BROWSER_EXECUTABLE` (default
-  Playwright's downloaded browser).
+  uses `BROWSER_EXECUTABLE` when it is set, and Playwright's downloaded browser otherwise.
 - The harness builds a temporary database, settings, account records and rate limits
   from synthetic fixtures. Transcripts come only from the temporary work folder.
   `FakeRunner` handles delivery; the sessions on the page are fakes.
@@ -509,6 +516,54 @@ node tests/browser/installed_app.cjs
 It prints one line per check, keeps its screenshots in a temporary folder it names, and exits 0 when all passed.
 The run is headless, so it cannot check the system's own install prompt or a Google sign-in inside the window.
 
+## A device storage that never opens
+
+A browser can leave the open of the page's storage on the device unanswered for a whole visit: no success, no
+error. Every press on the page then waits for it and never reaches Cockpit.
+
+`offline_hung_storage_state.cjs` runs `offline.js` with simulated browser state and a registered part
+(`node tests/browser/offline_hung_storage_state.cjs`):
+
+- with the open unanswered, a save of anything outside the part, such as a step's action, is told at once to go to
+  Cockpit, while the part's own edit and read wait for the storage;
+- once the start-up deadline of ten seconds passes, the store stops with one logged error, and the waiting edit and
+  read go to Cockpit;
+- a storage that opens after the deadline is closed again, and nothing is read from it;
+- a storage that opens in time starts as before, and logs nothing when the deadline time comes.
+
+`offline_hung_storage.cjs` checks the step's action on the main page in Chromium, against `serve_keyboard.py`
+(needing the same things as above). It calls Cockpit's Done route through `api()`, the page's save call that asks
+the device store first. With the open unanswered, Done reaches Cockpit within five seconds, the board shows while
+the store still waits, and the store stops at its deadline with one logged error. With a storage that answers, Done
+reaches Cockpit, the store runs and the page logs nothing. The part's own edits and reads are checked only by the
+simulated run above.
+
+```
+node tests/browser/offline_hung_storage.cjs
+```
+
+It prints one PASS line and exits 0. A run takes about half a minute.
+
+## A press stuck before its request goes
+
+`press_stuck_before_send.cjs` checks, on the main page in Chromium against `serve_keyboard.py` (needing the same
+things as above), presses the page holds up before their request goes. A step's Done waits for a device store that
+never answers, and a typed message waits behind it in the page's queue of finishes, as one sent after Task done
+does. At 1440 and at 390 px:
+
+- leaving or reloading the page asks first from the moment of the presses;
+- 15 s after them, and not before, the page says "2 waiting to send", on a phone in the item screen's top bar;
+- each is logged once, with its path and the browser, however long it stays stuck;
+- once the store answers, both reach Cockpit, and the note and the ask on leaving go.
+
+It saves `stuck-1440.png` and `stuck-390.png` (the phone's item screen, with its note in the top bar) in its work folder.
+
+```
+node tests/browser/press_stuck_before_send.cjs
+```
+
+It prints one PASS line and exits 0. A run takes about a minute.
+
 ## Timer presses: a press goes through a connection that is not back yet
 
 `timer_retry.cjs` checks the timer's play and pause on the main page at phone width, against
@@ -789,6 +844,25 @@ node tests/browser/take_back.cjs [screenshot folder]
 
 It prints one line per check and exits 0 when all passed. A run takes under a minute.
 
+`take_back_model.cjs` checks, at laptop and phone width against `serve_preview.py`, that a Take back of a reply
+that changed only the effort leaves the reply box naming the session's own model, one Cockpit no longer offers.
+It saves a screenshot per width in `SHOTS`, or its temporary work folder.
+
+```
+node tests/browser/take_back_model.cjs
+```
+
+## Session dots while offline
+
+`offline_dot_words.cjs` checks, at laptop and phone width against `serve_preview.py`, that the dot in a Search
+row's reply box and the dot on a session in the Ctrl+K list say "last seen working at HH:MM" while the browser is
+offline (UI-93), and "working" once Cockpit answers again. It saves a screenshot per width in `SHOTS`, or its
+temporary work folder.
+
+```
+node tests/browser/offline_dot_words.cjs
+```
+
 ## Play on a snoozed step
 
 `snooze_play.cjs` checks play on a snoozed step, at laptop and phone width, against `serve_preview.py`:
@@ -825,11 +899,12 @@ It prints one line per check and exits 0 when all passed. A run takes about a mi
 puts four steps, each on a new item of its own (an item shows one card at a time). It presses Next up's ask
 without starting the timer, checks that J moves the highlight without holding a step and that O opens a row
 and holds it, and types in the second step's reply box, then puts four urgent steps, each on an urgent item
-of its own (SPEC NEXT-16). It checks that the touched steps keep
-their places on the server and on the page, that the untouched steps give way, that Next up shows the
-accent Resorted key whose tooltip names an urgent item, that nothing on Next up runs past its edge at
-390 px, that a press on Resorted brings the urgent step to Next up while the pressed step stays in the
-queue, and that an opened row shows Resorted too and its press takes the waiting urgent step. It saves `resorted-light.png`, `resorted-dark.png` and
+of its own (SPEC NEXT-16). It checks that the answered step, the one the user is on, keeps its place
+on the server and stays Next up, that the pressed step the user left gives way along with the untouched
+steps, that Next up shows the accent Resorted key whose tooltip names an urgent item, that nothing on
+Next up runs past its edge at 390 px, that a press on Resorted brings the urgent step to Next up while the
+answered step stays in the queue for its unsent reply, and that the answered step's opened row shows
+Resorted too and its press takes the waiting urgent step. It saves `resorted-light.png`, `resorted-dark.png` and
 `resorted-phone.png` in its work folder and prints the folder.
 
 ```bash
@@ -918,7 +993,7 @@ laptop and phone width, on the keyboard fixture's isolated database:
 - nothing is wider than the window, and the page logs no error.
 
 ```bash
-PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/settled_card.cjs
+node tests/browser/settled_card.cjs
 ```
 
 ## Cards that went within a minute
@@ -933,7 +1008,7 @@ on the keyboard fixture's isolated database:
 - the page logs no error.
 
 ```bash
-PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/flashes.cjs
+node tests/browser/flashes.cjs
 ```
 
 `flash_hand_off.cjs` checks that a step the user's own send took off the page is not reported, though Cockpit has
@@ -946,7 +1021,7 @@ synthetic database:
 - the page logs no error.
 
 ```bash
-PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/flash_hand_off.cjs
+node tests/browser/flash_hand_off.cjs
 ```
 
 ## Blocked calls the session got past
@@ -961,7 +1036,7 @@ on the keyboard fixture's isolated database:
 - nothing is wider than the window, and the page logs no error.
 
 ```bash
-PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/moved_past.cjs
+node tests/browser/moved_past.cjs
 ```
 
 It prints one line per width and the folder of its screenshots, and exits 0 when all passed.
@@ -979,7 +1054,7 @@ in light and dark:
 - nothing is wider than the window, and the page logs no error.
 
 ```bash
-PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/command_parts.cjs
+node tests/browser/command_parts.cjs
 ```
 
 It prints one line per width and look, and the folder of its screenshots, and exits 0 when all passed.
@@ -994,7 +1069,7 @@ and dark:
 - nothing is wider than the window, and the page logs no error.
 
 ```bash
-PLAYWRIGHT_MODULE=/tmp/cockpit-browser-tests/node_modules/playwright node tests/browser/allow_final.cjs
+node tests/browser/allow_final.cjs
 ```
 
 It prints one line per width and look and the folder of its screenshots, and exits 0 when all passed.

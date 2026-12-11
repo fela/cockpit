@@ -662,6 +662,32 @@ def test_a_hub_weeks_first_rise_counts_only_the_calls_after_the_week_before_rese
         ("2026-01-12T03:00:00Z", 10), ("2026-01-12T04:00:00Z", 0), ("2026-01-12T06:00:00Z", 2)]
 
 
+def test_a_hub_rise_is_shared_over_the_calls_of_every_session_file(tmp_path: Path) -> None:
+    """Calls from several session files, two of them at the same moment, share each rise by their tokens."""
+    home = on_hub(tmp_path / ".codex")
+    rollout(home, SESSION, [meta(6, "exec"), hub_count(5, 1000), hub_count(3, 4000)])
+    rollout(home, CHILD, [meta(6, "exec"), hub_count(5, 1000), hub_count(4, 2000)])
+    week = NOW + timedelta(days=3)
+    hub = [
+        reading("codex/one", 6, 10, week),
+        # 6 % over the two calls at 5 h and the call at 4 h, 1,000 tokens each; then 6 % over the call at 3 h.
+        reading("codex/one", 3.5, 16, week),
+        reading("codex/one", 2, 22, week),
+    ]
+    assert [(hour["hour"], hour["week_percent"]) for hour in indexed(home).hours(NOW - timedelta(days=1), hub)] == [
+        ("2026-01-12T05:00:00Z", 4), ("2026-01-12T06:00:00Z", 2), ("2026-01-12T07:00:00Z", 6)]
+
+
+def test_a_count_whose_time_has_no_epoch_seconds_skips_its_line_and_the_rest_still_shares(tmp_path: Path) -> None:
+    home = on_hub(tmp_path / ".codex")
+    broken = hub_count(5, 1000)
+    broken["timestamp"] = "0001-01-01T00:00:00"
+    rollout(home, SESSION, [meta(6, "exec"), broken, hub_count(4, 1000), hub_count(3, 3000)])
+    hub = [reading("codex/one", 6, 10, NOW + timedelta(days=3)), reading("codex/one", 2, 16, NOW + timedelta(days=3))]
+    assert [(hour["hour"], hour["week_percent"]) for hour in indexed(home).hours(NOW - timedelta(days=1), hub)] == [
+        ("2026-01-12T06:00:00Z", 2), ("2026-01-12T07:00:00Z", 4)]
+
+
 def test_a_folder_with_its_own_sign_in_keeps_its_meter(tmp_path: Path) -> None:
     rollout(tmp_path, SESSION, [meta(5, "exec"), count(5, 1000, 0, 0, used=10), count(3, 2000, 0, 0, used=14)])
     hub = [reading("codex/one", 6, 10, NOW + timedelta(days=3)), reading("codex/one", 1, 90, NOW + timedelta(days=3))]

@@ -5,6 +5,8 @@
 // - one press on the plum key with the stack icon closes the ticked tasks and the step, with no notice at the foot;
 // - the Undo sits on Finished this week's heading, and reopens the tasks and the step, also when pressed
 //   before the close answered;
+// - an Undo with a task merged elsewhere tells the server that task stayed closed, also from Try again after the
+//   step's reopen failed;
 // - a finish step with a list shows no Done, Task done or Archive session key, lists its own task first, and one
 //   press closes the listed task and its own;
 // - no page errors.
@@ -22,10 +24,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder, screenshotRedrawn } = require("./work.cjs");
 
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -197,6 +198,36 @@ async function main() {
     await call("POST", `/api/items/${ids.a}/reopen`, user);
     stages = await settle("building");
     check("retrying the refused task restores both", stages.every((stage) => stage === "building"), JSON.stringify(stages));
+
+    // When the step's reopen fails too, Try again still tells the server the merged task stayed closed.
+    card = await open(listing);
+    await card.locator(".close-list-row").filter({ hasText: titles.c }).locator("input[type=checkbox]").uncheck();
+    await card.locator(".close-list-go").click({ timeout: 20000 });
+    stages = await settle("done");
+    check("both tasks close before the retried Undo", stages.every((stage) => stage === "done"), JSON.stringify(stages));
+    await page.route(`**/api/items/${ids.a}/reopen`, (route) => route.fulfill({
+      status: 409, json: { detail: `item ${ids.a} was merged into item ${ids.c}` },
+    }));
+    const stepReopens = [];
+    await page.route(`**/api/steps/${listing.id}/reopen`, (route) => {
+      stepReopens.push(route.request().postDataJSON());
+      return stepReopens.length === 1 ? route.fulfill({ status: 500, json: { detail: "Cockpit stopped" } }) : route.continue();
+    });
+    await undo.click();
+    const tryAgain = page.locator("#toast.fail .toast-action");
+    check("a failed step reopen offers Try again", await tryAgain.waitFor().then(() => true, () => false), await page.locator("#toast").innerHTML());
+    await tryAgain.click();
+    for (let tries = 0; tries < 40 && stepReopens.length < 2; tries += 1) await sleep(250);
+    check("Try again still reports the merged task", stepReopens.length === 2
+      && JSON.stringify(stepReopens[1].undo_unconfirmed) === JSON.stringify([ids.a]), JSON.stringify(stepReopens));
+    await page.unroute(`**/api/steps/${listing.id}/reopen`);
+    await page.unroute(`**/api/items/${ids.a}/reopen`);
+    await call("POST", `/api/items/${ids.a}/reopen`, user);
+    stages = await settle("building");
+    check("reopening the merged task by hand restores both", stages.every((stage) => stage === "building"), JSON.stringify(stages));
+    back = null;
+    for (let tries = 0; tries < 20 && (!back || back.status !== "open"); tries += 1) { back = await stepOf(listing); await sleep(200); }
+    check("and Try again reopened the step", back.status === "open", back.status);
 
     // A finish step with a list: its one close key, the list's, also completes its own task (CONTROL-23).
     await page.setViewportSize({ width: 1440, height: 1000 });

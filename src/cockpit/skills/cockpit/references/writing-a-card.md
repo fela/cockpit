@@ -279,8 +279,13 @@ every details section and each of the `core_links` with its label and URL.
 Then run this one command, which reads the brief on stdin and writes the reader's answer to a file:
 
 ```bash
-codex exec --skip-git-repo-check --sandbox read-only -o READER.md - < BRIEF.md
+codex exec --sandbox read-only -C REPO -o READER.md - < BRIEF.md
 ```
+
+`REPO` is the repository or worktree you work in, so Codex needs no option naming git. Give `BRIEF.md` and
+`READER.md` by absolute path, or run the command from the folder that holds them. When you work in no repository,
+replace `-C REPO` with `--skip-git-repo-check`. When a setup refuses the command because of what stands around it,
+such as `; echo exit $?` added, run it again alone, with nothing before or after it.
 
 When `codex` is missing, run `claude -p --tools "" < BRIEF.md > READER.md` instead. Read `READER.md` with a file tool.
 

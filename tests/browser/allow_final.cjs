@@ -1,6 +1,6 @@
 // A permission step the user allowed and its session returned says "You allowed this", shows the rule, and offers no
 // second Allow (NEXT-41). Checks at laptop and phone width, light and dark, on the card of the item picked in the list
-// at the left. Run with PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node tests/browser/allow_final.cjs. Uses the
+// at the left. Run with node tests/browser/allow_final.cjs. Uses the
 // keyboard fixture's isolated database; never touches live work or real agents.
 "use strict";
 
@@ -9,7 +9,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder } = require("./work.cjs");
 const { spawn } = require("node:child_process");
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require("./playwright.cjs");
 const root = path.resolve(__dirname, "../..");
 
 const RULE = "Bash(ls /tmp/tasks-export *)";

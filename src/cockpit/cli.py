@@ -71,7 +71,7 @@ FAILED_HEAD = (
 )
 # `cockpit get` shows this much of a failed message's detail, on one line.
 FAILED_DETAIL_CHARS = 300
-GROUP_LABELS = {"you": "waiting for you", "busy": "busy", "waiting": "waiting", "done": "done"}
+GROUP_LABELS = {"you": "waiting for you", "busy": "busy", "waiting": "waiting", "later": "later", "done": "done"}
 # The system's temp folder, one of the places `spec get`, `image get` and `page get` write to (`_download_target`).
 # Named here rather than read from TMPDIR, which the command's caller sets.
 SYSTEM_TEMP = Path("/tmp")
@@ -105,10 +105,12 @@ ITEM_FIELDS = """\
 JSON fields (left-out fields keep their value; lists are replaced whole):
   key         required: gh:example-org/app#10, linear:ENG-123, slack:<channel>/<ts>, session:<uuid>, note:<slug>.
               todo-<n> is an item $user added with Add. You may update it but not create one.
+              A put names its item by key alone: item_id or id is refused. `cockpit item get N` prints the key.
   title       required for a new item: what the item is about in 3 to 4 words, such as "Fix recurring reminders".
               Refused past 5 words or 40 characters.
   summary     one line: where it stands; at most 300 characters. On an item $user added, ${user}'s text
-              stays, and the summary you put shows beside it as the session's latest status.
+              stays, and the summary you put shows beside it as the session's latest status. Send it as
+              summary there too: agent_summary, where Cockpit keeps it, is refused in a put.
   doing       what you work on now, in a few words, such as "Add list sharing"; at most 60 characters.
               Put it when you start a new piece of work on the item. The page shows it when $user hovers
               the item in Busy.
@@ -116,6 +118,7 @@ JSON fields (left-out fields keep their value; lists are replaced whole):
               that does not exist is refused; projects are a few broad areas and big bodies of work, and only work
               that starts a new one gets a new project, created first with `cockpit project put`.
   stage       planning | building | review | dev | staging | prod | done. Only ${user}'s press sets done; see note.
+              A wait is not a stage: it goes in waiting_on.
   waiting_on  [{"kind": "agent" | "bot" | "person" | "release", "who": "<session uuid, bot, name or release>"}].
               A person is someone other than $user. What $user does is a step, and a put naming $user is refused.
               Any entry takes "what": what they do, in a word or two (at most 20 characters), such as
@@ -137,28 +140,34 @@ JSON fields (left-out fields keep their value; lists are replaced whole):
   goal_id     a goal id from `cockpit get --json` .goals
   blocks      whose goal it blocks, in words
   sessions    [session uuid, ...], primary first
-  links       [{"label": "...", "url": "https://..."}]
+  links       [{"label": "...", "url": "https://..."}]: each entry an object, each url a full https:// address
   pinged_at, touched_at   ISO times with an offset, such as 2026-01-15T10:00:00Z, not in the future
   archived    true | false. Only ${user}'s press sets true; see note.
   todo        true for a plain to-do: ${user}'s own task, with no PR, ticket or thread behind it
   recurring   true for work that repeats, such as a review every few days: the sidebar lists it under
               Background. Every run of a scheduled prompt is recurring already.
-  note        one line: why the work is finished, such as "merged". It goes with "stage": "done" or
-              "archived": true. Only $user closes a task, so such a put needs an open finish step, which
-              you put first: a step with need complete, where $user presses Task done or Close. The put
-              leaves the item open; without that step it is refused. One exception: "stage": "done" on
-              an item whose PR has merged closes it with no finish step, when no other step is open on it.
-              So does "stage": "done" with a note on a to-do $user added as fire and forget, and on a
-              scheduled run's own recurring item when the run has nothing to report. An item that
-              several runs share stays open, so the next run can put its step.
+  note        one line, at most 300 characters: why the work is finished, such as "merged". It goes
+              with "stage": "done" or "archived": true. Only $user closes a task, so such a put needs an
+              open finish step, which you put first: a step with need complete, where $user presses Task
+              done or Close. The put leaves the item open; without that step it is refused. One
+              exception: "stage": "done" on an item whose PR has merged closes it with no finish step,
+              when no other step is open on it. So does "stage": "done" with a note on a to-do $user
+              added as fire and forget, and on a scheduled run's own recurring item when the run has
+              nothing to report. An item that several runs share stays open, so the next run can put its
+              step.
 Once $user sets priority, goal_id, blocks or archived on the page, your value for that
 field is ignored. The response lists the fields it left alone in "kept".
 An item $user completed stays done: a put that moves it to another stage is refused (HTTP 409)."""
 
+IMAGE_ADD_HELP = (
+    "attach a PNG, JPEG, GIF or WebP file to an item, e.g. a screenshot or a graph; prints the image's id."
+    " An item holds at most 10 images"
+)
+
 STEP_FIELDS = """\
 JSON fields (left-out fields keep their value; a done or dismissed step stays closed):
-  item_id or item_key   required: the item. An item $user completed or closed takes no new step
-              (HTTP 409): put the result on the item $user asked on, or on a new item.
+  item_id or item_key   required: the item, by its number or its key. An item $user completed or
+              closed takes no new step (HTTP 409): put the result on the item $user asked on, or on a new item.
   need        required: a stable name for the ask, unique per item, such as merge, decide:fallback, review:<sha>
   ask         required for a new or withdrawn step. One line, at most 120 characters: the decision as a plain
               question under the item's title, such as "Include completed tasks in exports?"
@@ -512,8 +521,9 @@ def _attention_lines(state: dict[str, Any], now: datetime) -> list[str]:
     quiet = sweep_lists.quiet(state["sessions"])
     if quiet:
         lines.append(
-            "Sessions busy only through background work, unchanged for an hour or more. They can keep their items in Busy."
-            " Fix each as the sweep procedure says under 'Busy without progress':"
+            "Sessions busy only through background work, unchanged for an hour or more. They can keep their items in"
+            " Busy, or under 'Agent waits on a command' in Waiting. Fix each as the sweep procedure says under 'Busy"
+            " without progress':"
         )
         for session in quiet:
             items = [
@@ -548,7 +558,7 @@ def _attention_lines(state: dict[str, Any], now: datetime) -> list[str]:
         lines.append("")
         lines.append(
             f"Work no one has the next move on: nothing in its wait list and no step for {user_name()}. Give each a"
-            " next move this run: ask its session, or start one in the project's checkout with"
+            " next move this run, the low-priority ones only while the queue is short: ask its session, or start one in the project's checkout with"
             " `cockpit send --item ID --new-in CHECKOUT --as sweep`, when agent work can move it; put the step only"
             f" {user_name()} can take; or put its finish step when the work is done:"
         )
@@ -558,7 +568,7 @@ def _attention_lines(state: dict[str, Any], now: datetime) -> list[str]:
                 f"    sessions: {', '.join(item['sessions']) or 'none'}; unchanged {_ago(item['updated_at'], now)}",
             ]
     lines.append("")
-    review = sweep_lists.waiting_review(state["items"], now)
+    review = sweep_lists.waiting_review(state["items"], state["sessions"], now)
     if review:
         lines.append(
             f"Waiting work unchanged for {sweep_lists.WAITING_REVIEW_AFTER_HOURS} hours or more, longest first. Review"
@@ -1055,7 +1065,27 @@ def _download_target(out: str) -> Path:
             f"--out {out} resolves to {target}, where Cockpit writes no file. The checkouts folder is"
             f" {config.setup().checkouts}; files go only inside {DOWNLOAD_PLACES}"
         )
+    if not target.parent.is_dir():
+        raise CockpitError(f"--out {out}: {target.parent} is not an existing folder; create it first")
     return target
+
+
+def _write_download(target: Path, content: bytes) -> None:
+    """Writes a new file, readable only by its owner, and renames it over `target`, so a hard link at `target` keeps
+    the content of the file it shares, and a link placed at `target` after `_download_target` checked it is replaced
+    rather than followed."""
+    temp = target.with_name(f".cockpit-download-{os.getpid()}")
+    try:
+        descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        raise CockpitError(f"cannot write {target}: {exc.strerror}") from exc
+    try:
+        with os.fdopen(descriptor, "wb") as file:
+            file.write(content)
+        os.replace(temp, target)
+    except OSError as exc:
+        temp.unlink(missing_ok=True)
+        raise CockpitError(f"cannot write {target}: {exc.strerror}") from exc
 
 
 def _edit_outcome(result: dict[str, Any]) -> str:
@@ -1074,7 +1104,7 @@ def spec_command(args: argparse.Namespace) -> str:
     if args.action == "get":
         target = _download_target(args.out)
         page = call("GET", "/api/spec", None, None)
-        target.write_text(page["text"])
+        _write_download(target, page["text"].encode())
         return page["version"]
     if args.action == "edit":
         body = {"old": _read_file(args.old_file).strip("\n"), "new": _read_file(args.new_file).strip("\n")}
@@ -1089,7 +1119,7 @@ def image_command(args: argparse.Namespace) -> str:
     if args.action == "get":
         target = _download_target(args.out)
         content, content_type = fetch("GET", f"/api/item-images/{args.image_id}", None, None)
-        target.write_bytes(content)
+        _write_download(target, content)
         return f"wrote image {args.image_id} ({content_type}, {len(content)} bytes) to {args.out}"
     if args.action == "remove":
         image = call("DELETE", f"/api/item-images/{args.image_id}", None, args.agent)
@@ -1116,7 +1146,7 @@ def page_command(args: argparse.Namespace) -> str:
     if args.action == "get":
         target = _download_target(args.out)
         content, _ = fetch("GET", f"/pages/{args.page_id}", None, None)
-        target.write_bytes(content)
+        _write_download(target, content)
         return f"wrote page {args.page_id} ({len(content)} bytes) to {args.out}"
     if args.action == "choices":
         return json.dumps(call("GET", f"/api/item-pages/{args.page_id}/choices", None, None)["choices"], indent=2)
@@ -1474,13 +1504,15 @@ def main(argv: list[str] | None = None) -> int:
         step_action.add_argument("step_id", type=int)
         if action in ("done", "dismiss"):
             step_action.add_argument(
-                "--note", help=f'one line: why, e.g. "merged"; {help_user} sees it in the list of what agents closed'
+                "--note",
+                help=f'one line, at most 300 characters: why, e.g. "merged"; {help_user} sees it in the list of what'
+                " agents closed",
             )
         if action == "return":
             step_action.add_argument(
                 "--note",
-                help=f"your reply to {help_user}'s message, shown first on the step under it. A finish step needs it"
-                " once everything the message asked is done. If you rewrote the step since the hand-off, Cockpit keeps"
+                help=f"your reply to {help_user}'s message, at most 300 characters, shown first on the step under"
+                " it. A finish step needs it once everything the message asked is done. If you rewrote the step since the hand-off, Cockpit keeps"
                 " that card and puts your note on top; otherwise Cockpit writes the step again from it, with its"
                 ' first sentence as the ask, such as "The Tasks CSV export now includes completed tasks. The export check passed."',
             )
@@ -1488,7 +1520,7 @@ def main(argv: list[str] | None = None) -> int:
         "checked", parents=[agent], help="record that you checked the step against live state and it still holds"
     )
     checked.add_argument("step_id", type=int)
-    checked.add_argument("--note", required=True, help="one line: what you checked")
+    checked.add_argument("--note", required=True, help="one line, at most 300 characters: what you checked")
 
     commands.add_parser(
         "goals", help=f"print {help_user}'s goals, most important first: what matters and in which order"
@@ -1503,7 +1535,7 @@ def main(argv: list[str] | None = None) -> int:
     image_get.add_argument("--out", required=True, metavar="PATH", help=DOWNLOAD_HELP)
     image_add = image_commands.add_parser(
         "add", parents=[agent],
-        help="attach a PNG, JPEG, GIF or WebP file to an item, e.g. a screenshot or a graph; prints the image's id",
+        help=IMAGE_ADD_HELP, description=IMAGE_ADD_HELP,
     )
     image_add.add_argument("item", metavar="ITEM", help="the item's key or id")
     image_add.add_argument("--file", required=True, type=Path, metavar="PATH")
@@ -1812,7 +1844,12 @@ def main(argv: list[str] | None = None) -> int:
     briefing_put.add_argument(
         "--weekly", action="store_true", help="store the weekly digest Cockpit asked for, when the setup turns it on"
     )
-    briefing_commands.add_parser("get", help="print the newest briefing's Markdown")
+    briefing_get = briefing_commands.add_parser(
+        "get", help="print the newest briefing's Markdown, a weekly digest included unless --daily"
+    )
+    briefing_get.add_argument(
+        "--daily", action="store_true", help="print the newest morning briefing, even when a weekly digest is newer"
+    )
 
     progress = commands.add_parser(
         "progress", help=f"the sweeper's list of the work in progress that matters most, beside {help_user}'s queue",
@@ -1893,6 +1930,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     switch.add_argument("session_id", metavar="UUID", help="the session Cockpit switches")
     switch.add_argument("model", help="the model Cockpit switches it to")
+    switch.add_argument("--expires-at", type=int, default=0, help="when the hook stops allowing switches, in Unix seconds")
 
     args = parser.parse_args(argv)
     try:
@@ -1986,10 +2024,10 @@ def signin_start(args: argparse.Namespace) -> str:
     )
 
 
-def allow_model_switch(payload: dict[str, Any], session_id: str, model: str) -> str | None:
+def allow_model_switch(payload: dict[str, Any], session_id: str, model: str, expires_at: int) -> str | None:
     """The PreModelSwitch hook Cockpit adds while it switches a session's model (delivery.allowed_switch): it allows
     the switch to `model` in `session_id` and leaves every other switch to Claude Code, which may ask to confirm it."""
-    if payload["session_id"] != session_id or payload["requested_model"] != model:
+    if time.time() >= expires_at or payload["session_id"] != session_id or payload["requested_model"] != model:
         return None
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreModelSwitch", "permissionDecision": "allow"}})
 
@@ -2172,7 +2210,7 @@ def run(args: argparse.Namespace) -> Any:
         sentence = sys.stdin.read() if args.sentence is None else args.sentence
         return permission_propose(args.request_id, args.session, sentence, args.agent)
     if args.command == "allow-model-switch":
-        return allow_model_switch(_stdin_json(), args.session_id, args.model)
+        return allow_model_switch(_stdin_json(), args.session_id, args.model, args.expires_at)
     raise CockpitError(f"unknown command {args.command}")
 
 
@@ -2188,6 +2226,9 @@ def top_command(args: argparse.Namespace) -> Any:
         f"{card['id']} {card['need']}: {card['title']}"
         + (f" (closed {card['done_at']} by {card['done_by']}" + (f", answered {card['answer']}" if card["answer"] else "") + ")"
            if card["done_at"] else "")
+        + (f" (ended {card['ends_at']} unanswered)"
+           if not card["done_at"] and card["ends_at"] and card["ends_at"] <= datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+           else "")
         for card in cards
     ) or "no top cards"
 
@@ -2303,6 +2344,8 @@ def briefing_command(args: argparse.Namespace) -> str:
             f" {user_name()} reads it on Cockpit's Briefing tab"
         )
     newest = call("GET", "/api/briefings", None, None)["briefings"]
+    if args.daily:
+        newest = [row for row in newest if row["kind"] == "daily"]
     if not newest:
         raise CockpitError("no briefing yet")
     shown = call("GET", f"/api/briefings/{newest[0]['id']}", None, None)

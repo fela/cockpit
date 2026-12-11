@@ -40,6 +40,7 @@ from cockpit import (
     limits,
     logins,
     moves,
+    page_blobs,
     parts,
     patterns,
     permissions,
@@ -69,6 +70,9 @@ from cockpit.config import user_name
 log = logging.getLogger(__name__)
 
 BACKUP_CHECK_SECONDS = 60 * 60
+# A start reclaims the database's free pages, which every backup copies too, when they are this much of the file.
+RECLAIM_FREE_SHARE = 0.4
+RECLAIM_FREE_BYTES = 200 * 1024 * 1024
 ACTIVITY_FOLD_SECONDS = 60 * 60
 REQUEST_LIMIT = 128
 # After the wait for deliveries (delivery.DRAIN_SECONDS), how long uvicorn waits for requests still open before it
@@ -97,6 +101,8 @@ def backup_once() -> None:
     for path in config.BACKUP_DIR.glob("cockpit-*.db"):
         if path.stem.removeprefix("cockpit-") < oldest_kept:
             path.unlink()
+    # After the pruning, so an image file only a pruned copy used goes too; a kept copy's files stay.
+    page_blobs.remove_unused(config.DB_PATH, sorted(config.BACKUP_DIR.glob("cockpit-*.db")))
 
 
 def backup_forever() -> None:
@@ -106,6 +112,33 @@ def backup_forever() -> None:
         except Exception:
             log.exception("database backup failed")
         time.sleep(BACKUP_CHECK_SECONDS)
+
+
+def reclaim_free_space(path: Path) -> None:
+    conn = db.connect(path)
+    try:
+        pages, free, page_size = (
+            conn.execute(f"PRAGMA {name}").fetchone()[0] for name in ("page_count", "freelist_count", "page_size")
+        )
+        if free * page_size <= RECLAIM_FREE_BYTES or free <= RECLAIM_FREE_SHARE * pages:
+            return
+        began = time.monotonic()
+        conn.execute("VACUUM")
+        # VACUUM writes the new database into the log; folding it in now shrinks the file and empties the log.
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        log.info(
+            "reclaimed %.0f MB of free database pages, %.0f MB left, in %.1f s",
+            free * page_size / 1e6, path.stat().st_size / 1e6, time.monotonic() - began,
+        )
+    finally:
+        conn.close()
+
+
+def move_page_images() -> None:
+    try:
+        page_blobs.move_existing(config.DB_PATH)
+    except Exception:
+        log.exception("moving the images of the pages stored before page_blobs to files failed")
 
 
 def fold_activity_forever() -> None:
@@ -252,6 +285,7 @@ def wake_sweeper_forever(
     deliverer: delivery.Deliverer,
     session_cache: sessions.SessionCache,
     spend_index: spend.SpendIndex,
+    read_board: views.BoardReader,
     stopping: threading.Event,
 ) -> None:
     """Every poll: close held permission withdrawals; ask for the morning briefing, and the weekly digest when it
@@ -310,7 +344,7 @@ def wake_sweeper_forever(
                 # may run on the failed account, so they wait until every listing works.
                 if failed:
                     log.warning(
-                        "session questions, move recommendations, waiting messages and archives not handled:"
+                        "session questions, move recommendations, Claude sessions' waiting messages and archives not handled:"
                         " listing the %s account's Claude sessions failed", ", ".join(sorted(failed)),
                     )
                 else:
@@ -348,11 +382,13 @@ def wake_sweeper_forever(
                         log.exception("ending the wait log of messages that left the queue failed")
                 if not failed:
                     to_send += delivery.waiting_due(conn, listed, datetime.now(UTC))
-                    to_send += deliverer.places_due(conn)
+                    to_send += deliverer.places_due(conn, listed)
                     to_archive = delivery.archives_due(conn, listed, datetime.now(UTC))
                     to_move = moves.waits_due(listed, config.DB_PATH)
                     busy = removals.busy(config.ACCOUNTS, listed)
                     to_remove = removals.due(conn, listed, removals.pinned(config.ACCOUNTS), busy)
+                else:
+                    to_send += delivery.waiting_due_off_claude(conn, listed, datetime.now(UTC))
                 idle_after = idle_stop_after(Path("/proc/meminfo"))
                 to_stop = delivery.stops_due(conn, sure, datetime.now(UTC), idle_after)
                 if to_stop and idle_after < delivery.IDLE_STOP_AFTER:
@@ -367,7 +403,7 @@ def wake_sweeper_forever(
                 # Only on full listings: a failed account's sessions are its last good list, which may show work stopped.
                 if not failed:
                     try:
-                        board = store.page_state(conn, "cockpit", listed, [], config.setup().checkouts, set())["items"]
+                        board = read_board(config.DB_PATH, listed, datetime.now(UTC))
                         sweeper.note_stalls(conn, board)
                         to_send += sweeper.stall_wakes(conn, board, config.setup().checkouts, datetime.now(UTC))
                     except Exception as exc:
@@ -773,6 +809,10 @@ def main() -> None:
     # Before anything starts a process, so every session and run it starts belongs to this instance (SPEC SCOPE-7).
     os.environ.update(config.instance_environment())
     config.private_data_dirs()
+    try:
+        reclaim_free_space(config.DB_PATH)
+    except Exception:
+        log.exception("reclaiming the database's free pages failed; serving without")
     # Secrets an earlier Cockpit, or a hand, stored as plain files (SPEC MSG-15).
     secret_files.encrypt_plain(config.SECRETS_DIR, config.SECRET_KEY_PATH)
     settings = Settings(
@@ -827,6 +867,7 @@ def main() -> None:
         short_id_to_uuid=short_id_to_uuid,
         pick=lambda: pick_account(session_cache),
         listed=session_cache.current,
+        checkouts_dir=setup.checkouts,
         codex=agent,
         default_provider=setup.default_provider,
         enabled_providers=setup.providers,
@@ -837,6 +878,7 @@ def main() -> None:
     capture, capture_writer, capture_db = server_logs.install(config.DB_PATH, started_at)
     view_pool = views.Pool(config.SETUP_PATH, parts.PACKAGE, sessions.PROJECTS_DIR)
     app = create_app(settings, deliverer, session_cache, spend_index, codex_index, parts.installed(), view_pool.read)
+    view_pool.warm(settings.db_path, settings.checkouts_dir)
     for each in acp.values():
         for message_id in each.mark_interrupted(setup.checkouts):
             log.warning("a restart cut off a %s turn; continuing it with message %s", each.label, message_id)
@@ -845,10 +887,12 @@ def main() -> None:
     end_interrupted_runs(deliverer)
     stopping = threading.Event()
     threading.Thread(target=backup_forever, name="backup", daemon=True).start()
+    threading.Thread(target=move_page_images, name="page-images", daemon=True).start()
     threading.Thread(target=fold_activity_forever, name="activity-fold", daemon=True).start()
     app.state.polls = [
         threading.Thread(
-            target=wake_sweeper_forever, args=(deliverer, session_cache, spend_index, stopping), name="sweeper-wake",
+            target=wake_sweeper_forever, args=(deliverer, session_cache, spend_index, view_pool.board, stopping),
+            name="sweeper-wake",
             daemon=True,
         ),
         threading.Thread(target=check_wakes_forever, args=(deliverer, stopping), name="wakes", daemon=True),

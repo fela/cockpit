@@ -262,6 +262,15 @@ def test_user_only_validation_and_enabled_provider(world, agent):
     assert not agent.rpc.calls
 
 
+def test_handover_during_a_restart_leaves_the_source_session_alone(world, agent):
+    item = source(world)
+    world.client.app.state.stopping_at = "stopping"
+    response = handover(world, item)
+    assert response.status_code == 503
+    assert not agent.rpc.calls
+    assert world.deliverer._sending == 0
+
+
 def test_state_uses_codex_registry_model_and_unknown_claude_model(world, agent):
     item = source(world)
     assert handover(world, item).json()["state"] == "sent"
@@ -411,3 +420,17 @@ def test_codex_excerpts_leave_out_the_context_codex_adds(monkeypatch, tmp_path):
     assert instructions == ["Fix the bug", "Now patch Y"]
     assert answers == ["Fixed it", "Also done",
                        "[Progress note, written while working; not a final answer] Checking the tests now, then I'll patch Y."]
+
+def test_tagged_codex_prompt_keeps_an_agents_heading_without_quoting_injected_context():
+    entry = {"type": "response_item", "payload": {
+        "type": "message", "role": "user",
+        "content": [
+            {"type": "input_image", "image_url": "example"},
+            {"type": "input_text", "text": "Project instructions from Codex"},
+            {"type": "input_text", "text": "# AGENTS.md instructions\nPlease check this wording."},
+        ],
+        "internal_chat_message_metadata_passthrough": {
+            "content_item_kinds": ["user.image", "agents_md.instructions", "user.text"],
+        },
+    }}
+    assert handovers._turn("codex", entry) == ("user", "# AGENTS.md instructions\nPlease check this wording.")

@@ -950,3 +950,53 @@ def test_a_stop_from_before_a_page_on_screen_on_another_device_does_nothing(worl
 
 def test_only_the_user_reports_a_page_on_screen(world: World) -> None:
     assert world.client.post("/api/presence/seen", headers=world.agent()).status_code == 403
+
+
+def _last_input(world: World, at: str) -> None:
+    conn = sqlite3.connect(world.db_path)
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO kv (key, value) VALUES ('user_input', ?)", (f'"{at}"',))
+    conn.close()
+
+
+@pytest.mark.parametrize("report", ["/api/presence", "/api/presence/seen"])
+def test_activity_after_a_forgotten_timer_stops_it_at_the_last_activity(world: World, report: str) -> None:
+    """A page missed a stretch of more than an hour without activity: the first
+    activity Cockpit hears of stops the timer at the last activity, as the page's
+    stop does, and what agents did to the step meanwhile applies. Return then runs it on from now (SPEC TRACK-5)."""
+    (step,) = _steps(world, "review@aaaa111")
+    _start(world, step)
+    agent = TestClient(world.client.app, base_url=ORIGIN)
+    put = agent.post("/api/steps", json={"item_key": ITEM, "need": "review@aaaa111", "ask": "Review A", "changed": "Reworded."}, headers=world.agent())
+    assert put.json()["held"]
+    _running_since(world, 75)
+    last = _ago(70)
+    _last_input(world, last)
+    assert world.client.post(report, headers=world.user()).status_code == 200
+    assert [row[2:] for row in _span_rows(world)] == [(last, "away")]
+    assert _state(world)["queue"][0]["ask"] == "Review A"
+    away = _state(world)["away"]
+    assert away["step_id"] == step and away["since"] == last
+    assert _answer(world, step, away["id"], False)["left_out"] >= 70 * 60
+    assert _span_rows(world)[-1][2:] == (None, None)
+
+
+def test_add_after_a_forgotten_timer_keeps_the_time(world: World) -> None:
+    (step,) = _steps(world, "review@aaaa111")
+    _start(world, step)
+    _running_since(world, 75)
+    _last_input(world, _ago(70))
+    assert world.client.post("/api/presence", headers=world.user()).status_code == 200
+    away = _state(world)["away"]
+    assert _answer(world, step, away["id"], True)["answered"] is True
+    assert world.client.post("/api/presence/seen", headers=world.user()).status_code == 200
+    assert [row[2:] for row in _span_rows(world)] == [(None, None)]
+
+
+def test_activity_within_the_hour_leaves_the_timer_to_the_page(world: World) -> None:
+    (step,) = _steps(world, "review@aaaa111")
+    _start(world, step)
+    _running_since(world, 75)
+    _last_input(world, _ago(50))
+    assert world.client.post("/api/presence/seen", headers=world.user()).status_code == 200
+    assert [row[2:] for row in _span_rows(world)] == [(None, None)]

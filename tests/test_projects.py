@@ -390,7 +390,7 @@ def test_a_deeper_checkout_named_like_another_project_serves_only_its_own(world:
     item = {"key": "note:idea", "project": world.checkout.name, "links": []}
     conn = db.connect(world.db_path)
     try:
-        assert wakes._checkout(conn, item, {}, world.checkout.parent) == str(world.checkout)
+        assert wakes.checkout(conn, item, {}, world.checkout.parent) == str(world.checkout)
     finally:
         conn.close()
 
@@ -401,8 +401,8 @@ def test_a_wake_up_without_a_session_starts_in_the_projects_checkout(world: Worl
     item = {"key": "note:idea", "project": "Shop site", "links": []}
     conn = db.connect(world.db_path)
     try:
-        assert wakes._checkout(conn, item, {}, world.checkout.parent) == str(place)
-        assert wakes._checkout(conn, item | {"project": "app"}, {}, world.checkout.parent) == str(world.checkout)
+        assert wakes.checkout(conn, item, {}, world.checkout.parent) == str(place)
+        assert wakes.checkout(conn, item | {"project": "app"}, {}, world.checkout.parent) == str(world.checkout)
     finally:
         conn.close()
 
