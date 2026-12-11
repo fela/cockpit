@@ -1979,6 +1979,10 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX page_blobs_digest ON page_blobs(digest);
     """,
+    """
+    ALTER TABLE schedules ADD COLUMN provider TEXT;
+    ALTER TABLE schedules ADD COLUMN model TEXT;
+    """,
 ]
 
 JSON_COLUMNS = frozenset(

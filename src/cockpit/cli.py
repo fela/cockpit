@@ -1801,7 +1801,8 @@ def main(argv: list[str] | None = None) -> int:
     schedule_put_help = (
         'create or change a schedule by its name, JSON on stdin: {"name": "weekly-review", "prompt": ...,'
         ' "cwd": "<checkout>", "title": "<item title; each run adds its date>", "project": "<existing project>",'
-        ' "every": "weekly", "day": "monday", "at": "09:00"}; a daily one leaves out "day". A new or changed'
+        ' "every": "weekly", "day": "monday", "at": "09:00"}; a daily one leaves out "day". Optional "provider"'
+        ' and "model" select the model for new runs. A new or changed'
         " time first runs at its next slot, never at once"
     )
     schedule_commands.add_parser("put", parents=[agent], help=schedule_put_help, description=schedule_put_help)
@@ -2266,6 +2267,8 @@ def schedule_command(args: argparse.Namespace) -> Any:
             f"{each['id']} {each['name']}: {when} in {each['cwd']}, "
             + ("paused" if each["paused"] else f"next {each['next_at']}")
         )
+        if each.get("provider") or each.get("model"):
+            lines.append(f"  model: {each.get('provider') or 'default provider'} / {each.get('model') or 'default model'}")
         run = each["last_run"]
         if run:
             lines.append(
