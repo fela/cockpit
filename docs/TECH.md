@@ -398,6 +398,12 @@ slot runs, once. A run that cannot be queued keeps its error on the schedule, lo
 it, shows it as a page warning, and is tried again on the next check.
 The next-run time that `cockpit schedule list` shows skips slots the same way, so it never names a slot that already ran.
 
+Set `provider` and `model` in the `cockpit schedule put` JSON to choose the
+provider and model for that schedule's future sessions. Omit the fields when
+creating a schedule to use the defaults. On updates, omitted fields keep their
+settings and `null` restores the default. The selected provider receives the
+schedule prompt and the evidence the session reads.
+
 ## 5. Sessions, messages and delivery
 
 ### Session listing (`sessions.py`)

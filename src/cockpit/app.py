@@ -1242,6 +1242,7 @@ class TopCardIn(Body):
 
 class ScheduleIn(Body):
     # A scheduled prompt (SPEC BG-14): schedules.put checks the fields. `day` is for a weekly one only.
+    nullable = frozenset({"provider", "model"})
     name: str
     prompt: str
     cwd: str
@@ -1250,6 +1251,8 @@ class ScheduleIn(Body):
     every: str
     at: str
     day: str | None = None
+    provider: str | None = None
+    model: str | None = None
 
 
 class SchedulePause(Body):
@@ -4352,7 +4355,8 @@ def create_app(
     @app.post("/api/schedules")
     def post_schedule(body: ScheduleIn, request: Request, conn: Conn) -> dict[str, Any]:
         return schedules.put(
-            conn, body.model_dump(), request.state.actor, settings.checkouts_dir, datetime.now(UTC), config.setup().timezone,
+            conn, body.model_dump(exclude_unset=True), request.state.actor, settings.checkouts_dir,
+            datetime.now(UTC), config.setup().timezone,
         )
 
     @app.post("/api/schedules/{name}/pause", dependencies=[Depends(user_only)])

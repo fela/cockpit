@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
 
-from cockpit import db, schedules, store
+from cockpit import config, db, schedules, store
 from tests.conftest import ORIGIN, World
 
 ZONE = ZoneInfo("Etc/GMT-7")
@@ -123,6 +124,42 @@ def test_a_new_schedule_waits_for_its_next_slot_then_starts_one_session(world: W
     assert check(world, MONDAY_RUN + timedelta(days=6)) == []
     assert len(check(world, MONDAY_RUN + timedelta(days=7))) == 1
     assert len(messages(world)) == 2
+
+
+def test_a_schedule_model_reaches_delivery_without_moving_its_slot(world: World, monkeypatch) -> None:
+    setup = replace(config.setup(), providers=("claude", "codex"), default_provider="claude")
+    monkeypatch.setattr(config, "setup", lambda: setup)
+    body = weekly(world, provider="codex", model="gpt-6.2-sol")
+    shown = put(world, body)
+    assert shown["provider"] == "codex"
+    assert shown["model"] == "gpt-6.2-sol"
+    assert check(world, MONDAY_RUN)
+    assert messages(world)[-1]["provider"] == "codex"
+    assert messages(world)[-1]["new_options"]["model"] == "gpt-6.2-sol"
+
+    updated = put(world, body | {"model": "gpt-6.2-astra"}, MONDAY_RUN)
+    assert updated["last_slot"] == shown["next_at"]
+    assert check(world, MONDAY_RUN) == []
+    assert check(world, MONDAY_RUN + timedelta(days=7))
+    assert messages(world)[-1]["new_options"]["model"] == "gpt-6.2-astra"
+    with pytest.raises(store.Invalid, match="codex offers no model"):
+        put(world, body | {"model": config.MAIN_MODEL})
+
+
+def test_schedule_api_keeps_omitted_provider_and_model_until_reset(world: World, monkeypatch) -> None:
+    setup = replace(config.setup(), providers=("claude", "codex"), default_provider="claude")
+    monkeypatch.setattr(config, "setup", lambda: setup)
+    client = agent(world)
+    headers = world.agent("reviewer")
+    body = weekly(world)
+    made = client.post("/api/schedules", json=body | {"provider": "codex", "model": "gpt-6.2-sol"}, headers=headers)
+    assert made.status_code == 200, made.text
+    edited = client.post("/api/schedules", json=body | {"prompt": "Check the notes."}, headers=headers)
+    assert edited.status_code == 200, edited.text
+    assert (edited.json()["provider"], edited.json()["model"]) == ("codex", "gpt-6.2-sol")
+    reset = client.post("/api/schedules", json=body | {"provider": None, "model": None}, headers=headers)
+    assert reset.status_code == 200, reset.text
+    assert (reset.json()["provider"], reset.json()["model"]) == (None, None)
 
 
 def test_a_missed_check_starts_the_latest_slot_once_late(world: World) -> None:
