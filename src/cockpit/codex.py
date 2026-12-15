@@ -271,10 +271,14 @@ def refused_sign_in(answer: dict[str, Any] | None) -> bool:
     return bool(error) and REFUSED.search(str(error.get("message"))) is not None
 
 
-def parse_resets(block: dict[str, Any], now: datetime) -> dict[str, Any] | None:
+def parse_resets(block: dict[str, Any] | None, now: datetime) -> dict[str, Any] | None:
     """Codex's `rateLimitResetCredits` block in the shape resets.known gives, each credit one full reset of the week
-    that can be spent at any time; None, logged, for a shape Cockpit cannot read."""
+    that can be spent at any time. None when details are unavailable or the shape is invalid."""
     try:
+        credits = None if block is None else block["credits"]
+        # Codex may report the available count without providing credit detail rows.
+        if credits is None:
+            return None
         return {
             "read_at": now.isoformat(),
             "grants": [
@@ -283,7 +287,7 @@ def parse_resets(block: dict[str, Any], now: datetime) -> dict[str, Any] | None:
                     "ends_at": datetime.fromtimestamp(credit["expiresAt"], UTC).isoformat(),
                     "usable_now": True, "needs_limit": False, "paused": False, "clears": ["seven_day"],
                 }
-                for credit in block["credits"]
+                for credit in credits
                 if credit["status"] == "available" and credit["resetType"] == "codexRateLimits"
             ],
             "cooldown_until": None,

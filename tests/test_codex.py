@@ -486,6 +486,15 @@ def test_banked_resets_are_read_from_codex_and_listed_with_the_week_they_add_no_
     assert account.week(NOW)["resets"] is None
 
 
+@pytest.mark.parametrize("block", [None, {"availableCount": 2, "credits": None}])
+def test_codex_may_return_no_reset_details(tmp_path, monkeypatch, caplog, block):
+    answer = {"result": {"rateLimitResetCredits": block}}
+    monkeypatch.setattr(codex, "ask_limits", lambda home, command: answer)
+
+    assert codex.read_resets(tmp_path, "codex", NOW) is None
+    assert not caplog.records
+
+
 def test_reading_banked_resets_asks_a_codex_app_server(tmp_path):
     """The real exchange with a stand-in server that answers each question as Codex's does and waits for more."""
     fake = tmp_path / "codex"
