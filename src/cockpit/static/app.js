@@ -4394,7 +4394,7 @@ function linkAnchor(link, props) {
   const words = link.label.replace(/^(Slack|GitHub|Linear|PR|Doc|Docs):\s*/i, "");
   const ref = pullRef(link.url);
   const state = ref && pullState(ref);
-  const title = state ? { title: `${props.title || words} · ${state}` } : {};
+  const title = state ? { title: (props.title || words).replace(/^[^\n]*/, (head) => `${head} · ${state}`) } : {};
   return h("a", { ...props, ...title, href: link.url, target: "_blank", rel: "noopener noreferrer" },
     icon(linkIcon(link.url)), h("span", { text: words }));
 }
@@ -4429,6 +4429,15 @@ function linkList(key, links, html) {
   return h("div", { class: "links" }, shown.slice(0, LINKS_TOP).map(anchor), more);
 }
 
+function chipTip(link) {
+  const slug = /^https:\/\/linear\.app\/[^/]+\/issue\/[^/]+\/([\w-]+)/.exec(link.url);
+  const title = link.title || slug?.[1].replaceAll("-", " ");
+  if (!title || title === link.label) return link.label;
+  // Keep each detail within motion.js's 120-character limit.
+  const lines = title.replace(/\s+/g, " ").match(/.{1,120}(?:\s|$)|.{120}/g);
+  return [link.label, ...lines.map((line) => line.trim())].join("\n");
+}
+
 // A step's links on its card, under its text and above its answers: the links the step is about (its core links), a
 // chip each, then the quiet "Other N" chip, which opens the task's other links in two groups: the task's pages and
 // links ("On this task"), then the links written in its other steps and in the user's messages on it ("Mentioned
@@ -4447,7 +4456,7 @@ function coreLinks(key, step, full, html) {
   const core = step.core_links.filter(unseen).map((link) => {
     const pageId = sharedPageId(link.url);
     const page = pages.has(pageId);
-    return { label: link.label, url: page && takesComments(step) ? pageForStep(pageId, step, false) : link.url, page };
+    return { ...link, url: page && takesComments(step) ? pageForStep(pageId, step, false) : link.url, page };
   });
   const task = shownLinks(full ? itemLinks(full, step) : step.item.links, html).filter(unseen);
   const mentioned = shownLinks(full ? full.mentioned_links.filter((link) => link.step_id !== step.id) : [], html).filter(unseen);
@@ -4473,7 +4482,7 @@ function coreLinks(key, step, full, html) {
       if (over > 0) list.style.left = `${-over}px`;
     });
   }
-  return h("div", { class: "core-links" }, core.map((link) => linkAnchor(link, { class: "link-chip", title: link.label })), other);
+  return h("div", { class: "core-links" }, core.map((link) => linkAnchor(link, { class: "link-chip", title: chipTip(link) })), other);
 }
 
 function draftArea(key, placeholder, rows, initial) {

@@ -7088,6 +7088,21 @@ def sweep_state(conn: sqlite3.Connection, sessions: list[Session], now: datetime
     }
 
 
+def _chip_titles(groups: Iterable[list[dict[str, Any]]]) -> None:
+    """Fill missing titles on older cards from local URL overrides without editing their review history."""
+    try:
+        titles = json.loads((config.CONFIG_DIR / "link-titles.json").read_text())
+    except (OSError, ValueError):
+        return
+    if isinstance(titles, dict):
+        for steps in groups:
+            for step in steps:
+                for link in step["core_links"]:
+                    title = titles.get(link["url"])
+                    if not link.get("title") and isinstance(title, str):
+                        link["title"] = title
+
+
 def page_state(
     conn: sqlite3.Connection, me: str, sessions: list[Session], warnings: list[str], checkouts_dir: Path,
     opened: set[int],
@@ -7105,6 +7120,7 @@ def page_state(
     ordered = {
         group: [_rendered_step(step, revisions, verdicts, refs) for step in steps] for group, steps in _ranked_open(conn, shown, now).items()
     }
+    _chip_titles(ordered.values())
     rounds = _round_starts(conn, [step["id"] for steps in ordered.values() for step in steps])
     for steps in ordered.values():
         for step in steps:

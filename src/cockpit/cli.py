@@ -182,6 +182,7 @@ JSON fields (left-out fields keep their value; a done or dismissed step stays cl
   core_links  [{"label": "app#10", "url": "https://..."}, ...]: up to 3 links the step is about, such as the
               PR to merge or the page to read, each label at most 40 characters and each URL once. The card
               shows them as buttons above the answers, and the item's other links under Other beside them.
+              For tickets and PRs include "title" with the full title for hover (up to 300 characters).
               [] clears them.
   reply_hint  one line, at most 80 characters: the kind of answer you expect, shown greyed in the empty reply
               box, such as "Say which lists to export" or "Say which of the two fixes to try". Not a draft
