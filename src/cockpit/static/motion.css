@@ -194,15 +194,16 @@
 
 /* A closing answer: the reply and the completion in one press. */
 /* A confirm key that finishes a card wears the same mark. */
-:root .answers > .button.answer:is(.closes, .confirm) { gap: 6px; padding-left: 10px; font-weight: 600; }
-.answers > .button.answer:is(.closes, .confirm) .icon { flex: none; }
+:root :is(.answers > .button.answer:is(.closes, .confirm), .answers > .answer-split.closes > .button.answer) { gap: 6px; padding-left: 10px; font-weight: 600; }
+:is(.answers > .button.answer:is(.closes, .confirm), .answers > .answer-split.closes > .button.answer) .icon { flex: none; }
 /* Beside a closing answer, Task done waits for a typed last message (CONTROL-31). */
 .answers > .button.task-done[hidden] { display: none; }
 
 /* The close keys go down as they are pressed; the close animation springs them back. */
 @media (prefers-reduced-motion: no-preference) {
-  :root :is(.step-keys > .button.task-done, .answers > .button.answer.closes, .answers > .button.answer.confirm, .button.close-item) { transition: transform 140ms cubic-bezier(0.2, 0.9, 0.3, 1.2); }
-  :root :is(.step-keys > .button.task-done, .answers > .button.answer.closes, .answers > .button.answer.confirm, .button.close-item):active:not(:disabled) { transform: scale(0.94); transition-duration: 70ms; }
+  :root :is(.step-keys > .button.task-done, .answers > .button.answer.closes, .answers > .button.answer.confirm, .answers > .answer-split.closes, .button.close-item) { transition: transform 140ms cubic-bezier(0.2, 0.9, 0.3, 1.2); }
+  :root :is(.step-keys > .button.task-done, .answers > .button.answer.closes, .answers > .button.answer.confirm, .button.close-item):active:not(:disabled),
+  :root .answers > .answer-split.closes:has(> .button.answer:active:not(:disabled)) { transform: scale(0.94); transition-duration: 70ms; }
 }
 
 /* Closing a task is always explicit (CONTROL-17): every press that ends one is a solid plum key, the page's one
@@ -210,14 +211,20 @@
    close (app.js closeAnimation), and the notice after it is plum too. A confirm key that finishes a card, such as
    a form's Confirm, wears the same plum and mark, and plays the close when it finishes the card; off until there
    is something to confirm, it is a plain grey key. */
-:root :is(.step-keys > .button.task-done, .answers > .button.answer.closes, .answers > .button.answer.confirm, .button.close-item) {
+:root :is(.step-keys > .button.task-done, .answers > .button.answer.closes, .answers > .button.answer.confirm, .answers > .answer-split.closes, .button.close-item) {
   background: var(--complete);
   color: var(--on-complete);
   box-shadow: inset 0 1px 0 oklch(1 0 0 / .16), 0 0 0 1px var(--complete-edge), 0 1px 2px oklch(0.4 0.12 318 / .3);
 }
-:root :is(.step-keys > .button.task-done, .answers > .button.answer.closes, .answers > .button.answer.confirm, .button.close-item) .icon { color: currentColor; }
+:root :is(.step-keys > .button.task-done, .answers > .button.answer.closes, .answers > .button.answer.confirm, .answers > .answer-split.closes, .button.close-item) .icon { color: currentColor; }
+:root .answers > .answer-split.closes > .button.answer { background: inherit; color: var(--on-complete); }
+:root .answers > .answer-split.closes > .answer-draft {
+  border-left-color: color-mix(in srgb, var(--on-complete) 30%, transparent);
+  color: color-mix(in srgb, var(--on-complete) 82%, transparent);
+}
 @media (hover: hover) {
-  :root :is(.step-keys > .button.task-done, .answers > .button.answer.closes, .answers > .button.answer.confirm, .button.close-item):hover:not(:disabled) { background: var(--complete-hover); }
+  :root :is(.step-keys > .button.task-done, .answers > .button.answer.closes, .answers > .button.answer.confirm, .answers > .answer-split.closes > .button.answer, .button.close-item):hover:not(:disabled) { background: var(--complete-hover); }
+  :root .answers > .answer-split.closes > .answer-draft:hover:not(:disabled) { background: var(--complete-hover); color: var(--on-complete); }
 }
 .button.close-item { gap: 6px; padding: 0 12px; font-weight: 600; }
 :root .answers > .button.answer.confirm:disabled { opacity: 1; background: var(--chip); color: var(--text-4); box-shadow: none; }
