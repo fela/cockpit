@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from cockpit import config, db, delivery, store, sweeper, updates
+from cockpit import config, db, delivery, patterns, store, sweeper, updates
 from tests.conftest import ORIGIN, SESSION_A, SESSION_B, World, make_session
 
 
@@ -654,6 +654,18 @@ def test_the_same_call_refused_again_wakes_the_sweeper_again(world: World) -> No
     finally:
         conn.close()
     assert (change["kind"], change["data"]["request_id"]) == ("permission.requested", first["id"])
+
+
+@pytest.mark.parametrize(("status", "wakes"), [("approved", False), ("denied", True), ("timedOut", True), (None, True)])
+def test_only_a_codex_review_that_did_not_approve_is_a_change(world: World, status: str | None, wakes: bool) -> None:
+    conn = db.connect(world.db_path)
+    try:
+        with db.transaction(conn):
+            db.kv_set(conn, "sweep_seen_event", conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0])
+            patterns.record(conn, "codex.reviewed", "codex", None, None, None, {"session_id": SESSION_A, "status": status})
+        assert [change["kind"] for change in sweeper.unseen_changes(conn)] == (["codex.reviewed"] if wakes else [])
+    finally:
+        conn.close()
 
 
 def test_user_item_edits_count_as_changes(world: World) -> None:
