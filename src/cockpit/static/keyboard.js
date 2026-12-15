@@ -651,7 +651,7 @@
       ["Enter / O", "Open the highlighted row"], ["R", "Reply to the highlighted row, or Next up"], ["Esc", "Close a menu or clear the highlight"], ["?", "Show this guide"]]],
     ["Go to", destinations.map((place) => [`G then ${place.key.toUpperCase()}`, place.title])],
     ["Work on Cockpit", [["A / C", "Add work"], ["U", "Update the board"], ["F", "Feedback on part of the page"],
-      ["T", "Take the highlighted step below your four places to the top"], ["E", "Mark Next up done"], ["X", "Dismiss Next up"], ["Z", "Snooze Next up for two hours"], [`${modifier} Enter`, "Send a reply from its composer"]]],
+      ["T", "Take the highlighted step below your four places to the top"], ["1 – 9", "Press the numbered choice on Next up"], ["E", "Mark Next up done"], ["X", "Dismiss Next up"], ["Z", "Snooze Next up for two hours"], [`${modifier} Enter`, "Send a reply from its composer"]]],
     ["Vim editor (when enabled)", [["i / a", "Insert before / after the cursor"], ["Esc", "Return to Normal mode"],
       ["h / j / k / l", "Move in the prompt"], ["v · d w · u", "Visual selection · delete word · undo"], ["Tab", "Leave the editor"]]],
   ]) {

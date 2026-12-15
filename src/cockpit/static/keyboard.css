@@ -76,3 +76,9 @@
 .command-search input[type="search"] { flex: 1 1 auto; min-width: 0; }
 .command-closed { display: inline-flex; flex-shrink: 0; align-items: center; gap: 6px; font-size: 13px; color: var(--text-2); cursor: pointer; white-space: nowrap; }
 .command-search .command-closed input { width: auto; padding: 0; margin: 0; accent-color: var(--accent); }
+/* One-press choices (UI-97): the digit that presses each key on Next up's card, as a small keycap at the key's
+   start, in the key's own colour. Screens without keys show none. */
+@media (hover: hover) {
+  .button[data-choice]::before { content: attr(data-choice); flex: none; display: inline-flex; align-items: center; justify-content: center; min-width: 15px; height: 15px; padding: 0 3px; box-sizing: border-box; border: 1px solid currentColor; border-radius: 3px; font: 500 10px/1 var(--mono, monospace); opacity: .5; }
+  .button[data-choice]:hover::before { opacity: .8; }
+}

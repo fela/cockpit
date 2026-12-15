@@ -13708,6 +13708,7 @@ function render(keepFocused) {
     // Inside the redraw: a clamp class that changes after it would start motion's
     // animations on the blocked cards on every poll.
     markClippedCalls();
+    numberChoiceKeys();
     // A page open beside a step's card keeps the new card in its column at the left (page-overlay.js).
     window.PageOverlay?.redrawn();
   }, keepFocused ? "poll" : "action");
@@ -13813,6 +13814,58 @@ function opens(el, key) {
   toastEl.addEventListener("focusout", () => setTimeout(runToast));
 }
 
+// One-press choices (UI-97): the keys that answer the card on Next up (a step's answers, Run, Allow and Done, a
+// blocked call's or an agent's request's choices, a warning's fix) carry 1 to 9 in page order, and that digit presses
+// the key. A digit can close a task, so it waits as E does: while the card is off screen or covered, and while the
+// step holds unsent words (CONTROL-17).
+const CHOICE_KEYS = ":is(.answers, .actions, .step-keys, .step-run, .signin-open) .button, .blocked-card > .button";
+
+function choiceKeys() {
+  const card = [...document.querySelectorAll("#next > :is(.next-card, .warn-blocked)")].find((each) => !each.closest(".motion-ghost"));
+  if (!card) return [];
+  return [...card.querySelectorAll(CHOICE_KEYS)]
+    .filter((key) => !key.closest(".motion-ghost") && key.checkVisibility({ visibilityProperty: true }))
+    .slice(0, 9);
+}
+
+// Inside the redraw, so the digits and the keys they press come from the same drawing.
+function numberChoiceKeys() {
+  const keys = choiceKeys();
+  for (const key of document.querySelectorAll("[data-choice]")) if (!keys.includes(key)) key.removeAttribute("data-choice");
+  keys.forEach((key, at) => key.setAttribute("data-choice", String(at + 1)));
+}
+
+function pressChoiceKey(digit) {
+  // Numbered afresh, as a key can show or hide between redraws (Task done beside a closing answer).
+  numberChoiceKeys();
+  const key = document.querySelector(`#next [data-choice="${digit}"]`);
+  if (!key) return false;
+  if (document.documentElement.classList.contains("center-open")) {
+    toast("Number keys act on Next up: close this view first", false);
+    return true;
+  }
+  const card = document.getElementById("next")?.getBoundingClientRect();
+  if (!card || card.bottom <= header.getBoundingClientRect().bottom || card.top >= window.innerHeight) {
+    toast("Number keys act on Next up: scroll up to it", false);
+    return true;
+  }
+  if (nextVeiled()) {
+    toast("Updating: Next up shows again in a moment", false);
+    return true;
+  }
+  if (ui.focusLost) {
+    toast("Keys paused: click the page", true);
+    return true;
+  }
+  const step = key.closest("[data-step]") && ui.next;
+  if (step && [`msg:step:${step.id}`, `close:${step.id}`].some((draft) => (ui.drafts.get(draft) || "").trim())) {
+    toast("Keys paused: unsent text on this step", true, null, "Send or clear the reply or close reason on this step first.");
+    return true;
+  }
+  if (!key.disabled) key.click();
+  return true;
+}
+
 function nextStepAction(key) {
   const step = ui.next;
   if (!step) return;
@@ -13872,6 +13925,10 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (ui.picking) return;
+  if (/^[1-9]$/.test(event.key) && !event.shiftKey) {
+    if (pressChoiceKey(event.key)) event.preventDefault();
+    return;
+  }
   if (event.key === "u") {
     event.preventDefault();
     update();
