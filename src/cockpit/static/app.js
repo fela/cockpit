@@ -13708,6 +13708,7 @@ function render(keepFocused) {
     // Inside the redraw: a clamp class that changes after it would start motion's
     // animations on the blocked cards on every poll.
     markClippedCalls();
+    numberChoiceKeys();
     // A page open beside a step's card keeps the new card in its column at the left (page-overlay.js).
     window.PageOverlay?.redrawn();
   }, keepFocused ? "poll" : "action");
@@ -13813,6 +13814,101 @@ function opens(el, key) {
   toastEl.addEventListener("focusout", () => setTimeout(runToast));
 }
 
+// One-press choices (UI-97), a preference of this browser that is off until the user turns it on in the logo menu
+// (prefs.js): the keys that answer the card on Next up (a step's answers, Run, Allow and Done, a blocked call's or an
+// agent's request's choices, a warning's fix) carry 1 to 9 in page order, and that digit presses the key. A digit can
+// close a task, so it waits as E does: while the card is off screen or covered, while its key is off screen or
+// covered, and while the card holds words or files the user added and has not sent (CONTROL-17).
+const NUMBER_KEYS_KEY = "cockpit.number-keys";
+const CHOICE_KEYS = ":is(.answers, .actions, .step-keys, .step-run, .signin-open) .button, .blocked-card > .button";
+
+function choiceKeys() {
+  const card = [...document.querySelectorAll("#next > :is(.next-card, .warn-blocked)")].find((each) => !each.closest(".motion-ghost"));
+  if (!card) return [];
+  return [...card.querySelectorAll(CHOICE_KEYS)]
+    .filter((key) => !key.closest(".motion-ghost") && key.getClientRects().length
+      && getComputedStyle(key).visibility === "visible")
+    .slice(0, 9);
+}
+
+// Inside the redraw, so the digits and the keys they press come from the same drawing.
+function numberKeysOn() {
+  try { return localStorage.getItem(NUMBER_KEYS_KEY) === "true"; } catch { return false; }
+}
+
+function setNumberKeys(on) {
+  try { localStorage.setItem(NUMBER_KEYS_KEY, String(on)); } catch { toast(`This browser keeps no settings: number keys stay ${numberKeysOn() ? "on" : "off"}`, true); }
+  document.dispatchEvent(new Event("cockpit:number-keys"));
+}
+
+function numberChoiceKeys() {
+  const keys = numberKeysOn() ? choiceKeys() : [];
+  for (const key of document.querySelectorAll("[data-choice]")) if (!keys.includes(key)) key.removeAttribute("data-choice");
+  keys.forEach((key, at) => key.setAttribute("data-choice", String(at + 1)));
+}
+
+function pressChoiceKey(digit) {
+  // Numbered afresh, as a key can show or hide between redraws (Task done beside a closing answer).
+  numberChoiceKeys();
+  const key = document.querySelector(`#next [data-choice="${digit}"]`);
+  if (!key) return false;
+  if (document.documentElement.classList.contains("center-open")) {
+    toast("Number keys act on Next up: close this view first", false);
+    return true;
+  }
+  const card = document.getElementById("next")?.getBoundingClientRect();
+  if (!card || card.bottom <= header.getBoundingClientRect().bottom || card.top >= window.innerHeight) {
+    toast("Number keys act on Next up: scroll up to it", false);
+    return true;
+  }
+  if (nextVeiled()) {
+    toast("Updating: Next up shows again in a moment", false);
+    return true;
+  }
+  if (ui.focusLost) {
+    toast("Keys paused: click the page", true);
+    return true;
+  }
+  // A key out of sight, such as Run under a long command or a key under the reply box or the phone's bar, is pressed
+  // only once the user can see it: its centre is on screen and nothing covers it (elementFromPoint is null off screen).
+  const shown = key.getBoundingClientRect();
+  const [x, y] = [shown.left + shown.width / 2, shown.top + shown.height / 2];
+  if (y < header.getBoundingClientRect().bottom || !key.contains(document.elementFromPoint(x, y))) {
+    toast(`Key ${digit} is off screen: scroll to it first`, false);
+    return true;
+  }
+  if (unsentOnCard(key)) {
+    toast("Keys paused: unsent words or files on this card", true, null,
+      "Send or clear what you added on this card first.");
+    return true;
+  }
+  if (!key.disabled) key.click();
+  return true;
+}
+
+// Words the user typed on Next up's card and has not sent: a step's reply or close reason, a blocked call's rule or
+// note, a request's message. A digit could send the card away with them, or clear them, as Remove the note does.
+function unsentOnCard(key) {
+  const card = key.closest("#next > *");
+  const keys = [...card.querySelectorAll("[data-key]")].map((field) => field.dataset.key);
+  const step = key.closest("[data-step]") && ui.next;
+  if (step) keys.push(`msg:step:${step.id}`, `close:${step.id}`);
+  // A secret or a sign-in address is kept in this page's memory only, apart from the drafts.
+  if (step && ((signinFields.get(`signin:${step.id}`) || "").trim()
+    || Object.values(secretFields.get(`secret:${step.id}`) || {}).some((part) => part.trim()))) return true;
+  // A rule the user wrote or picked is unsent too, also once its editor is folded out of sight.
+  const request = key.closest("[data-request]")?.dataset.request;
+  if (request) keys.push(...[...ui.drafts.keys()].filter((draft) => draft.startsWith(`perm:req:${request}:`)));
+  return keys.some((draft) => (ui.drafts.get(draft) || secretAnswers.get(draft) || "").trim()
+    || stagedFiles(draft).length);
+}
+
+// The preference changes in the logo menu on this page, or in another tab through the storage event.
+document.addEventListener("cockpit:number-keys", numberChoiceKeys);
+addEventListener("storage", (event) => {
+  if (event.key === NUMBER_KEYS_KEY || event.key === null) numberChoiceKeys();
+});
+
 function nextStepAction(key) {
   const step = ui.next;
   if (!step) return;
@@ -13872,6 +13968,10 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (ui.picking) return;
+  if (/^[1-9]$/.test(event.key) && !event.shiftKey && numberKeysOn()) {
+    if (pressChoiceKey(event.key)) event.preventDefault();
+    return;
+  }
   if (event.key === "u") {
     event.preventDefault();
     update();
@@ -14669,6 +14769,9 @@ window.CockpitKeys?.connect({
     { id: "vim", title: `${window.CockpitEditor?.get() ? "Disable" : "Enable"} Vim editing`,
       words: "settings preferences editor prompts keybindings", about: "Vim keys in the boxes you write prompts in",
       click: "Logo menu › Vim editing", run: () => window.CockpitEditor?.set(!window.CockpitEditor.get()) },
+    { id: "number-keys", title: `${numberKeysOn() ? "Disable" : "Enable"} number keys`,
+      words: "settings preferences shortcuts keybindings digits choices", about: "Keys 1 to 9 press the choices on Next up",
+      click: "Logo menu › Number keys", run: () => setNumberKeys(!numberKeysOn()) },
   ],
   stepActions: () => (ui.next ? [
     { id: "done", title: "Mark Next up done", keys: ["E"], run: () => nextStepAction("e") },
