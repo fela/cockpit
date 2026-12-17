@@ -1002,6 +1002,23 @@ def test_a_retired_account_leaves_the_usage_display(
     assert [each["email"] for each in shown["accounts"]] == ["me@home.example"]
 
 
+def test_retiring_a_second_folder_of_the_same_account_keeps_its_usage(
+    claude_accounts: tuple[Account, Account], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    personal, work = claude_accounts
+    sign_in(personal, "me@home.example")
+    sign_in(work, "me@home.example")
+    # The newest record came from a session in the folder about to be retired.
+    saved = {"accounts": {"me@home.example": {
+        **record(NOW, None, (10, 24), NOW.timestamp()), "session_id": SESSION_A, "config_dir": str(work.folder),
+    }}}
+    path = tmp_path / "rate-limits.json"
+    path.write_text(json.dumps(saved))
+    retire_work(monkeypatch)
+    shown = usage.read(path, NOW, accounts.in_use(claude_accounts, []), None, {})
+    assert [(each["email"], each["folder"]) for each in shown["accounts"]] == [("me@home.example", "personal")]
+
+
 def test_removal_keeps_the_flags_of_the_newest_job_when_a_retired_account_holds_one(
     claude_accounts: tuple[Account, Account], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
