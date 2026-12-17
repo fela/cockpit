@@ -7,7 +7,8 @@
 // - clicking "+" fills and focuses the reply box with the caret at the end without sending, lets the user edit,
 //   appends after an existing draft with a blank line, and reveals "Task done + send" on a closing answer;
 // - clicking the main closing answer button closes the task and Undo restores it; with words in the reply box (put
-//   there with "+" and edited) it keeps the task open and leaves the words in place (CONTROL-31);
+//   there with "+" and edited) it keeps the task open and leaves the words in place (CONTROL-31), and with a file
+//   staged and no words it and E keep the task open as Task done does;
 // - clicking the main quick reply button still sends immediately as a one-click answer;
 // - with Vim editing enabled, clicking "+" inserts into the CodeMirror editor at the end and focuses it;
 // - every control in .actions fits inside the card without overlap or horizontal overflow across widths, and no page
@@ -274,6 +275,21 @@ async function main() {
       page.on("request", (req) => {
         if (req.method() === "POST" && req.url().endsWith(`/api/items/${stepC.itemId}/finish`)) closes.push(req.url());
       });
+
+      // A file staged without words keeps the task open, from the closing answer and from E, as Task done does.
+      const strip = page.locator(`[data-staged="msg:step:${stepC.stepId}"]`);
+      await card.locator('.composer input[type="file"]').setInputFiles([{ name: "build-logs.zip", mimeType: "application/zip", buffer: Buffer.alloc(64, 7) }]);
+      await strip.locator(".thumb").first().waitFor();
+      await card.locator(".answers .answer-split.closes .button.answer").click();
+      await sleep(400);
+      const fileNotice = await page.locator("#toast").textContent();
+      await card.locator("h1").first().click();
+      await page.keyboard.press("e");
+      await sleep(400);
+      check(`${at}: with a file staged and no words, the closing answer and E keep the task open`,
+        closes.length === 0 && await card.isVisible() && /add words to send the file/.test(fileNotice), JSON.stringify({ closes, fileNotice }));
+      await strip.locator(".thumb-remove").first().click();
+      await strip.locator(".thumb").first().waitFor({ state: "detached" });
 
       await card.locator(".answers .answer-split.closes .answer-draft").click();
       await sleep(300);

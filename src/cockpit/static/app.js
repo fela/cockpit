@@ -5773,9 +5773,12 @@ function taskDone(step, replyKey, pressed) {
 
 // A closing answer completes the task with its own words (CONTROL-31), unless words wait in the step's reply box,
 // such as an answer put there with its "+" and edited (NEXT-71): the closed card would take them with it unsent, so
-// the press says to send them first, with Task done + send where the card shows it.
+// the press says to send them first, with Task done + send where the card shows it. Files staged without words keep
+// the task open as Task done does.
 function pressClosingAnswer(step, text, pressed) {
-  if ((ui.drafts.get(`msg:step:${step.id}`) || "").trim()) {
+  const reply = `msg:step:${step.id}`;
+  if (!(ui.drafts.get(reply) || "").trim() && stagedFiles(reply).length) return taskDone(step, reply, pressed);
+  if ((ui.drafts.get(reply) || "").trim()) {
     const taskDoneShows = Boolean(pressed.closest(".answers").querySelector(".task-done"));
     toast(!step.target ? "Not done: clear the box first"
       : taskDoneShows ? "Not done: use Task done + send, or clear the box" : "Not done: send your message first, or clear the box", true);
@@ -13877,7 +13880,7 @@ function nextStepAction(key) {
   }
   // With Task done hidden beside a closing answer (CONTROL-31), E presses that answer.
   const closer = finishing && !(ui.drafts.get(reply) || "").trim() && closingAnswer(step);
-  if (closer) finishItem(step, "complete", closer.text, "", [], "", null, document.querySelector(`[data-step="${step.id}"] .answers :is(.answer-split, .button).closes:not(.task-done)`));
+  if (closer) pressClosingAnswer(step, closer.text, document.querySelector(`[data-step="${step.id}"] .answers :is(.answer-split, .button).closes:not(.task-done)`));
   else if (finishing) taskDone(step, reply, document.querySelector(`[data-step="${step.id}"] .task-done`));
   else if (key === "e") act(step, "done");
   else if (key === "x") act(step, "dismiss");
