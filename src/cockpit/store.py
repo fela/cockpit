@@ -7090,17 +7090,22 @@ def sweep_state(conn: sqlite3.Connection, sessions: list[Session], now: datetime
 
 def _chip_titles(groups: Iterable[list[dict[str, Any]]]) -> None:
     """Fill missing titles on older cards from local URL overrides without editing their review history."""
+    path = config.CONFIG_DIR / "link-titles.json"
     try:
-        titles = json.loads((config.CONFIG_DIR / "link-titles.json").read_text())
-    except (OSError, ValueError):
+        titles = json.loads(path.read_text())
+    except FileNotFoundError:
         return
-    if isinstance(titles, dict):
-        for steps in groups:
-            for step in steps:
-                for link in step["core_links"]:
-                    title = titles.get(link["url"])
-                    if not link.get("title") and isinstance(title, str):
-                        link["title"] = title
+    except (OSError, ValueError) as exc:
+        log.error("reading the link titles in %s failed: %r", path, exc)
+        return
+    if not isinstance(titles, dict) or not all(isinstance(title, str) for title in titles.values()):
+        log.error("%s is not an object of URLs to titles", path)
+        return
+    for steps in groups:
+        for step in steps:
+            for link in step["core_links"]:
+                if not link.get("title") and link["url"] in titles:
+                    link["title"] = titles[link["url"]]
 
 
 def page_state(

@@ -3375,3 +3375,16 @@ def test_local_titles_fill_only_missing_chip_titles(world: World, monkeypatch, t
              {"label": "B", "url": "https://example.test/b"}]
     step = put_step(world, core_links=links)["step"]
     assert shown_step(world, step["id"])["core_links"] == [links[0], links[1] | {"title": "Plan"}]
+
+
+@pytest.mark.parametrize("text", ["{not json", '["https://example.test/a"]', '{"https://example.test/a": 3}'])
+def test_an_unreadable_local_titles_file_is_logged(world: World, monkeypatch, tmp_path, caplog, text) -> None:
+    from cockpit import config
+
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
+    (tmp_path / "link-titles.json").write_text(text)
+    put_item(world)
+    links = [{"label": "A", "url": "https://example.test/a"}]
+    step = put_step(world, core_links=links)["step"]
+    assert shown_step(world, step["id"])["core_links"] == links
+    assert "link-titles.json" in caplog.text

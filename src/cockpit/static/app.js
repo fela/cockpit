@@ -4433,9 +4433,7 @@ function chipTip(link) {
   const slug = /^https:\/\/linear\.app\/[^/]+\/issue\/[^/]+\/([\w-]+)/.exec(link.url);
   const title = link.title || slug?.[1].replaceAll("-", " ");
   if (!title || title === link.label) return link.label;
-  // Keep each detail within motion.js's 120-character limit.
-  const lines = title.replace(/\s+/g, " ").match(/.{1,120}(?:\s|$)|.{120}/g);
-  return [link.label, ...lines.map((line) => line.trim())].join("\n");
+  return `${link.label}\n${clip(title.replace(/\s+/g, " ").trim(), 100)}`;
 }
 
 // A step's links on its card, under its text and above its answers: the links the step is about (its core links), a
@@ -7495,9 +7493,11 @@ function timerRuns(step) {
   return Boolean(step && step.timer && step.timer.started_at);
 }
 
-// The words of a step that the user reads. An agent's rewrite changes them; a check or a new score does not.
+// The words of a step that the user reads. An agent's rewrite changes them; a check, a new score or a link's hover
+// title does not.
 function stepWords(step) {
-  return JSON.stringify([step.ask_html, step.why, step.body_html, step.details, step.draft, step.answers, step.command, step.permission, step.closes, step.reply_hint, step.core_links]);
+  return JSON.stringify([step.ask_html, step.why, step.body_html, step.details, step.draft, step.answers, step.command, step.permission, step.closes, step.reply_hint,
+    step.core_links.map((link) => [link.label, link.url])]);
 }
 
 // The words of each step as the user last saw them. A step the user reads (placed, or Next up) keeps the
