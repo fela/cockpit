@@ -495,6 +495,14 @@ def test_codex_may_return_no_reset_details(tmp_path, monkeypatch, caplog, block)
     assert not caplog.records
 
 
+@pytest.mark.parametrize("credits", [{}, ""])
+def test_credits_of_the_wrong_shape_log_and_keep_the_last_reading(tmp_path, monkeypatch, caplog, credits):
+    monkeypatch.setattr(codex, "ask_limits", lambda home, command: {"result": {"rateLimitResetCredits": {"credits": credits}}})
+
+    assert codex.read_resets(tmp_path, "codex", NOW) is None
+    assert "unexpected shape" in caplog.text
+
+
 def test_codex_may_omit_reset_details(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(codex, "ask_limits", lambda home, command: {"result": {}})
 

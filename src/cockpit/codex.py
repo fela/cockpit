@@ -279,6 +279,8 @@ def parse_resets(block: dict[str, Any] | None, now: datetime) -> dict[str, Any] 
         # Codex may report the available count without providing credit detail rows.
         if credits is None:
             return None
+        if not isinstance(credits, list):
+            raise TypeError(f"credits is a {type(credits).__name__}")
         return {
             "read_at": now.isoformat(),
             "grants": [
