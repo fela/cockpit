@@ -3,8 +3,7 @@
 // on. On a Gemini permission card, Allow once and Deny show 1 and 2 as keycaps, and 2 sends Deny. On a step's card every
 // answer and Done is numbered in order, a digit whose key is below the screen's foot or under a covering box presses
 // nothing, a digit typed in the reply goes into the reply, and a digit pressed while the reply holds words or a staged
-// file presses nothing. A touch screen shows
-// no keycaps. Serves this checkout with serve_preview.py and adds the
+// file, or Give a secret holds a value, presses nothing. A touch screen shows no keycaps. Serves this checkout with serve_preview.py and adds the
 // Gemini request to each /api/state and /api/listed answer, so no agent runs; the answer is caught before the server.
 // Prints one line per check, saves number-keys-<case>.png in the work folder, and exits 1 when one failed.
 // Usage, from the checkout: node tests/browser/number_keys.cjs
@@ -204,6 +203,17 @@ async function main() {
       check(posts.length === 0 && staged.includes("Keys paused"), `${at}: with a file staged, 2 presses nothing (${JSON.stringify(staged)} ${JSON.stringify(posts)})`);
       await page.locator("#next .thumb-remove").first().click();
       await page.locator("#next .thumb-remove").first().waitFor({ state: "detached" });
+      // A secret typed into Give a secret is unsent, though it lives apart from the drafts.
+      await page.locator("#next details.step-menu > summary").first().click();
+      await page.locator("#next details.step-menu .menu-list button", { hasText: "Give a secret" }).click();
+      await page.locator("#next .secret-box .secret-value").fill("half a secret");
+      await page.locator("#next .ask, #next h1").first().click();
+      await page.keyboard.press("2");
+      await sleep(400);
+      const secret = await toastNow();
+      check(posts.length === 0 && secret.includes("Keys paused"), `${at}: with a secret typed, 2 presses nothing (${JSON.stringify(secret)} ${JSON.stringify(posts)})`);
+      await page.locator("#next .secret-box .secret-value").press("Escape");
+      await page.locator("#next .secret-box").waitFor({ state: "detached" });
       await page.locator("#next .ask, #next h1").first().click();
       const sent = page.waitForRequest((each) => each.method() === "POST" && (each.postData() || "").includes(ANSWERS[1]), { timeout: 10e3 })
         .then(() => true, () => false);

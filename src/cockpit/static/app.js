@@ -13837,7 +13837,7 @@ function numberKeysOn() {
 }
 
 function setNumberKeys(on) {
-  try { localStorage.setItem(NUMBER_KEYS_KEY, String(on)); } catch { toast("This browser keeps no settings: number keys stay off", true); }
+  try { localStorage.setItem(NUMBER_KEYS_KEY, String(on)); } catch { toast(`This browser keeps no settings: number keys stay ${numberKeysOn() ? "on" : "off"}`, true); }
   document.dispatchEvent(new Event("cockpit:number-keys"));
 }
 
@@ -13891,7 +13891,11 @@ function pressChoiceKey(digit) {
 function unsentOnCard(key) {
   const card = key.closest("#next > *");
   const keys = [...card.querySelectorAll("[data-key]")].map((field) => field.dataset.key);
-  if (key.closest("[data-step]") && ui.next) keys.push(`msg:step:${ui.next.id}`, `close:${ui.next.id}`);
+  const step = key.closest("[data-step]") && ui.next;
+  if (step) keys.push(`msg:step:${step.id}`, `close:${step.id}`);
+  // A secret or a sign-in address is kept in this page's memory only, apart from the drafts.
+  if (step && ((signinFields.get(`signin:${step.id}`) || "").trim()
+    || Object.values(secretFields.get(`secret:${step.id}`) || {}).some((part) => part.trim()))) return true;
   // A rule the user wrote or picked is unsent too, also once its editor is folded out of sight.
   const request = key.closest("[data-request]")?.dataset.request;
   if (request) keys.push(...[...ui.drafts.keys()].filter((draft) => draft.startsWith(`perm:req:${request}:`)));
