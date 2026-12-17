@@ -402,6 +402,25 @@ def test_a_score_only_update_on_a_handed_finish_step_still_rewrites_on_return(wo
     assert (shown["ask"], shown["answers"], shown["reply_hint"]) == ("Deployed", [], "")
 
 
+def test_a_link_title_only_update_on_a_handed_finish_step_still_rewrites_on_return(world: World) -> None:
+    """A link's title is a hover note, not the card's words: changing only it leaves the handed question to replace."""
+    _item(world)
+    finish = _write_finish(world)
+    link = {"label": "Preview", "url": "https://example.test/preview"}
+    deciding = {
+        "item_key": ITEM, "need": "complete", "ask": "Sharing built; deploy before the full tests?",
+        "answers": [{"text": "Deploy now", "closes": False}], "core_links": [link],
+    }
+    assert _agent(world).post("/api/steps", json=deciding, headers=world.agent()).status_code == 200
+    hand_off(world, finish, text="Deploy now")
+    retitled = {"item_key": ITEM, "need": "complete", "core_links": [link | {"title": "The sharing page preview"}]}
+    assert _agent(world).post("/api/steps", json=retitled, headers=world.agent("sweep")).status_code == 200
+    returned = _agent(world).post(f"/api/steps/{finish}/return", json={"note": "Deployed."}, headers=world.agent())
+    assert returned.status_code == 200, returned.text
+    shown = _step_state(world, finish)
+    assert (shown["ask"], shown["answers"]) == ("Deployed", [])
+
+
 def test_a_held_pre_hand_off_edit_on_a_finish_step_still_clears_stale_buttons_on_return(world: World) -> None:
     """A text edit held while the user's timer ran was submitted before hand-off; releasing it atomically on hand-off
     must not count as a post-hand-off rewrite or shift messages.step_version (NEXT-17 image round)."""

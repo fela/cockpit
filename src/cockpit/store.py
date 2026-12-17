@@ -1003,7 +1003,7 @@ def _version_snapshot(row: sqlite3.Row) -> tuple[Any, ...]:
         raw = row[field]
         if field in history.VERSION_JSON and isinstance(raw, str):
             try:
-                values.append(json.loads(raw))
+                values.append(history.card_text(field, json.loads(raw)))
                 continue
             except ValueError:
                 pass
@@ -2321,7 +2321,10 @@ def refuse_unexplained_rewrite(conn: sqlite3.Connection, fields: dict[str, Any],
         "SELECT * FROM steps WHERE item_id = ? AND need = ? AND status = 'open' AND withdrawn_at IS NULL",
         (fields["item_id"], fields["need"]),
     ).fetchone())
-    if existing is None or not any(name in fields and existing[name] != fields[name] for name in STEP_TEXT_FIELDS):
+    if existing is None or not any(
+        name in fields and history.card_text(name, existing[name]) != history.card_text(name, fields[name])
+        for name in STEP_TEXT_FIELDS
+    ):
         return
     presses = ", ".join("?" for _ in _USER_PRESSES)
     acted_at = conn.execute(
@@ -2632,7 +2635,10 @@ def upsert_step(conn: sqlite3.Connection, fields: dict[str, Any], actor: str) ->
             }
         sent = {name: value for name, value in fields.items() if name not in ("item_id", "need", "changed")}
         stamp = {"updated_at": now, "updated_by": actor}
-        changed = {name for name, value in sent.items() if existing is None or existing[name] != value}
+        changed = {
+            name for name, value in sent.items()
+            if existing is None or history.card_text(name, existing[name]) != history.card_text(name, value)
+        }
         # Rewriting a handed step's ask replaces its earlier question: drop stale buttons and reply_hint unless
         # the rewrite supplies new ones (SPEC NEXT-37). Leave move and action steps' answers intact.
         if (
