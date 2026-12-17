@@ -259,6 +259,7 @@ def serve(work: Path) -> None:
     config.SETUP_PATH = setup_copy
     config.setup.cache_clear()
     config.DB_PATH = work / "cockpit.db"
+    config.LINK_TITLES_PATH = work / "link-titles.json"
     config.CLAUDE_SETTINGS = work / "claude-settings.json"
     config.CLAUDE_RATE_LIMITS = work / "rate-limits.json"
     config.CLAUDE_SETTINGS.write_text(CLAUDE_SETTINGS_TEXT)

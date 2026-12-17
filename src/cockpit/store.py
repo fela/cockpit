@@ -7096,7 +7096,7 @@ def sweep_state(conn: sqlite3.Connection, sessions: list[Session], now: datetime
 
 def _chip_titles(groups: Iterable[list[dict[str, Any]]]) -> None:
     """Fill missing titles on older cards from local URL overrides without editing their review history."""
-    path = config.CONFIG_DIR / "link-titles.json"
+    path = config.LINK_TITLES_PATH
     try:
         titles = json.loads(path.read_text())
     except FileNotFoundError:

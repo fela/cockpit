@@ -3368,7 +3368,7 @@ def test_the_visitor_cookie_is_signed_and_expires() -> None:
 def test_local_titles_fill_only_missing_chip_titles(world: World, monkeypatch, tmp_path) -> None:
     from cockpit import config
 
-    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(config, "LINK_TITLES_PATH", tmp_path / "link-titles.json")
     (tmp_path / "link-titles.json").write_text('{"https://example.test/a":"Older", "https://example.test/b":"Plan"}')
     put_item(world)
     links = [{"label": "A", "url": "https://example.test/a", "title": "New"},
@@ -3381,7 +3381,7 @@ def test_local_titles_fill_only_missing_chip_titles(world: World, monkeypatch, t
 def test_an_unreadable_local_titles_file_is_logged(world: World, monkeypatch, tmp_path, caplog, text) -> None:
     from cockpit import config
 
-    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(config, "LINK_TITLES_PATH", tmp_path / "link-titles.json")
     (tmp_path / "link-titles.json").write_text(text)
     put_item(world)
     links = [{"label": "A", "url": "https://example.test/a"}]
