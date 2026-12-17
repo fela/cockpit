@@ -272,8 +272,10 @@ def lose_the_hub_key() -> None:
 
 @pytest.fixture(autouse=True)
 def database(monkeypatch, tmp_path: Path) -> None:
-    """Code that opens Cockpit's database by its configured path, such as `cockpit attach`, opens the test's own."""
+    """Code that opens Cockpit's database or link titles by their configured paths, such as `cockpit attach`, opens the
+    test's own."""
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "configured.db")
+    monkeypatch.setattr(config, "LINK_TITLES_PATH", tmp_path / "link-titles.json")
 
 
 @pytest.fixture(autouse=True)

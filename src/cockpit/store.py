@@ -1003,7 +1003,7 @@ def _version_snapshot(row: sqlite3.Row) -> tuple[Any, ...]:
         raw = row[field]
         if field in history.VERSION_JSON and isinstance(raw, str):
             try:
-                values.append(json.loads(raw))
+                values.append(history.card_text(field, json.loads(raw)))
                 continue
             except ValueError:
                 pass
@@ -2321,7 +2321,10 @@ def refuse_unexplained_rewrite(conn: sqlite3.Connection, fields: dict[str, Any],
         "SELECT * FROM steps WHERE item_id = ? AND need = ? AND status = 'open' AND withdrawn_at IS NULL",
         (fields["item_id"], fields["need"]),
     ).fetchone())
-    if existing is None or not any(name in fields and existing[name] != fields[name] for name in STEP_TEXT_FIELDS):
+    if existing is None or not any(
+        name in fields and history.card_text(name, existing[name]) != history.card_text(name, fields[name])
+        for name in STEP_TEXT_FIELDS
+    ):
         return
     presses = ", ".join("?" for _ in _USER_PRESSES)
     acted_at = conn.execute(
@@ -2632,7 +2635,10 @@ def upsert_step(conn: sqlite3.Connection, fields: dict[str, Any], actor: str) ->
             }
         sent = {name: value for name, value in fields.items() if name not in ("item_id", "need", "changed")}
         stamp = {"updated_at": now, "updated_by": actor}
-        changed = {name for name, value in sent.items() if existing is None or existing[name] != value}
+        changed = {
+            name for name, value in sent.items()
+            if existing is None or history.card_text(name, existing[name]) != history.card_text(name, value)
+        }
         # Rewriting a handed step's ask replaces its earlier question: drop stale buttons and reply_hint unless
         # the rewrite supplies new ones (SPEC NEXT-37). Leave move and action steps' answers intact.
         if (
@@ -7088,6 +7094,26 @@ def sweep_state(conn: sqlite3.Connection, sessions: list[Session], now: datetime
     }
 
 
+def _chip_titles(groups: Iterable[list[dict[str, Any]]]) -> None:
+    """Fill missing titles on older cards from local URL overrides without editing their review history."""
+    path = config.LINK_TITLES_PATH
+    try:
+        titles = json.loads(path.read_text())
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as exc:
+        log.error("reading the link titles in %s failed: %r", path, exc)
+        return
+    if not isinstance(titles, dict) or not all(isinstance(title, str) for title in titles.values()):
+        log.error("%s is not an object of URLs to titles", path)
+        return
+    for steps in groups:
+        for step in steps:
+            for link in step["core_links"]:
+                if not link.get("title") and link["url"] in titles:
+                    link["title"] = titles[link["url"]]
+
+
 def page_state(
     conn: sqlite3.Connection, me: str, sessions: list[Session], warnings: list[str], checkouts_dir: Path,
     opened: set[int],
@@ -7105,6 +7131,7 @@ def page_state(
     ordered = {
         group: [_rendered_step(step, revisions, verdicts, refs) for step in steps] for group, steps in _ranked_open(conn, shown, now).items()
     }
+    _chip_titles(ordered.values())
     rounds = _round_starts(conn, [step["id"] for steps in ordered.values() for step in steps])
     for steps in ordered.values():
         for step in steps:

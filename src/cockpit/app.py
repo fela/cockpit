@@ -387,6 +387,7 @@ class Link(Body):
 
 # One of the links a step is about, a chip above its answers; `store._check_core_links` checks the list.
 class CoreLink(Body):
+    title: Line = ""
     label: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=store.CORE_LINK_CHARS)]
     url: Url
 

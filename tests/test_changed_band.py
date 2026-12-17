@@ -85,6 +85,20 @@ def test_a_rewrite_without_a_note_is_refused_once_the_user_looked(world: World) 
     assert _changes(world, item["id"]) == [(card["id"], NOTE)]
 
 
+def test_a_new_link_title_alone_needs_no_note_and_shows_no_band(world: World) -> None:
+    item, card = _card(world)
+    link = {"label": "Draft", "url": "https://example.test/draft"}
+    assert _put_step(world, KEY, "review", "send the weekly reminder?", core_links=[link]).status_code == 200
+    _looked_at(world, card["id"])
+
+    titled = [link | {"title": "This week's draft"}]
+    retitled = _put_step(world, KEY, "review", "send the weekly reminder?", core_links=titled)
+
+    assert retitled.status_code == 200, retitled.text
+    assert retitled.json()["step"]["core_links"][0]["title"] == "This week's draft"
+    assert _changes(world, item["id"]) == []
+
+
 def test_a_rewrite_while_the_user_reads_waits_and_then_shows_the_band(world: World) -> None:
     item, card = _card(world)
     assert world.client.post(f"/api/steps/{card['id']}/timer/start", headers=world.user()).status_code == 200

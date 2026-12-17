@@ -708,7 +708,7 @@ BEHALF = "**[Claude Code]** _written and posted by Claude Code on Sam's behalf_"
 def test_a_step_names_at_most_three_core_links_and_keeps_them_until_sent_again(world: World) -> None:
     put_item(world)
     core = [{"label": "  Merge app#10 ", "url": "https://github.com/example-org/app/pull/10"},
-            {"label": "The plan", "url": "https://example.test/plan"}]
+            {"label": "The plan", "url": "https://example.test/plan", "title": "Full plan title"}]
     step = put_step(world, core_links=core)["step"]
     stored = [{"label": "Merge app#10", "url": "https://github.com/example-org/app/pull/10"}, core[1]]
     assert step["core_links"] == stored
@@ -3363,3 +3363,28 @@ def test_the_visitor_cookie_is_signed_and_expires() -> None:
     assert auth.visitor_cookie_email(f"{encoded}.{int(expires) + 1}.{signature}", key, 1_999_999_999) is None
     for junk in (None, "", "x", "a.b.c"):
         assert auth.visitor_cookie_email(junk, key, 1_999_999_999) is None
+
+
+def test_local_titles_fill_only_missing_chip_titles(world: World, monkeypatch, tmp_path) -> None:
+    from cockpit import config
+
+    monkeypatch.setattr(config, "LINK_TITLES_PATH", tmp_path / "link-titles.json")
+    (tmp_path / "link-titles.json").write_text('{"https://example.test/a":"Older", "https://example.test/b":"Plan"}')
+    put_item(world)
+    links = [{"label": "A", "url": "https://example.test/a", "title": "New"},
+             {"label": "B", "url": "https://example.test/b"}]
+    step = put_step(world, core_links=links)["step"]
+    assert shown_step(world, step["id"])["core_links"] == [links[0], links[1] | {"title": "Plan"}]
+
+
+@pytest.mark.parametrize("text", ["{not json", '["https://example.test/a"]', '{"https://example.test/a": 3}'])
+def test_an_unreadable_local_titles_file_is_logged(world: World, monkeypatch, tmp_path, caplog, text) -> None:
+    from cockpit import config
+
+    monkeypatch.setattr(config, "LINK_TITLES_PATH", tmp_path / "link-titles.json")
+    (tmp_path / "link-titles.json").write_text(text)
+    put_item(world)
+    links = [{"label": "A", "url": "https://example.test/a"}]
+    step = put_step(world, core_links=links)["step"]
+    assert shown_step(world, step["id"])["core_links"] == links
+    assert "link-titles.json" in caplog.text

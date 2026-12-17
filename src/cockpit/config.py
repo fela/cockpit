@@ -80,6 +80,8 @@ SECRETS_DIR = CONFIG_DIR / "secrets"
 SECRET_KEY_PATH = DATA_DIR / "secret-key"
 # Connector sign-ins waiting for the address the user pastes on the card (connector_signin.py), a file each.
 SIGNINS_DIR = CONFIG_DIR / "signins"
+# Titles for card links that carry none, by URL, which the user may keep (store._chip_titles).
+LINK_TITLES_PATH = CONFIG_DIR / "link-titles.json"
 LISTEN_HOST = "127.0.0.1"
 # The port the server listens on unless the setup file's `port` names another, as a second instance's must.
 DEFAULT_PORT = 8790

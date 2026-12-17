@@ -59,6 +59,7 @@ def serve(work: Path) -> None:
                                      state=work / "accounts" / "claude.json", default=True),)
     config.CODEX_HOMES = (work / "codex",)
     config.DB_PATH = work / "configured.db"
+    config.LINK_TITLES_PATH = work / "link-titles.json"
     sessions.PROJECTS_DIR = work / "projects"
     (work / "spec-template").mkdir()
     make_spec_template(work / "spec-template")

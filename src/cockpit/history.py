@@ -128,6 +128,14 @@ def _parse(stamp: str) -> datetime:
     return datetime.fromisoformat(stamp[:19]).replace(tzinfo=UTC)
 
 
+def card_text(name: str, value: Any) -> Any:
+    """A step field as the card's words compare: a link's title is a hover note, so changing it alone rewrites
+    nothing."""
+    if name == "core_links" and value:
+        return [(link["label"], link["url"]) for link in value]
+    return value
+
+
 def record_version(conn: sqlite3.Connection, step_id: int, actor: str, at: str) -> None:
     """Keep the step's text as a new version when it differs from the last one: a put that changes only the
     score or the reasons adds none."""
@@ -136,7 +144,7 @@ def record_version(conn: sqlite3.Connection, step_id: int, actor: str, at: str) 
     last = db.row(
         conn.execute("SELECT * FROM step_versions WHERE step_id = ? ORDER BY id DESC LIMIT 1", (step_id,)).fetchone()
     )
-    if last is not None and all(last[name] == step[name] for name in VERSION_FIELDS):
+    if last is not None and all(card_text(name, last[name]) == card_text(name, step[name]) for name in VERSION_FIELDS):
         return
     values = [json.dumps(step[name]) if name in VERSION_JSON else step[name] for name in VERSION_FIELDS]
     conn.execute(
