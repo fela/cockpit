@@ -258,8 +258,8 @@ def read_resets(home: Path, command: str, now: datetime) -> dict[str, Any] | Non
 
 def _resets_of(answer: dict[str, Any], home: Path, now: datetime) -> dict[str, Any] | None:
     try:
-        return parse_resets(answer["result"]["rateLimitResetCredits"], now)
-    except (KeyError, TypeError):
+        return parse_resets(answer["result"].get("rateLimitResetCredits"), now)
+    except (KeyError, TypeError, AttributeError):
         # The error's code only: its message quotes the server's reply, which may echo a credential.
         log.error("Codex gave %s no banked resets: error %s", home.name, (answer.get("error") or {}).get("code"))
         return None
