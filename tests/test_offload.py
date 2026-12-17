@@ -270,6 +270,22 @@ def test_a_run_outside_a_sandbox_keeps_its_connection_in_a_folder_only_it_can_wr
     assert list((tmp_path / "sockets").iterdir()) == []
 
 
+def test_the_shared_connection_names_no_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # Cockpit stops what a finished session left running by the session id in its environment (leftovers.py).
+    monkeypatch.setattr(offload, "CONTROL_DIR", tmp_path / "locks")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "11111111-1111-4111-8111-111111111111")
+    calls: list[dict] = []
+
+    def run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        calls.append({"args": args, **kwargs})
+        return subprocess.CompletedProcess(args, 255 if "check" in args else 0)
+
+    monkeypatch.setattr(offload.subprocess, "run", run)
+    offload._connect("box")
+    [_, opened] = calls
+    assert "ControlMaster=yes" in opened["args"] and "CLAUDE_CODE_SESSION_ID" not in opened["env"]
+
+
 @pytest.mark.parametrize("made_before", [True, False])
 def test_a_run_refused_its_connection_folder_keeps_the_connection_in_the_lock_folder(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, made_before: bool

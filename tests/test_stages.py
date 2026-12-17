@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import subprocess
 
+import pytest
+
 from cockpit import stages, wakes
 
 REPO = "example-org/app"
@@ -81,3 +83,20 @@ def test_only_repositories_with_all_three_stage_branches_count(monkeypatch) -> N
     assert stages.ask_merge(f"{REPO}#10") == stages.Merge("dev", "", "2026-01-15T10:00:00Z", ())
     replies.append(answer(True, {"oid": "aaaa111"}))
     assert stages.ask_merge(f"{REPO}#10") == stages.Merge("dev", "aaaa111", "2026-01-15T10:00:00Z", ())
+
+
+def test_a_branch_holds_a_commit_the_compare_finds_behind_or_identical_and_a_failed_ask_says_why(monkeypatch) -> None:
+    # GitHub compares branch...commit: "behind" means the commit is already in the branch.
+    statuses = {"staging": "behind", "prod": "identical", "dev": "ahead", "main": "diverged"}
+
+    def gh(args: list[str]) -> subprocess.CompletedProcess[str]:
+        branch, commit = args[1].removeprefix(f"repos/{REPO}/compare/").split("...")
+        if branch == "gone":
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="gh: Not Found\n (HTTP 404)\n")
+        return subprocess.CompletedProcess(args, 0, stdout=statuses[branch] + "\n" if commit == "aaaa111" else "", stderr="")
+
+    monkeypatch.setattr(stages, "_gh", gh)
+    held = {branch: stages.ask_holds(REPO, branch, "aaaa111") for branch in statuses}
+    assert held == {"staging": True, "prod": True, "dev": False, "main": False}
+    with pytest.raises(stages.GitHubError, match=r"^gh: Not Found \(HTTP 404\)$"):
+        stages.ask_holds(REPO, "gone", "aaaa111")

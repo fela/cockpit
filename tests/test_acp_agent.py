@@ -1283,6 +1283,25 @@ def test_rg_that_leaves_credentials_out_is_safe(command: str, tmp_path: Path) ->
     assert safe_shell.safe(command, _folder_with_env(tmp_path), str(tmp_path / "home"))
 
 
+@pytest.mark.parametrize(("args", "listing"), [
+    (["-c", "foo", "src"], ["foo", "src"]),
+    (["--json", "foo", "--files-with-matches"], ["foo"]),
+    (["-lq.", "x"], ["-.", "x"]),
+    (["-cA", "3", "foo"], ["-A", "3", "foo"]),
+    (["-nA3", "foo"], ["-nA3", "foo"]),
+    (["-e", "-c", "src"], ["-e", "-c", "src"]),
+    (["--", "-c"], ["--", "-c"]),
+    (["--glob", "--count", "--glob", "*", "SECRET"], None),
+    (["--iglob", "-c", "--iglob", "*", "SECRET"], None),
+    (["--hidden", "--path-separator", "x", "SECRET"], None),
+])
+def test_the_rg_file_listing_drops_only_the_options_that_change_what_rg_prints(
+    args: list[str], listing: list[str] | None
+) -> None:
+    # Runs without rg installed, unlike the tests above: the listing decides which files the safety check sees.
+    assert safe_shell._rg_listing_args(args) == listing
+
+
 @needs_rg
 def test_rg_asks_when_an_ignore_file_names_a_credential_back_in(tmp_path: Path) -> None:
     home = str(tmp_path / "home")
@@ -1734,6 +1753,82 @@ def test_a_stop_whose_interrupt_fails_keeps_the_session_for_another_stop(gemini:
     with pytest.raises(acp_agent.AcpError):
         gemini.stop(sid)
     assert sid in gemini._loaded and sid not in gemini._stopping
+
+
+def test_a_waited_message_on_a_turn_antigravity_will_not_cancel_goes_to_a_fresh_process_once_it_is_quiet(
+        gemini: AcpAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(acp_agent, "CANCEL_SECONDS", 0.5)
+    sid = start(gemini, tmp_path, "[[STUCK]]", "default")
+    stuck = gemini._loaded[sid]
+    with pytest.raises(acp_agent.StillWorking, match="sent updates in the last 5 minutes"):
+        gemini.send(sid, "hello", restart=True)
+    assert stuck.alive() and gemini.lookup(sid).detail.startswith("Gemini ignored the cancel")
+    stuck.last_update -= acp_agent.STUCK_QUIET_SECONDS
+    gemini.send(sid, "hello", restart=True)
+    assert not stuck.alive()
+    wait_until(lambda: idle(gemini, sid))
+    assert gemini.lookup(sid).state == "done" and gemini._loaded[sid] is not stuck
+    assert len([each for each in received(tmp_path) if "args" in each]) == 2
+    assert [each["method"] for each in received(tmp_path) if each.get("method") == "session/load"] == ["session/load"]
+
+
+def test_a_waited_message_waits_while_any_antigravity_session_on_the_process_runs_a_command(
+        gemini: AcpAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(acp_agent, "CANCEL_SECONDS", 0.5)
+    building = start(gemini, tmp_path, "[[STUCK RUNNING]]", "default")
+    wait_until(lambda: gemini._calls)
+    sid = start(gemini, tmp_path, "[[STUCK]]", "default")
+    stuck = gemini._loaded[sid]
+    assert gemini._loaded[building] is stuck
+    stuck.last_update -= acp_agent.STUCK_QUIET_SECONDS
+    with pytest.raises(acp_agent.StillWorking, match="while a command runs"):
+        gemini.send(sid, "hello", restart=True)
+    assert stuck.alive() and not idle(gemini, sid) and not idle(gemini, building)
+    assert gemini.lookup(sid).detail == "Gemini ignored the cancel while a command runs; your message waits for it"
+
+
+def test_a_file_read_hung_for_5_minutes_holds_no_antigravity_restart(
+        gemini: AcpAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(acp_agent, "CANCEL_SECONDS", 0.5)
+    reading = start(gemini, tmp_path, "[[STUCK READING]]", "default")
+    wait_until(lambda: gemini._calls)
+    sid = start(gemini, tmp_path, "[[STUCK]]", "default")
+    stuck = gemini._loaded[sid]
+    assert gemini._loaded[reading] is stuck
+    stuck.last_update -= acp_agent.STUCK_QUIET_SECONDS
+    gemini.send(sid, "hello", restart=True)
+    assert not stuck.alive()
+
+
+def test_a_command_an_ended_turn_left_marked_running_holds_no_antigravity_restart(
+        gemini: AcpAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(acp_agent, "CANCEL_SECONDS", 0.5)
+    sid = start(gemini, tmp_path, "[[LEFT RUNNING]]", "default")
+    wait_until(lambda: idle(gemini, sid))
+    assert gemini._calls
+    gemini.send(sid, "[[STUCK]]", restart=False)
+    stuck = gemini._loaded[sid]
+    stuck.last_update -= acp_agent.STUCK_QUIET_SECONDS
+    gemini.send(sid, "hello", restart=True)
+    assert not stuck.alive()
+
+
+def test_a_waited_message_on_a_turn_grok_will_not_cancel_is_still_refused(db_path: Path, tmp_path: Path,
+                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(acp_agent, "CANCEL_SECONDS", 0.5)
+    monkeypatch.setenv("FAKE_ACP_ARGS", str(tmp_path / "args.jsonl"))
+    put_agents_on_path(tmp_path / "bin", monkeypatch)
+    grok = AcpAgent(db_path, "grok")
+    try:
+        sid = start(grok, tmp_path, "[[STUCK]]", "default")
+        with pytest.raises(AcpError, match="has not confirmed the cancelled turn ended"):
+            grok.send(sid, "hello", restart=True)
+        assert grok._loaded[sid].alive() and not idle(grok, sid)
+        grok._loaded[sid].close()
+        wait_until(lambda: idle(grok, sid))
+    finally:
+        for connection in grok._connections.values():
+            connection.close()
 
 
 def test_a_late_reply_ends_when_its_cancel_cannot_be_sent(gemini: AcpAgent, tmp_path: Path) -> None:

@@ -4,7 +4,8 @@ lets one. Change requests go to the fixture's Alpha task, whose session is a fak
 stand-in for Claude: "in N minutes" after 2 seconds, other words name no time.
 
 With "more" after the work folder, the cards are instead twelve new Spanish cards, one new card a day, for the question
-asked once the day's new cards are done (flashcards_more.cjs).
+asked once the day's new cards are done (flashcards_more.cjs). With "long", the three cards come after a card whose back is
+long enough to scroll the page (flashcard_long_top.cjs).
 
 It stops within a second of the test that started it ending (parent_watch.py).
 """
@@ -49,6 +50,16 @@ CARDS = {
 }
 
 
+LONG = {
+    "amendment-steps": ("2026-11-01T09:00:00Z", "", "us::constitution::amendments", (
+        "Why is the Constitution hard to amend?",
+        "\n\n".join(f"Point {n}: an amendment needs two thirds of both houses of Congress to propose it, and three "
+                     "quarters of the states to ratify it." for n in range(1, 13)),
+        "",
+    )),
+}
+
+
 SPANISH = {f"es-{at:02}": (f"2026-12-01T09:{at:02}:00Z", "", "spanish::verbs",
                            (f"Vamos a las **{at + 1}**.", f"We go at {at + 1}.", ""))
            for at in range(12)}
@@ -79,13 +90,17 @@ def fake_snooze_read(text: str, zone, now: datetime, events: list) -> datetime:
     raise snooze_words.Unread("no such event in the calendar")
 
 
-def main(work: Path, more: bool) -> None:
+def main(work: Path, cards: list[str]) -> None:
     repo = work / "cards-repo"
-    if more:
+    if cards == ["more"]:
         make_repo(repo, "spanish", SPANISH)
         flashcards.NEW_PER_DAY = 1
-    else:
+    elif cards == ["long"]:
+        make_repo(repo, "us-history", {**LONG, **CARDS})
+    elif cards == []:
         make_repo(repo, "us-history", CARDS)
+    else:
+        raise SystemExit(f"serve_flashcards.py: unknown cards {cards}")
     read = config.read_setup(config.SETUP_PATH, parts.setup_tables())
     chosen = config.FlashcardsSetup(cards=repo, unlimited_decks=frozenset({"us-history"}), change_item="note:keyboard-0")
     config.setup = functools.cache(lambda: dataclasses.replace(read, flashcards=chosen))
@@ -95,4 +110,4 @@ def main(work: Path, more: bool) -> None:
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve(), sys.argv[2:] == ["more"])
+    main(Path(sys.argv[1]).resolve(), sys.argv[2:])

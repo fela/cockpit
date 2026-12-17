@@ -14,14 +14,18 @@ change_item = "todo-12"
 
 All three keys are required:
 
-- `cards` is the folder holding the cards, an absolute path or one starting with `~/`. It must be a git checkout,
-  where Cockpit commits on `main` (below), and it must exist when Cockpit starts: with the table present and the folder missing, Cockpit
-  stops at start and names the folder.
+- `cards` is the folder holding the cards, an absolute path or one starting with `~/`. It must be the top folder
+  of a git checkout, where Cockpit commits on `main` (below), and it must exist when Cockpit starts: with the table
+  present and the folder missing or outside a checkout's top, Cockpit stops at start and names the folder.
 - `unlimited_decks` lists the decks whose new cards come without the daily limit of 100 new cards. Use `[]` to give
   every deck the limit.
 - `change_item` is the key of the item that takes "Ask for a change" comments. Each comment arrives on that item as a
-  message naming the card's id, file, version and rating, and reopens the item, so the agent working on it can edit
-  the card. With no item of that key, a rating that carries a comment is refused.
+  message naming the card's id, file, version and rating, or "not rated" for a comment sent with Send, and reopens
+  the item, so the agent working on it can edit the card. With no item of that key, a comment is refused, with or
+  without a rating. A card sent with Send stays out of reviews, listed in Waiting as Editing, until an edit changes
+  its fronts, backs, explanation or tags. Once its text changes, the card becomes available immediately. Short-term
+  cards (those mid-session) come first, followed by edited cards in the order their changes were requested, then
+  ordinary due cards. A card explicitly brought back keeps first place.
 
 To turn flashcards off, remove the table and restart Cockpit; the database keeps their history for when the table
 comes back. Builds from before flashcards were optional refuse a `[flashcards]` table, so remove it before going back
@@ -37,7 +41,10 @@ keeps its history. The schedule is FSRS (the ts-fsrs scheduler) and every review
 ## Card files
 
 Each card is one Markdown file at `cards/<deck>/<id>.md` inside the cards folder. Cockpit reads every such file again
-once it changes; a file it cannot read is left out of reviews, and the log names the file and why.
+once it changes; a file it cannot read is left out of reviews, and the log names the file and why. A card id must be
+unique across all decks: when two or more files use the same id, every one of them is left out of reviews, ratings
+for that id are refused, and the log names the id and each file once. Rename or remove the extra copies and the card
+comes back with its stored history.
 
 ```markdown
 ---
@@ -78,17 +85,17 @@ keys and ignores any others, so a file may carry more, such as a source or relat
 
 | Key | Meaning |
 | --- | --- |
-| `id` | Required. Lowercase letters, digits and dashes, starting with a letter or digit, at most 120 characters, equal to the file name. Reviews hang on it, so it stays fixed. |
+| `id` | Required. Lowercase letters, digits and dashes, starting with a letter or digit, at most 120 characters, equal to the file name and unique across all decks. Reviews hang on it, so it stays fixed. |
 | `deck` | Required. The name of the folder the file is in. Decks show by name: `us-history` shows as US history. |
 | `type` | Required. `basic`, a question and its answer; Cockpit refuses other types. |
 | `status` | Required. `draft` while the card is being written (not shown anywhere), `active` once it joins reviews, `suspended` when paused, `dropped` when turned down. Only `active` cards are scheduled. |
 | `created` | Required. When the card was first written, as an ISO time with a time zone. New cards show oldest first. |
-| `confirmed` | Required, may be empty. When the user checked the card and said it is good, as an ISO time with a time zone. An `active` card with an empty `confirmed` is new: it is marked as new and offers Looks good. |
+| `confirmed` | Required, may be empty. When the user checked the card and said it is good, as an ISO time with a time zone. An `active` card with an empty `confirmed` is new: it is marked as new, and rating it without a change request confirms it. |
 | `tags` | Optional. A list in brackets of hierarchical tags such as `history::rome::calendar`. Snoozing a tag, or setting it to show less often, covers the tags below it. A card takes its turns in Next up with its first tag that does not start with `needs::`; `needs::` tags say what a review needs, and Snooze a tag leaves them out. |
 
-Cockpit writes to the files itself for a few presses: Looks good fills `confirmed`, and Drop, Pause, Resume and Bring
-back set `status`. Each rewrites that one line and commits only that file on `main`. A press is refused while the
-checkout is on another branch or the card's file has changes not yet committed.
+Cockpit writes to the files itself for a few presses: rating a new card without a change request fills `confirmed`,
+and Drop, Pause, Resume and Bring back set `status`. Each rewrites that one line and commits only that file on `main`.
+A press is refused while the checkout is on another branch or the card's file has changes not yet committed.
 
 ### Sections
 

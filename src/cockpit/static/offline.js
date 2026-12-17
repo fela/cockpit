@@ -14,6 +14,8 @@ window.CockpitOffline = (() => {
   // A browser can leave the open of this storage unanswered for a whole visit, with no success and no error.
   // The registered part's reads and edits wait for the start-up, so one still unanswered after this long has failed.
   const STORAGE_START_MS = 10000;
+  // A deletion queued behind an open the browser never answers never finishes; Sign out goes on without it.
+  const STORAGE_DELETE_MS = 3000;
   const reads = new Map(), writes = new Map(), inflight = new Map();
   const stale = new Set();
   const readGenerations = new Map(), mutations = new Map();
@@ -21,7 +23,7 @@ window.CockpitOffline = (() => {
   const channel = "BroadcastChannel" in window ? new BroadcastChannel("cockpit-offline") : null;
   // A page served without a sign-in, such as the demo, has no device copy and no sign-in to run out.
   const expired = () => Boolean(user) && until * 1000 <= Date.now();
-  let database = null, adapter = null, stopped = !/^[a-f0-9]{64}$/.test(user) || until * 1000 <= Date.now(), replaying = false, failure = null, sendFailure = null, shellReady = false;
+  let database = null, adapter = null, stopped = !/^[a-f0-9]{64}$/.test(user) || until * 1000 <= Date.now(), replaying = false, failure = null, sendFailure = null, shellReady = false, forgetting = false;
   // True while the warning shown is a failed read of another tab's saves, which a read that works then clears.
   let failureIsRead = false;
   let serial = Promise.resolve();
@@ -524,7 +526,9 @@ window.CockpitOffline = (() => {
     materialized = null;
   }
   async function forget(broadcast = true) {
-    if (stopped && !database && !reads.size && !writes.size) { announceCleared(); return; }
+    // A storage that failed to start holds nothing in this page, but this sign-in's copy may still be on the device.
+    if (forgetting || (stopped && !database && !reads.size && !writes.size && localStorage.getItem(OWNER) !== scope)) { announceCleared(); return; }
+    forgetting = true;
     stopped = true; reads.clear(); writes.clear(); inflight.clear(); stale.clear(); shellReady = false;
     wakeShellRetry?.();
     replayAbort?.abort();
@@ -532,7 +536,13 @@ window.CockpitOffline = (() => {
     announceCleared();
     if (database) { database.close(); database = null; }
     try {
-      if (user) await removeDatabase(PREFIX + scope);
+      if (user) {
+        let deadline;
+        const late = new Promise((resolve, reject) => {
+          deadline = setTimeout(() => reject(new Error(`The browser did not delete this device's storage within ${STORAGE_DELETE_MS / 1000} seconds`)), STORAGE_DELETE_MS);
+        });
+        try { await Promise.race([removeDatabase(PREFIX + scope), late]); } finally { clearTimeout(deadline); }
+      }
       if ("serviceWorker" in navigator && navigator.serviceWorker.controller) await workerMessage({ cockpitOffline: "forget", scope });
       if (localStorage.getItem(OWNER) === scope) localStorage.removeItem(OWNER);
     } catch (error) { problem(error); }

@@ -35,8 +35,10 @@ from cockpit import (
     delivery,
     error_stops,
     explain,
+    gc_pauses,
     github,
     history,
+    leftovers,
     limits,
     logins,
     moves,
@@ -78,6 +80,7 @@ REQUEST_LIMIT = 128
 # After the wait for deliveries (delivery.DRAIN_SECONDS), how long uvicorn waits for requests still open before it
 # cuts them off, such as one whose delivery started late in that wait. Both fit in systemd's 90 s stop timeout.
 STOP_GRACE_SECONDS = 5
+FREEZE_POLL_SECONDS = 5
 
 
 def backup_once() -> None:
@@ -296,7 +299,8 @@ def wake_sweeper_forever(
     messages of the user's that waited for a session's turn to end (delivery.waiting_due) and the hand-offs
     whose wait for Take back reached its limit (delivery.take_back_due); stop the sessions
     the user archived once their turn on Cockpit's message is over (delivery.archives_due); take the finished
-    sessions whose items are all closed off `claude agents` (removals.due); fill free places in
+    sessions whose items are all closed off `claude agents` (removals.due), and stop the programs they left running
+    (leftovers.due); fill free places in
     the user's queue; then stop sweeps when the user has been away long enough (with a last check),
     else wake the sweeper if it is due, else have it check the top of the queue if that is due.
 
@@ -387,13 +391,25 @@ def wake_sweeper_forever(
                     to_move = moves.waits_due(listed, config.DB_PATH)
                     busy = removals.busy(config.ACCOUNTS, listed)
                     to_remove = removals.due(conn, listed, removals.pinned(config.ACCOUNTS), busy)
+                    if sys.platform == "linux":
+                        try:
+                            to_end = leftovers.due(conn, listed, Path("/proc"))
+                            # Started now rather than with the other work below, which shortens the time in
+                            # which an item reopened during this poll can still lose its preview.
+                            if to_end:
+                                threading.Thread(
+                                    target=leftovers.stop, args=(to_end, Path("/proc")), daemon=True
+                                ).start()
+                        except Exception as exc:
+                            if not cut_short("finding programs finished sessions left running", exc):
+                                log.exception("finding programs finished sessions left running failed")
                 else:
                     to_send += delivery.waiting_due_off_claude(conn, listed, datetime.now(UTC))
                 idle_after = idle_stop_after(Path("/proc/meminfo"))
                 to_stop = delivery.stops_due(conn, sure, datetime.now(UTC), idle_after)
                 if to_stop and idle_after < delivery.IDLE_STOP_AFTER:
-                    log.warning("the host is low on memory: stopping %d idle sessions after %d minutes",
-                                len(to_stop), idle_after.total_seconds() // 60)
+                    log.warning("the host is low on memory: %d idle sessions are due to stop, after %d minutes idle"
+                                " or the limit for background work", len(to_stop), idle_after.total_seconds() // 60)
                 to_send += delivery.take_back_due(conn, datetime.now(UTC))
                 # The user's pause applies agents' held changes itself; this covers a hand-off by Run or Allow.
                 store.release_held(conn)
@@ -802,8 +818,18 @@ def explain_ask(session_cache: codex_agent.ProviderSessions, text: str) -> dict[
     return explain.ask_accounts(chosen, text)
 
 
+def freeze_usage_when_counted(spend_index: spend.SpendIndex, codex_index: codex.CodexIndex) -> None:
+    """Once both usage counts are first ready, leave their objects, the bulk of the server's, out of later garbage
+    collections. A count that never gets ready leaves the collections as they were, which the slow state build lines
+    show."""
+    while spend_index.ready_at is None or codex_index.ready_at is None:
+        time.sleep(FREEZE_POLL_SECONDS)
+    gc_pauses.freeze("the first count of Claude and Codex use")
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    gc_pauses.watch()
     started_at = db.now_iso()
     setup = config.setup()
     # Before anything starts a process, so every session and run it starts belongs to this instance (SPEC SCOPE-7).
@@ -911,6 +937,9 @@ def main() -> None:
         daemon=True,
     ).start()
     threading.Thread(target=check_codex_forever, args=(codex_index, setup.codex_command), name="codex-accounts", daemon=True).start()
+    threading.Thread(
+        target=freeze_usage_when_counted, args=(spend_index, codex_index), name="freeze-usage", daemon=True
+    ).start()
     threading.Thread(target=check_tools_forever, name="tool-versions", daemon=True).start()
     threading.Thread(
         target=flush_requests_forever, args=(app.state.requests,), name="request-counts", daemon=True

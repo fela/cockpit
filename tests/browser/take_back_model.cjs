@@ -69,14 +69,22 @@ async function main() {
         await page.waitForFunction((id) => ui.state?.items.some((row) => row.id === id), item.id);
         await page.evaluate((id) => selectItem(id), item.id);
         const draftKey = `msg:item:${item.id}`;
-        const composer = page.locator(`.composer:has(textarea[data-key="${draftKey}"])`);
-        const summary = (field) => composer.locator(`details[data-turn-pick="${field}"] > summary`);
+        const composer = page.locator(`main .composer:has(textarea[data-key="${draftKey}"])`);
+        const trigger = composer.locator('[data-turn-pick="model"]');
+        const dialog = page.locator("dialog.model-picker[open]");
         const words = `Use cedar for the shed floor (${width})`;
         await composer.locator("textarea").fill(words);
-        const model = await summary("model").getAttribute("aria-label");
-        assert.equal(model, "Model: claude-opus-4-8", "the box names the session's model before the reply");
-        await summary("effort").click();
-        await composer.locator('details[data-turn-pick="effort"]').getByRole("menuitemradio", { name: "High", exact: true }).click();
+        assert.equal(await trigger.getAttribute("aria-label"), "Model: claude-opus-4-8, medium effort", "the box names the session's model before the reply");
+        // The session's model stays a choice in the picker, so the reply can change only its effort.
+        await trigger.click();
+        await dialog.locator('[data-tab="claude"]').click();
+        const row = dialog.locator(".model-row.picked");
+        assert.equal(await row.locator(".model-name").textContent(), "claude-opus-4-8");
+        // On a phone the first tap on a row shows its efforts, and the second picks one.
+        if (width < 600) await row.locator(".model-name").click();
+        else await row.hover();
+        await row.locator('[data-effort="high"]').click();
+        await dialog.waitFor({ state: "detached" });
         await composer.getByRole("button", { name: "Send", exact: true }).click();
         for (const end = Date.now() + 10e3; !sent && Date.now() < end;) await sleep(25);
         const { item_id, session_id, provider, ...options } = sent.target;
@@ -89,8 +97,7 @@ async function main() {
         }, { key: draftKey, text: words, to: { session_id, new_cwd: null, provider, options } });
         await page.evaluate((id) => selectItem(id), item.id);
         assert.equal(await composer.locator("textarea").inputValue(), words, "Take back puts the words back");
-        assert.equal(await summary("model").getAttribute("aria-label"), model, "after Take back the box still names the session's model");
-        assert.equal(await summary("effort").getAttribute("aria-label"), "Effort: High", "and the effort the reply chose");
+        assert.equal(await trigger.getAttribute("aria-label"), "Model: claude-opus-4-8, high effort", "after Take back the box still names the session's model, with the effort the reply chose");
         await page.screenshot({ path: path.join(shots, `take-back-model-${width}.png`) });
         assert.deepEqual(errors, [], "page logs no uncaught errors");
         console.log(`PASS ${width}px: Take back of an effort-only reply keeps the session's model in the box`);

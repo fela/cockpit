@@ -201,7 +201,7 @@ async function main() {
       const reply = card.locator(".composer textarea").first();
       if (beside) {
         const quoted = await waitFor(() => reply.inputValue().catch(() => ""), (text) => text.includes("> "));
-        check(`${at}: beside the card, Comment quotes the words into the card's reply box`, /^> On the page “.+” \(page \d+\):\n> \S/.test(quoted), JSON.stringify(quoted));
+        check(`${at}: beside the card, Comment quotes the words into the card's reply box`, /^> On the page “.+” \(page \d+\), under “Pick a launch plan”:\n> \S/.test(quoted), JSON.stringify(quoted));
         await page.keyboard.type("Say when April starts");
       } else {
         await layer.locator(".pc-draft textarea").fill("Say when April starts");

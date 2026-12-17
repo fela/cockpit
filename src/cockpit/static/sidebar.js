@@ -49,21 +49,15 @@ function buildRail() {
   paused.id = "sweeps-paused";
   paused.setAttribute("role", "status");
   paused.hidden = true;
-  const rail = document.createElement("aside");
-  rail.className = "rail";
-  rail.setAttribute("aria-label", "Menu, priorities and your items");
-  rail.append(
-    div("rail-top", brand, div("rail-actions", byId("reload"), feedback, offlineNoteKey(), add)),
-    byId("goals"),
-    div("rail-search", document.querySelector(".command-trigger")),
-    byId("pinned"), byId("sidebar"),
-    div("rail-foot", paused, div("rail-line", byId("usage"), div("rail-keys", byId("live"), byId("unsent")))));
-  document.querySelector("main.layout").prepend(rail);
+  // The rail and its list stand in the page's markup, so the list's placeholder shows in its place from the first
+  // frame (SPEC UI-48); the parts the header holds move in around it.
+  const rail = document.querySelector(".layout > .rail");
+  rail.querySelector(".rail-top").append(brand, div("rail-actions", byId("reload"), feedback, offlineNoteKey(), add));
+  rail.querySelector(".rail-search").append(document.querySelector(".command-trigger"));
+  const foot = div("rail-foot", paused, div("rail-line", byId("usage"), div("rail-keys", byId("live"), byId("unsent"))));
+  rail.append(foot);
   // The notices above the foot stand on its height, which grows when its line wraps.
-  const foot = rail.querySelector(".rail-foot");
   new ResizeObserver(() => document.body.style.setProperty("--rail-foot-h", `${foot.offsetHeight}px`)).observe(foot);
-  // Warnings head the card's column, so the rail keeps the top of the page.
-  document.querySelector(".layout > .primary").prepend(byId("banner"));
   // The header's Add stays hidden in the header: the rail's + opens the same box.
   byId("add").hidden = true;
   byId("reload").setAttribute("aria-label", "Reload");
@@ -220,7 +214,8 @@ function phoneOpen(focuses) {
 // on offer, it lights up as Busy's or Finished this week's heading does, in the close's plum for a close, keeps its
 // name and count, and the Undo with the bar that runs down over its time sits at its right (`phoneHeld`).
 function buildPhoneBar() {
-  const count = h("span", { class: "phone-count" });
+  // Hidden until a drawing of the board gives it a number, so the bar never shows an empty pill.
+  const count = h("span", { class: "phone-count", hidden: true });
   const back = h("button", { class: "button ghost phone-back", type: "button", "aria-label": "Your items", title: "Your items", onclick: showPhoneList },
     icon("log"), h("span", { class: "label", text: "Your items" }), count);
   const items = h("div", { class: "phone-items" }, back);
@@ -233,12 +228,12 @@ function buildPhoneBar() {
   const feedback = h("button", { class: "button small ghost icon-only phone-feedback", type: "button", "aria-label": "Feedback",
     title: "Feedback: pick a part of the page, then add a to-do about it", onclick: () => rail.click() }, icon("pick"));
   new MutationObserver(() => feedback.classList.toggle("on", rail.classList.contains("on"))).observe(rail, { attributes: true, attributeFilter: ["class"] });
-  const bar = h("div", { class: "phone-bar" }, lead, reload, offlineNoteKey(), feedback, add);
-  document.querySelector(".layout > .primary").prepend(bar);
+  // The bar's place stands in the page's markup, so the step below it keeps its place (SPEC UI-48).
+  document.querySelector(".layout > .primary > .phone-bar").append(lead, reload, offlineNoteKey(), feedback, add);
   placeUnsent();
   // The hold shown, so a redraw keeps its Undo, and the focus on it, while the same hold lasts.
   let shown = null;
-  document.addEventListener("cockpit:redraw", () => {
+  const followBoard = () => {
     // The state as the page draws it, with pending changes such as a held Add's row (app.js `drawn`).
     const state = ui.state && drawn(ui.state);
     const waiting = state ? state.queue.length : 0;
@@ -255,23 +250,31 @@ function buildPhoneBar() {
     if (!held) return;
     items.style.setProperty("--since", `-${Date.now() - held.at}ms`);
     items.append(heldUndo(held));
-  });
+  };
+  document.addEventListener("cockpit:redraw", followBoard);
   // Reload shows when the header's does, which the page sets after its redraw.
   const original = document.getElementById("reload");
   const follow = () => { reload.hidden = original.hidden; };
   new MutationObserver(follow).observe(original, { attributes: true, attributeFilter: ["hidden"] });
   follow();
+  // app.js can draw the saved board before its load event builds the bar; the bar then shows that drawing at once
+  // rather than at the board's next one (SPEC UI-48).
+  if (ui.state) {
+    followBoard();
+    renderNavigation();
+  }
 }
-document.addEventListener("DOMContentLoaded", buildPhoneBar);
+// Built as soon as app.js has run, so a script still loading after it leaves the item screen its keys.
+document.querySelector('script[src="/static/app.js"], script[src^="/static/app.js?"]').addEventListener("load", buildPhoneBar, { once: true });
 
 // The note of presses waiting to send (errors.js showUnsent) stands in the rail's foot, which the phone's item screen
 // hides, so there it stands in the bar, after the list's key, where the press was made (CODE-5).
 function placeUnsent() {
-  const bar = document.querySelector(".phone-bar");
+  const items = document.querySelector(".phone-bar .phone-items");
   // Before the bar is built the note stays in the rail; buildPhoneBar places it.
-  if (!bar) return;
+  if (!items) return;
   const note = document.getElementById("unsent");
-  if (onPhone() && !phoneListShown()) bar.querySelector(".phone-items").after(note);
+  if (onPhone() && !phoneListShown()) items.after(note);
   else document.querySelector(".rail-keys").append(note);
 }
 
@@ -391,6 +394,7 @@ function showQueueTop(warningKey, top) {
   ui.navigations++;
   keepSelected(null);
   ui.warningOpen = warningKey;
+  if (cardId === null && ui.cardAsked !== null) window.cockpitPart.putBack();
   ui.cardAsked = cardId;
   for (const place of ui.left.values()) if (place.list === "queue") place.index = Math.max(place.index, 1);
 }
@@ -1198,6 +1202,9 @@ function sidebarRow(item, group, sessions) {
         ? [clip(item.title, 100), item.why, item.command, clip(workTip(item), 60)].filter(Boolean).join("\n") : clip(item.title, 100),
       // Search's filter belongs to the search that made it: picking another task here ends it, in this history entry
       // too, before the task's own entry, so Back and Forward show no filter its address does not hold.
+      // The history is fetched while the pointer comes to rest on the row, so the card the click shows draws whole,
+      // rather than with a ghost the history then pushes the controls down from (UI-48).
+      onpointerenter: () => { if (typeof item.id === "number") warmHistory(item.id, ui.state); },
       onclick: () => {
         if (typeof item.id !== "number") { openWhenMade(item.id); return; }
         if (ui.find && item.id !== ui.shownItem) dropFind();
@@ -1289,9 +1296,19 @@ function snoozedWarningRow(warning) {
   h("span", { class: "sidebar-age", text: reading ? "Reading" : untilWords(warning.snoozedUntil) })));
 }
 
-// A snoozed flashcard, or all of them, from the flashcards part (flashcards.js `snoozedCards`). Pressing it brings the
-// card back now, as a step's Wake does.
+// A snoozed flashcard, or all of them, or a card waiting for the change asked for it, from the flashcards part
+// (flashcards.js `snoozedCards`). Pressing it brings the card back now, as a step's Wake does.
 function snoozedCardRow(card) {
+  if (card.held) {
+    const waits = "Comes back once changed";
+    return h("li", { class: "side-item snoozed", "data-card-snoozed": card.key },
+      h("button", { class: "side-row", type: "button", title: `${card.title}\n${card.about}. ${waits}; press to bring it back now`,
+        onclick: card.wake },
+      h("span", { class: "sidebar-lead" }, card.mark),
+      h("span", { class: "sidebar-title", text: card.title }),
+      h("span", { class: "sidebar-snoozed", role: "img", "aria-label": waits }, icon("pencil")),
+      h("span", { class: "sidebar-age", text: "Editing" })));
+  }
   const wakes = card.reading
     ? `Cockpit is reading when it comes back; until then, snoozed until ${when(new Date(card.until))}`
     : `Snoozed until ${when(new Date(card.until))}`;

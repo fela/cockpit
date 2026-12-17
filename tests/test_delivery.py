@@ -698,6 +698,48 @@ def test_an_older_agent_message_does_not_block_an_overdue_user_prompt_to_codex(w
     assert message(world, older["id"])["state"] == "sent"
 
 
+def test_an_overdue_prompt_keeps_waiting_while_antigravity_still_works(
+        world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cockpit.acp_agent import StillWorking
+    from cockpit.codex_agent import CodexAgent
+    from tests.test_codex_agent import FakeRpc
+
+    agent = CodexAgent(world.db_path)
+    agent.rpc = FakeRpc(agent)
+    world.deliverer.codex = agent
+    agent.start(world.checkout, "test", "Do some work", "gpt-6.2-sol", "high", "standard")
+    world.cache.sessions = agent.sessions()
+    user = send(world, {"session_id": SESSION_B}, "Change direction")
+    set_waits_since(world, user["id"], "2026-01-07T09:00:00Z")
+
+    def still_working(session_id: str, text: str, restart: bool) -> None:
+        assert restart
+        raise StillWorking("Gemini ignored the cancel while a command runs; your message waits for it")
+    monkeypatch.setattr(agent, "send", still_working)
+    world.deliverer.send(user["id"])
+    assert message(world, user["id"])["state"] == "queued"
+
+
+def test_a_codex_session_whose_folder_is_gone_says_so_and_sends_nothing(world: World, tmp_path: Path) -> None:
+    from cockpit.codex_agent import CodexAgent
+    from tests.test_codex_agent import FakeRpc, finish
+
+    agent = CodexAgent(world.db_path)
+    agent.rpc = FakeRpc(agent)
+    world.deliverer.codex = agent
+    folder = tmp_path / "cleaned-up-worktree"
+    folder.mkdir()
+    agent.start(folder, "test", "Do some work", "gpt-6.2-sol", "high", "standard")
+    finish(agent)
+    folder.rmdir()
+    calls = len(agent.rpc.calls)
+
+    sent = send(world, {"session_id": SESSION_B}, "Carry on")
+    assert sent["state"] == "failed"
+    assert sent["detail"] == f"The session's directory {str(folder)!r} no longer exists, so it cannot be resumed"
+    assert len(agent.rpc.calls) == calls
+
+
 def test_agent_message_never_waits_behind_user_s(world: World, tmp_path: Path) -> None:
     world.cache.sessions = [live("working", "busy")]
     send(world, {"session_id": SESSION_A})
@@ -1274,6 +1316,42 @@ def test_an_answer_to_a_gone_session_starts_a_new_session_that_takes_the_task_ov
     assert reply["session_id"] == SESSION_B and reply["state"] == "sent" and reply["via"] == "resume"
 
 
+def test_an_answer_to_a_session_whose_conversation_claude_deleted_starts_a_new_session(
+    world: World, transcripts: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Claude Code deletes a conversation 30 days after its last message, yet still lists its session; resuming it
+    # failed on every retry (t3code#50227).
+    monkeypatch.setattr(delivery, "has_conversation", sessions.has_conversation)
+    _, step = gone_session_step(world)
+    world.cache.sessions = [replace(make_session(SESSION_A, pid=None, cwd=str(world.checkout)), status="idle")]
+    alone = send(world, {"session_id": SESSION_A}, "Still there?")
+    assert alone["state"] == "failed" and alone["detail"] == f"Claude deleted the conversation of session {SESSION_A}"
+    assert world.runner.calls == []
+
+    sent = send(world, {"step_id": step["id"]}, "Go with B")
+    assert sent["state"] == "sent" and sent["via"] == "new" and sent["session_id"] == SESSION_B
+    [(args, _)] = world.runner.calls
+    assert "--resume" not in args
+    assert f"Claude session {SESSION_A}, is gone from this machine" in args[-1]
+
+
+@pytest.mark.parametrize("on_work_account", [False, True])
+def test_a_stopped_session_whose_conversation_remains_is_resumed(
+    world: World, transcripts: Path, claude_accounts: tuple[config.Account, config.Account],
+    monkeypatch: pytest.MonkeyPatch, on_work_account: bool,
+) -> None:
+    """Also when the conversation is only in the work account's own folder, as while its mount of the shared one is
+    missing."""
+    monkeypatch.setattr(delivery, "has_conversation", sessions.has_conversation)
+    folder = (claude_accounts[1].folder / "projects" if on_work_account else transcripts) / "-home-x"
+    folder.mkdir(parents=True)
+    (folder / f"{SESSION_A}.jsonl").write_text("{}\n")
+    stops_and_resumes(world, make_session(SESSION_A, pid=None, cwd=str(world.checkout)), monkeypatch)
+    sent = send(world, {"session_id": SESSION_A}, "Still there?")
+    assert sent["state"] == "sent" and sent["via"] == "resume"
+    assert world.runner.calls[0][0][:4] == ["claude", "--bg", "--resume", SESSION_A]
+
+
 def test_an_answer_with_a_claude_model_picked_takes_over_a_gone_session(world: World) -> None:
     _, step = gone_session_step(world)
     sent = send(world, {"step_id": step["id"], "model": "claude-sonnet-5-5"}, "Go with B")
@@ -1406,7 +1484,8 @@ def test_a_new_session_starts_on_the_model_and_effort_the_user_picked(world: Wor
 def test_session_picks_are_checked(world: World) -> None:
     for target, problem in (
         ({"new_cwd": str(world.checkout), "model": "gpt-6.2-sol"}, "claude offers no model gpt-6.2-sol"),
-        ({"new_cwd": str(world.checkout), "effort": "huge"}, "claude offers no effort huge"),
+        ({"new_cwd": str(world.checkout), "effort": "huge"}, "claude model claude-opus-5-5 offers no effort huge"),
+        ({"new_cwd": str(world.checkout), "model": "claude-opus-5-5", "effort": "ultra"}, "offers no effort ultra"),
         ({"new_cwd": str(world.checkout), "account": "nobody"}, "no Claude account nobody"),
         ({"new_cwd": str(world.checkout), "provider": "codex"}, "provider codex is not enabled"),
         ({"session_id": SESSION_A, "model": "gpt-6.2-sol"}, "claude offers no model gpt-6.2-sol"),

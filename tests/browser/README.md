@@ -569,22 +569,25 @@ It prints one PASS line and exits 0. A run takes about a minute.
 `timer_retry.cjs` checks the timer's play and pause on the main page at phone width, against
 `serve_preview.py` (needing the same things as above):
 
-- a play whose first two requests fail to connect shows at once, reaches Cockpit and shows no failure;
-- presses made offline (pause one step, play another) show at once and reach Cockpit in the order made;
-- play, pause and play made offline leave the step running; pause, play and pause leave none running, once
-  all three presses have reached Cockpit;
-- a play still offline a minute after it was made is given up unsent once online, shows "Timer not started"
-  with how long the page was away and a Start now button, goes back on the page, and is not logged; Start now
-  starts the timer; a play made just after an offline pause, which waits behind it for over a minute, is given up
-  the same way and not logged;
-- a play Cockpit never receives shows "Timer not started" after about 30 s of tries, goes back on the page,
-  and is logged.
+A play is tried twice at most, and only online; a pause waits until Cockpit has it.
+
+- a play whose first request fails to connect shows at once, reaches Cockpit on the second and shows no failure;
+- a play pressed offline fails at once with "Timer not started", goes back on the page, is not sent once online and
+  is not logged;
+- a play Cockpit never receives shows "Timer start not confirmed" after its two tries, goes back on the page, and is
+  logged;
+- a pause still offline a minute after it was made shows as waiting, reaches Cockpit once online and stops the timer
+  when it was pressed; a play made just after it, which waits behind it for over a minute, is given up unsent and
+  shows "Timer not started" with a Start now button, which starts the timer;
+- a pause Cockpit refuses shows "Timer not paused" with a Pause button, which pauses it;
+- a pause held offline while another page paused and started the step again ends the span that ran at the press and
+  leaves the new timer running.
 
 ```
 node tests/browser/timer_retry.cjs
 ```
 
-It prints one line per check and exits 0 when all passed. A run takes about three minutes.
+It prints one line per check and exits 0 when all passed. A run takes about two minutes.
 
 ## Timer start during a press: the press still lands
 
@@ -696,6 +699,17 @@ node tests/browser/briefing_overlay.cjs
 ```
 
 It prints one line per check and exits 0 when all passed. A run takes about a minute.
+
+## A Save that cannot be pressed yet looks it
+
+`briefing_team_save.cjs` checks the team's Save on the Briefing page (SPEC CONTROL-36) against `serve_preview.py`, at
+desktop width in light and phone width in dark. Save starts grey with nothing beside it, lights amber once the box
+changes, shows the save's outcome beside it, and greys again when the box goes back to the saved team. On the main page it checks that any disabled main key is grey too. Before the fix,
+`look.css` repainted every main key amber, disabled or not, so this Save looked pressable and did nothing.
+
+```
+node tests/browser/briefing_team_save.cjs
+```
 
 ## Step images: the step's own inline, the rest closed
 
@@ -1199,8 +1213,8 @@ offers the card's deck and its tags, that snoozing a tag keeps the cards under i
 Other time… asks for the time in words under the card's front, snoozes the card while Cockpit reads them with Reading in
 Waiting, then says until when, that words Cockpit can't read say why, in a notice with Other time… and on the card itself, and that E rates Good, X drops
 and R opens Ask for a change.
-Then L and 3 confirm the card in its file, leave Next up
-to the first step and wait for 3 finished steps before the next card, whose Inbox row brings a card up at once, and the page raises no errors. It saves
+Then 3 confirms the new card in its file, leaves Next up
+to the first step and waits for 3 finished steps before the next card, whose Inbox row brings a card up at once, and the page raises no errors. It saves
 `flashcard-front.png`, `flashcard-back.png`, `flashcard-back-dark.png`, `flashcard-ask.png`, `flashcard-menu.png`,
 `flashcard-menu-dark.png`, `flashcard-waiting.png`, `flashcard-waiting-dark.png`, `flashcard-page.png`, `flashcard-inbox.png`,
 `flashcard-inbox-dark.png`, the typed answer's `flashcard-answer.png` (typed, before the answer shows),
@@ -1235,7 +1249,7 @@ node tests/browser/flashcards_order_state.cjs
 new card a day, and rates the first at 390 px (dark). It checks that the next card asks "Today's 1 new card is done"
 with 5 more, 10 more, All 11 and Enough for today, at 390 px and again at 1280 px (light), and that neither page scrolls
 sideways or raises errors. At 1280 px it then checks that D, Drop's key, leaves the question, that X hides it and the toast's Undo brings it back, and
-that 5 more shows the next card at once and lets six new cards through today. It runs the phone first because X lets
+that 5 more shows the next card at once and lets six new cards through today, also when that card is rated before Cockpit's slow answer to 5 more arrives. It runs the phone first because X lets
 the fixture's step start in Next up, and a started step keeps Next up on a page opened after it. It saves
 `flashcard-more-390.png` and `flashcard-more-1280.png`.
 
@@ -1262,6 +1276,45 @@ replaced it a moment later.
 
 ```bash
 node tests/browser/flashcard_reload.cjs
+```
+
+`flashcard_scheduler_missing.cjs` (SPEC FLASH-17, UI-13) starts `serve_flashcards.py` at 1434 px, picks the lower card
+row in Inbox, then fails every request for `fsrs.js` and reloads the page, which reloads itself once more for the
+missing script. It checks that no uncaught error reaches the page (the failed load is still logged by `errors.js`),
+that the flashcard part registers every hook, that after the reload the part still holds the card as picked on the
+lower row (`cockpitPart.pickedRow`, in memory; without the scheduler no card row is drawn) and the page's history entry
+still names it, and that the page says once that the scheduler's script did not load. Before the fix the flashcard
+script stopped at the missing scheduler, so no hook registered and no notice showed.
+
+```bash
+node tests/browser/flashcard_scheduler_missing.cjs
+```
+
+`flashcard_long_top.cjs` (SPEC UI-64) starts `serve_flashcards.py` with `long`, a card whose back scrolls the page
+before the three short cards in the same deck, sets cards back to back and opens the page at 390 x 844 on a phone, once
+for each of six presses. It shows the long card's answer and scrolls to its grade buttons, then taps Good or Drop, or
+picks from the card's menu by script, so the page stays scrolled down, a snooze of the card, its own tag, its deck or
+all cards, recording every frame for a second. For each press it checks that the top of what replaces the card in Next
+up (the next card, or a step once no card is left) is on screen from its first frame, that the page does not scroll
+after that, and that no uncaught error reaches the page. Before the fix for Good, the redraw held the page at the long
+card's scroll: the first frame was blank under the header and the next card slid down into view over 200 ms as the old
+card's height shrank. Before the fix for a snooze of the tag, the deck or all cards, the page stayed at the long card's
+scroll for one to three frames with the new top above the screen, then scrolled up to it over about 15 frames. It saves
+`flashcard-long-top.png` for each press.
+
+```bash
+node tests/browser/flashcard_long_top.cjs
+```
+
+`flashcard_pace_once.cjs` (SPEC FLASH-8) starts `serve_flashcards.py` and opens the page at 1434 x 911. Once the due
+count has settled, it clicks More under the card in Next up and counts every time Next up draws the card's pace row over
+the next 9 seconds, past the poll that confirms the saved pace. It checks that the pace shown changed, that the card was
+drawn once, and that the page logs no error. Before the fix, the poll that confirmed the pace drew the card a second
+time with nothing changed, because the saved time of the chosen pace was part of what the card depends on. It saves
+`flashcard-pace-once.png`.
+
+```bash
+node tests/browser/flashcard_pace_once.cjs
 ```
 
 `cards.cjs` (SPEC FLASH-22 to FLASH-27) starts `serve_flashcards.py`, adds two made-up Spanish cards and one Italian

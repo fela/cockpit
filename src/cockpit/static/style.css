@@ -1899,15 +1899,7 @@ details.menu:not([open]) > .menu-list { display: none; }
 .turn-options :is(.capacity-warning, .capacity-limited, .capacity-low) { color: var(--fail); }
 .composer.has-capacity-warning > .composer-foot, .composer.has-turn-choice > .composer-foot { display: flex; }
 .turn-options .start-button { min-height: 28px; }
-.turn-options > .start-pick > .menu-list { top: auto; bottom: calc(100% + 6px); min-width: 210px; }
-.turn-model-group > .menu-note { margin: 0; padding: 6px 8px 2px; color: var(--text-3); font-size: var(--fs-meta); }
-.turn-model-group + .turn-model-group { margin-top: 4px; }
-.turn-options [role="menuitemradio"] { justify-content: space-between; }
-@media (max-width: 640px), (pointer: coarse), (hover: none) {
-  .turn-options .start-button, .turn-options [role="menuitemradio"] { min-height: 44px; }
-  .composer.with-turn-options > .composer-foot { position: relative; }
-  .turn-options > .start-pick > .menu-list { left: 0; right: auto; max-height: min(560px, 70dvh); overflow-y: auto; }
-}
+@media (max-width: 640px), (pointer: coarse), (hover: none) { .turn-options .start-button { min-height: 44px; } }
 /* Words the user wrote and did not send: the box takes the amber of the
    user's own words, with its bar at the left like their latest message, its card carries an amber corner (look.css),
    its item's row in the list at the left a pencil, and the Unsent draft chip is the same amber, so all of a draft's
@@ -3391,7 +3383,7 @@ html:has(body > #add-box:not([hidden])) { overflow: hidden; }
    which opens that choice's own list. They wrap under the target where the line is too narrow. */
 .start-options { display: contents; }
 .start-options[hidden] { display: none; }
-.composer-target:has(.start-pick) { flex-wrap: wrap; row-gap: 2px; }
+.composer-target:has(.start-button) { flex-wrap: wrap; row-gap: 2px; }
 .add-starts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: var(--fs-meta); color: var(--text-3); margin-right: auto; min-width: 0; }
 details.menu.start-pick { flex: 0 1 auto; min-width: 0; max-width: 100%; }
 .start-options > .start-pick + .start-pick { margin-left: -4px; }
@@ -3426,9 +3418,9 @@ details.menu[open] > .start-button > .icon-chevron { transform: rotate(180deg); 
 @media (max-width: 640px) {
   details.menu.start-pick { position: static; }
   .start-pick:last-child > .menu-list { left: 0; right: auto; }
-  .add-foot:has(.start-pick) { flex-wrap: wrap; }
+  .add-foot:has(.start-button) { flex-wrap: wrap; }
   .add-starts { order: -1; flex-basis: 100%; }
-  :is(.composer-target, .add-starts):has(.start-pick) { position: relative; }
+  :is(.composer-target, .add-starts):has(.start-button) { position: relative; }
 }
 /* Add's dialog is at most 620 px wide, so its buttons wrap at any window width and the last one can stand at the
    start of a second line. Its list spans the buttons' lines, under the last one, so it stays inside the dialog
@@ -3438,6 +3430,111 @@ details.menu[open] > .start-button > .icon-chevron { transform: rotate(180deg); 
   .add-starts .start-pick:last-child { position: static; }
   .add-starts .start-pick:last-child > .menu-list { left: 0; right: 0; }
 }
+
+/* The model picker (SPEC SESSION-22): the button in a box's line, and the dialog it opens. On a phone the dialog is
+   a sheet at the bottom of the screen, within reach of the thumb. */
+.model-trigger { border: 0; background: none; }
+.model-trigger-effort { color: var(--text-3); }
+.model-trigger-usage { margin-left: 4px; color: var(--fail); }
+dialog.model-picker {
+  display: none; flex-direction: column; width: min(640px, calc(100% - 32px)); max-width: none;
+  max-height: min(560px, calc(100% - 96px)); margin: 64px auto auto; padding: 0; border: 0; color: var(--text);
+  background: var(--surface-pop); border-radius: var(--radius-lg); box-shadow: var(--shadow-pop); overflow: hidden;
+  animation: model-rise .18s cubic-bezier(.2, .8, .3, 1);
+}
+dialog.model-picker[open] { display: flex; }
+dialog.model-picker::backdrop { background: oklch(0.14 0.012 258 / .6); animation: model-fade .16s ease-out; }
+@keyframes model-fade { from { opacity: 0; } }
+@keyframes model-rise { from { opacity: 0; transform: translateY(6px) scale(.985); } }
+@keyframes model-sheet { from { opacity: 0; transform: translateY(40px); } }
+.model-search { display: flex; align-items: center; gap: 10px; height: 48px; padding: 0 14px; border-bottom: 1px solid var(--line); flex: none; }
+.model-search > .icon { color: var(--text-3); }
+.model-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; font-size: 15px; }
+.model-search kbd {
+  font: 500 11px var(--sans); color: var(--text-3); padding: 3px 5px; border-radius: var(--radius-xs);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+.model-body { display: flex; flex: 1; min-height: 0; }
+.model-rail { display: flex; flex-direction: column; gap: 4px; width: 52px; padding: 8px 6px; border-right: 1px solid var(--line); flex: none; }
+.model-rail button {
+  display: grid; place-items: center; width: 40px; height: 40px; flex: none; padding: 0;
+  border: 0; border-radius: var(--radius); background: none; color: var(--text-3); cursor: pointer;
+}
+.model-rail button:hover { background: var(--hover); }
+.model-rail button[aria-selected="true"] { background: var(--selected); color: var(--text); }
+.model-rail .icon { width: 18px; height: 18px; }
+.model-list { flex: 1; min-width: 0; overflow-y: auto; overscroll-behavior: contain; padding: 6px 6px 8px; }
+.model-group { display: flex; align-items: center; gap: 6px; padding: 10px 8px 4px; color: var(--text-3); font-size: var(--fs-meta); font-weight: 600; }
+.model-group .icon { width: 12px; height: 12px; }
+.model-row {
+  position: relative; display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 8px;
+  border-radius: var(--radius); cursor: pointer; user-select: none;
+}
+.model-row.active { background: var(--hover); }
+@media (hover: hover) { .model-row:hover { background: var(--hover); } }
+.model-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-row.picked .model-name { font-weight: 600; }
+.model-meta { display: flex; align-items: center; gap: 8px; color: var(--text-3); font-size: var(--fs-meta); font-variant-numeric: tabular-nums; }
+.model-meta > .icon { color: var(--accent-text); }
+.model-usage { color: var(--fail); font-weight: 500; }
+.model-star {
+  display: grid; place-items: center; width: 28px; height: 28px; flex: none; padding: 0;
+  border: 0; border-radius: var(--radius-sm); background: none; color: var(--text-4); opacity: 0; cursor: pointer;
+}
+.model-star.on { color: var(--text-3); opacity: 1; }
+.model-star.on .icon { fill: currentColor; }
+.model-star.default { color: var(--accent); }
+.model-row:is(:hover, .active) .model-star, .model-star:focus-visible { opacity: 1; }
+.model-star:hover { color: var(--text); background: var(--selected); }
+.model-star.default:hover { color: var(--accent); }
+.model-star.saving { animation: model-save-pulse 1.6s ease-in-out infinite; }
+.model-star.saved { animation: model-saved-glow .6s ease-out 1; }
+@keyframes model-save-pulse { 50% { opacity: .7; } }
+@keyframes model-saved-glow { from { background: var(--accent-wash); } to { background: transparent; } }
+.model-efforts { display: none; gap: 2px; }
+.model-row:is(:hover, .active) .model-efforts { display: flex; }
+.model-efforts button {
+  height: 26px; padding: 0 6px; border: 0; border-radius: var(--radius-sm); background: none;
+  color: var(--text-3); font-size: 11px; cursor: pointer; white-space: nowrap;
+}
+@media (hover: hover) { .model-efforts button:hover { background: var(--selected); color: var(--text); } }
+.model-efforts button[aria-pressed="true"] { background: var(--accent-bg); color: var(--accent-text); font-weight: 600; }
+.model-divider { margin: 6px 8px; border-top: 1px solid var(--line); }
+/* Why a star change did not save, above the rows it put back. */
+.model-error {
+  display: flex; align-items: center; gap: 8px; margin: 0 0 6px; padding: 6px 8px; border-radius: 6px;
+  font-size: var(--fs-meta); line-height: 18px; color: var(--fail); background: var(--fail-bg);
+}
+.model-error span { flex: 1; min-width: 0; }
+.model-error .icon { width: 12px; height: 12px; flex: none; }
+.model-empty { margin: 0; padding: 24px 12px; color: var(--text-3); text-align: center; }
+.model-empty.start { padding: 6px 8px; text-align: left; }
+@media (prefers-reduced-motion: reduce) {
+  dialog.model-picker, dialog.model-picker::backdrop, .model-star.saved { animation: none; }
+  .model-star.saving { animation: none; opacity: .7; }
+}
+@media (max-width: 640px) {
+  dialog.model-picker {
+    width: 100%; max-height: 86%; margin: auto 0 0; border-radius: 14px 14px 0 0;
+    animation: model-sheet .22s cubic-bezier(.2, .8, .3, 1);
+  }
+  dialog.model-picker::before { content: ""; display: block; flex: none; width: 36px; height: 4px; margin: 8px auto 0; border-radius: 2px; background: var(--line-strong); }
+  .model-search { height: 52px; }
+  .model-search input { font-size: 16px; }
+  .model-search kbd { display: none; }
+  .model-body { flex-direction: column; }
+  .model-rail { flex-direction: row; width: auto; padding: 6px 10px; border-right: 0; border-bottom: 1px solid var(--line); overflow-x: auto; }
+  .model-row { height: 48px; }
+  .model-star { width: 44px; height: 44px; opacity: 1; }
+  .model-rail button { width: 44px; height: 44px; }
+  .model-row:not(.expanded) .model-efforts { display: none; }
+  .model-row.has-efforts.expanded { flex-wrap: wrap; height: auto; padding: 6px 8px; row-gap: 2px; }
+  .model-row.has-efforts.expanded .model-name { line-height: 36px; }
+  .model-row.expanded .model-efforts { order: 5; flex-basis: 100%; overflow-x: auto; padding-left: 26px; scrollbar-width: none; }
+  .model-efforts button { flex: none; min-width: 44px; height: 44px; padding: 0 10px; font-size: 13px; }
+  .model-error .button { min-height: 44px; }
+}
+@media (max-width: 640px) and (prefers-reduced-motion: reduce) { dialog.model-picker { animation: none; } }
 
 /* Add follows its selected page part. Its menus use viewport coordinates from followAddMenus,
    outside the panel's scroll clip, with the same menu surface and controls as elsewhere. */

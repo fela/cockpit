@@ -28,6 +28,10 @@ A prompt is answered by its words:
 - "[[LATER]]": "Started it." and the turn ends; once the file `go` exists beside $FAKE_ACP_ARGS, a late reply follows
   with no prompt open, "It finished.", and once `go-end` exists, the usage update that closes it.
 - one holding "[[WAIT]]": nothing until the client cancels the turn.
+- one holding "[[STUCK]]": nothing ever, the cancel ignored, as a stuck Antigravity.
+- one holding "[[STUCK RUNNING]]": a shell call reported running, then the same, as Antigravity on a long command.
+- one holding "[[STUCK READING]]": the same with a file read reported running, as Antigravity hung on a read.
+- "[[LEFT RUNNING]]": a shell call reported running, then the turn ends cancelled with no final update of the call.
 - "[[CRASH]]": an error on stderr, then the agent exits.
 - anything else: "Hello from the fake" in two chunks and one finished tool call. With "[[USAGE]]" in the prompt its
   answer reports the turn's tokens as Antigravity does (USAGE), with "[[GROK USAGE]]" as Grok Build does (GROK_USAGE).
@@ -150,6 +154,21 @@ def prompt(request_id: int, params: dict) -> None:
         sys.stderr.write("Error: out of memory\n    at main (agent.js:1:1)\n")
         sys.stderr.flush()
         os._exit(1)
+    if "[[STUCK]]" in text:
+        return
+    if "[[STUCK RUNNING]]" in text:
+        update(session, {"sessionUpdate": "tool_call", "toolCallId": "c3", "title": "make build", "kind": "execute",
+                         "status": "in_progress"})
+        return
+    if "[[LEFT RUNNING]]" in text:
+        update(session, {"sessionUpdate": "tool_call", "toolCallId": "c5", "title": "make build", "kind": "execute",
+                         "status": "in_progress"})
+        send({"id": request_id, "result": {"stopReason": "cancelled"}})
+        return
+    if "[[STUCK READING]]" in text:
+        update(session, {"sessionUpdate": "tool_call", "toolCallId": "c4", "title": "notes.txt", "kind": "read",
+                         "status": "in_progress"})
+        return
     if "[[WAIT]]" in text:
         with answered:
             answered.wait_for(lambda: session in cancelled)

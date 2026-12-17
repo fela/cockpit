@@ -30,6 +30,8 @@ RETRY_AFTER = timedelta(hours=1)
 STATE_BATCH = 50
 RATE_LIMIT_DELAY = 60
 RATE_LIMIT_MAX_DELAY = 3600
+# How long GitHub stays down for the state poll before a failed poll is an error rather than a warning.
+DOWN_ALERT = timedelta(minutes=10)
 GH_SERVER_ERROR = re.compile(r"\AHTTP/[0-9.]+ 5[0-9]{2}(?: |\n|$)")
 GH_THROTTLE_STATUS = re.compile(r"\AHTTP/[0-9.]+ (403|429)(?: |\n|$)")
 GH_THROTTLE_MESSAGE = re.compile(r"\b(?:exceeded a secondary rate limit|API rate limit exceeded)\b", re.IGNORECASE)
@@ -50,6 +52,10 @@ class GitHubError(Exception):
     """GitHub did not answer about an issue or PR."""
 
 
+class GitHubDown(GitHubError):
+    """GitHub answered a server error or nothing at all, on the first try and the retry."""
+
+
 class GitHubRateLimit(GitHubError):
     def __init__(self, retry_after: float) -> None:
         super().__init__("GitHub rate-limited the pull request state check")
@@ -58,10 +64,12 @@ class GitHubRateLimit(GitHubError):
 
 @dataclass
 class StateBackoff:
-    """Pause polling across batches and newly added refs when GitHub throttles it."""
+    """Pause polling across batches and newly added refs when GitHub throttles it; `down_since` is when GitHub
+    began answering the poll with server errors or timeouts, None while it answers."""
 
     until: float = 0
     delay: int = RATE_LIMIT_DELAY
+    down_since: datetime | None = None
 
 
 def _rate_limit(headers: str, answer: Any, diagnostic: str) -> GitHubRateLimit | None:
@@ -183,7 +191,7 @@ def ask_states(refs: list[str]) -> States:
         except subprocess.TimeoutExpired as exc:
             if attempt:
                 when = "twice" if timed_out else "on the retry"
-                raise GitHubError(f"gh took over {TIMEOUT_SECONDS} s {when}") from exc
+                raise GitHubDown(f"gh took over {TIMEOUT_SECONDS} s {when}") from exc
             timed_out = True
             continue
         except OSError as exc:
@@ -200,11 +208,12 @@ def ask_states(refs: list[str]) -> States:
             raise limited
         if isinstance(answer, dict) and isinstance(answer.get("data"), dict):
             break
-        if not attempt and GH_SERVER_ERROR.match(result.stdout):
+        server_error = GH_SERVER_ERROR.match(result.stdout)
+        if not attempt and server_error:
             continue
         missing = "JSON" if decode_error else "data"
         message = " ".join(result.stderr.split()) or f"gh answered no {missing}: {body[:200]!r}"
-        raise GitHubError(message) from decode_error
+        raise (GitHubDown if server_error else GitHubError)(message) from decode_error
     errors = {
         error["path"][0]: error.get("message", "")
         for error in answer.get("errors", []) if isinstance(error, dict) and error.get("path")
@@ -231,7 +240,8 @@ def check_states(
     refs whose state changed.
 
     `failed` holds when each lookup last failed, so a broken one is asked again only after RETRY_AFTER.
-    `backoff` holds GitHub's cooldown for the whole state poll.
+    `backoff` holds GitHub's cooldown for the whole state poll. A batch GitHub is down for is asked again next
+    time, with a warning until some batch has been down at every poll for DOWN_ALERT.
     """
     if monotonic() < backoff.until:
         return []
@@ -242,6 +252,7 @@ def check_states(
     ]
     changed = []
     answered = False
+    down: GitHubDown | None = None
     for start in range(0, len(asking), STATE_BATCH):
         batch = asking[start:start + STATE_BATCH]
         try:
@@ -251,7 +262,11 @@ def check_states(
             backoff.until = monotonic() + wait
             backoff.delay = min(backoff.delay * 2, RATE_LIMIT_MAX_DELAY)
             log.warning("GitHub rate-limited pull request state checks; retrying after %.0f s", wait)
+            _note_outage(backoff, down, answered, now)
             return changed
+        except GitHubDown as exc:
+            down = exc
+            continue
         except GitHubError as exc:
             for ref in batch:
                 failed[ref] = now
@@ -272,7 +287,25 @@ def check_states(
                 changed.append(ref)
     if answered:
         backoff.delay = RATE_LIMIT_DELAY
+    _note_outage(backoff, down, answered, now)
     return changed
+
+
+def _note_outage(backoff: StateBackoff, down: GitHubDown | None, answered: bool, now: datetime) -> None:
+    """Ends GitHub's outage on a poll where a batch answered and none was down. Logs a poll where a batch was down:
+    as a warning until some batch has been down at every poll for DOWN_ALERT, otherwise as an error."""
+    if down is None:
+        if answered:
+            backoff.down_since = None
+        return
+    if backoff.down_since is None:
+        backoff.down_since = now
+    if now - backoff.down_since < DOWN_ALERT:
+        log.warning("asking GitHub the state of pull requests failed: %s; an error follows when it stays down for %d"
+                    " minutes", down, DOWN_ALERT // timedelta(minutes=1))
+    else:
+        log.error("asking GitHub the state of pull requests failed for %d minutes: %s",
+                  (now - backoff.down_since) // timedelta(minutes=1), down)
 
 
 def pull_states(conn: sqlite3.Connection) -> dict[str, str]:

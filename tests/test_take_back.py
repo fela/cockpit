@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -308,6 +309,27 @@ def test_a_follow_up_waits_for_the_new_session_its_first_message_is_starting(wor
     assert added.status_code == 200, added.text
     assert waited == [cwd]
     assert (added.json()["joined"], message(world, added.json()["id"])["session_id"]) == (False, SESSION_A)
+
+
+def test_a_follow_up_holds_until_the_delivery_starting_the_new_session_lets_go(world: World, monkeypatch) -> None:
+    # The same as above with the real wait: the follow-up and the delivery agree on the lock that marks the start.
+    _, handed = hand_off(world)
+    cwd = "/home/sam/dev/app"
+    run_sql(world, "UPDATE messages SET state = 'sending', session_id = NULL, new_cwd = ?, take_back_until = NULL"
+            " WHERE id = ?", (cwd, handed["id"]))
+    monkeypatch.setattr(world.deliverer, "send", lambda message_id: None)
+    answers = []
+    starting = world.deliverer._lock(f"new:{cwd}")
+    with starting:
+        waiting = threading.Thread(target=lambda: answers.append(follow_up(world, handed["id"], "and delete the branch")))
+        waiting.start()
+        waiting.join(0.3)
+        assert waiting.is_alive() and answers == []
+        run_sql(world, "UPDATE messages SET state = 'sent', session_id = ? WHERE id = ?", (SESSION_A, handed["id"]))
+    waiting.join(10)
+    [added] = answers
+    assert added.status_code == 200, added.text
+    assert message(world, added.json()["id"])["session_id"] == SESSION_A
 
 
 def test_a_follow_up_goes_to_the_new_session_that_started_while_it_was_refused(world: World, monkeypatch) -> None:

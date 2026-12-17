@@ -624,6 +624,8 @@ VIEWS = {
 #   - Signing in opens no tab; the demo refuses it with a message.
 #   - An optimistic change, once its request went through, also changes the demo's stored state the way the page
 #     changed its own drawing of it. demo-child.js `commit` explains.
+#   - The phone's bar is built when app.js has loaded. The demo holds every script in the page itself, where none
+#     has a load to wait for, so there the bar is built once the page is read.
 REWRITES = [
     ("pages.js", "}, location.origin)", '}, "*")', 6),
     ("page-overlay.js", "}, location.origin)", '}, "*")', 3),
@@ -658,6 +660,10 @@ REWRITES = [
     ("app.js", '    figureWarm.append(h("p", {}, frame));',
      '    __demo.frame(frame, frame.getAttribute("src"));\n    figureWarm.append(h("p", {}, frame));', 1),
     ("app.js", 'const tab = window.open("", "_blank");', "const tab = null;", 1),
+    ("sidebar.js",
+     'document.querySelector(\'script[src="/static/app.js"], script[src^="/static/app.js?"]\')'
+     '.addEventListener("load", buildPhoneBar, { once: true });',
+     'document.addEventListener("DOMContentLoaded", buildPhoneBar);', 1),
     ("app.js", "    const answer = await work();\n    change.confirmed",
      "    const answer = await work();\n"
      "    await __demo.commit((state) => pressed(state, apply(state), 0), answer);\n"

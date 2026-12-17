@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -33,6 +34,10 @@ def availability(tmp_path, monkeypatch):
     monkeypatch.setattr(reader, "_service", lambda now: {"error": None})
     monkeypatch.setattr(reader, "_check", lambda credential, now: ({"windows": {}, "models": {}, "plan": ""}, "", False))
     yield conn, reader, credentials
+    # A read the test started may still be writing to this test's database.
+    for thread in threading.enumerate():
+        if thread.name == "hub-read":
+            thread.join()
     conn.close()
 
 

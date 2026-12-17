@@ -73,7 +73,9 @@ def _run(projects_dir: Path, saved: Path, output: Connection) -> None:
                 log.exception("counting Claude use from the transcripts failed")
             else:
                 output.send(("ready", index.ready_at))
-                log.info("Claude use counted in %.1f s", time.monotonic() - started)
+                took = time.monotonic() - started
+                if took >= spend.SLOW_COUNT_SECONDS:
+                    log.info("Claude use counted in %.1f s", took)
                 if index._version != saved_version and (
                     saved_at is None or time.monotonic() - saved_at >= spend.SAVE_SECONDS
                 ):

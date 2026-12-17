@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from cockpit import config, db, hub, parts
-from tests.conftest import World, use_hub
+from tests.conftest import World, build_every_route, use_hub
 from tests.fake_hub import FakeHub
 from tests.test_parts import client
 
@@ -160,6 +160,10 @@ def test_a_hub_table_added_after_start_reaches_no_hub_reader(world: World, tmp_p
         assert parts.model_capacity(conn, datetime.now(UTC)) is None
     finally:
         conn.close()
+
+
+def test_every_route_of_an_app_with_the_hub_builds_as_fastapi_builds_it(hub_on, world: World) -> None:
+    assert "/api/hub/{provider}/sign-in" in build_every_route(world.client.app)
 
 
 def test_rebuilding_without_the_hub_drops_its_reader(hub_on, world: World, monkeypatch) -> None:

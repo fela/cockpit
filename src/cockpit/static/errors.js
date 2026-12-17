@@ -132,6 +132,8 @@
   const scopeKey = scoped ? `${scope}.${scopeUntil}` : "unscoped";
   const OUTBOX = `cockpit.outbox.${scopeKey}.`;
   const PUT_BACK = "cockpit.put-back";
+  // A Take back's images and files, applied by a page without the board's reply boxes, wait here for the board.
+  const UNSENT_FILES = "cockpit.unsent-files";
   const PAGE_LOCK = `cockpit-page:${scopeKey}:`;
   const PAGE_ID = crypto.randomUUID();
   // An action left behind longer than this is not sent: what the user meant a day ago may no longer hold.
@@ -158,7 +160,7 @@
   function queuedAction(path, method) {
     if (typeof path !== "string" || !path.startsWith("/api/") || path.includes("?") || path.includes("#")) return false;
     if (partAction(path, method)) return true;
-    if (method === "PUT") return /^\/api\/(?:goals|inbox-settings|settings|team|timezone|spec|skills\/[^/]+|item-pages\/\d+\/choices)$/.test(path);
+    if (method === "PUT") return /^\/api\/(?:goals|inbox-settings|model-picker|settings|team|timezone|spec|skills\/[^/]+|item-pages\/\d+\/choices)$/.test(path);
     if (method === "PATCH") return /^\/api\/items\/\d+$/.test(path);
     if (method === "DELETE") return /^\/api\/(?:steps\/\d+\/writing|page-comments\/\d+|writing\/\d+)$/.test(path);
     if (method !== "POST") return false;
@@ -793,7 +795,7 @@
     if (answer.response.status === 401) return false;
     forget(action);
     if (!answer.response.ok) notSent(entry, answer.data.detail || `Cockpit answered ${answer.response.status}`);
-    else answered(entry, answer.data);
+    else await answered(entry, answer.data);
     return true;
   }
 
@@ -871,9 +873,10 @@
     const back = [data.unsent, words && words.back && words.text].filter(Boolean).join("\n\n");
     if (!words || !(back || data.unsent_to)) return;
     const event = new CustomEvent("cockpit:left-answered", { cancelable: true, detail: { path: entry.path, data, words, back } });
-    if (!dispatchEvent(event)) return;
+    if (!dispatchEvent(event)) return event.detail.writing;
     if (!writesElsewhere(words)) {
       putBack(words, back);
+      if (data.unsent_images) return putBackFiles(words.key, data);
       return;
     }
     // A box that writes to another To since keeps its words, To and picks; the words taken back stay in the
@@ -924,6 +927,23 @@
     }
   }
 
+  // A Take back's images and files go back above the box `key` too. The board holds the files above a box only in its
+  // memory, so they wait in storage (UNSENT_FILES) until a board tab takes them (app.js `takeUnsentFiles`). Both add
+  // and take under the lock named after that storage: a board tab that empties it between this read and this write
+  // would drop these files. Resolves once they are in storage.
+  function putBackFiles(key, data) {
+    if (!data.unsent_images.length && !data.unsent_files.length) return Promise.resolve();
+    return navigator.locks.request(UNSENT_FILES, () => {
+      try {
+        const waiting = JSON.parse(localStorage.getItem(UNSENT_FILES) || "[]");
+        const files = { key, item_id: data.item_id, unsent_images: data.unsent_images, unsent_files: data.unsent_files };
+        localStorage.setItem(UNSENT_FILES, JSON.stringify([...waiting, files]));
+      } catch (failure) {
+        logError("putting back the files of a Take back left by a closed page", failure);
+      }
+    });
+  }
+
   // Tells the other tabs that words went back into the draft `key` (PUT_BACK), so one where the user types in that
   // box adds them to it (app.js); a tab that only reads the drafts would take the box's stored text instead.
   // `after`: the draft with the words, which a box that took the stored drafts already holds.
@@ -949,9 +969,11 @@
     const text = await response.text();
     try {
       return JSON.parse(text);
-    } catch (failure) {
+    } catch {
       if (!response.ok) return {};
-      throw new Error(`Cockpit answered ${response.status} with no JSON: ${JSON.stringify(text.slice(0, 80))}`, { cause: failure });
+      // The text stays out of the error, whose message and stack reach the logs: an answer can hold a secret link.
+      // The parser's own error quotes the text, so it is left off as the cause.
+      throw new Error(`Cockpit answered ${response.status} with no JSON (${text.length} characters)`);
     }
   }
 
@@ -1090,6 +1112,7 @@
   window.holdLeave = holdLeave;
   window.beforeSend = beforeSend;
   window.tellPutBack = tellPutBack;
+  window.putBackFiles = putBackFiles;
   window.unsentTarget = unsentTarget;
   window.TRY_MS = TRY_MS;
   window.answerJson = answerJson;

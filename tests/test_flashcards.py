@@ -124,6 +124,74 @@ def test_parse_reads_sections_and_refuses_bad_files(cards: Path) -> None:
     path.write_text(card_text("founding-date", "history", created="2026-12-01T10:00:00"), encoding="utf-8")
     with pytest.raises(flashcards.CardError, match="no time zone"):
         flashcards.parse(cards, path)
+    path.write_text(card_text("founding-date", "history", status="acitve"), encoding="utf-8")
+    with pytest.raises(flashcards.CardError, match="status 'acitve' is not one of draft, active, suspended, dropped"):
+        flashcards.parse(cards, path)
+
+
+def test_a_card_with_an_unknown_status_is_left_out_and_the_cards_page_still_lists_the_rest(fc_world: World, cards: Path,
+                                                                                             caplog) -> None:
+    write_card(cards, "status-typo", status="acitve")
+    write_card(cards, "founding-date")
+    response = fc_world.client.get("/api/flashcards/cards", headers=fc_world.user())
+    assert response.status_code == 200, response.text
+    assert [card["id"] for card in response.json()["cards"]] == ["founding-date"]
+    assert "status-typo.md is left out of reviews: status 'acitve'" in caplog.text
+
+
+def test_a_card_deleted_between_the_listing_and_its_read_is_left_out(cards: Path, monkeypatch) -> None:
+    write_card(cards, "founding-date")
+    listed = [*sorted(cards.glob("cards/*/*.md")), cards / "cards" / "history" / "deleted.md"]
+    monkeypatch.setattr(Path, "glob", lambda self, pattern: iter(listed))
+    assert list(flashcards.Deck(cards).cards()) == ["founding-date"]
+
+
+def test_a_card_gone_at_its_read_is_read_again_once_it_is_back(cards: Path, monkeypatch) -> None:
+    write_card(cards, "founding-date")
+    deck = flashcards.Deck(cards)
+    parse = flashcards.parse
+
+    def gone(repo: Path, path: Path) -> flashcards.Card:
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(flashcards, "parse", gone)
+    assert deck.cards() == {}
+    monkeypatch.setattr(flashcards, "parse", parse)
+    assert list(deck.cards()) == ["founding-date"]
+
+
+def test_an_id_two_decks_share_is_left_out_until_one_copy_is_gone(cards: Path, caplog) -> None:
+    write_card(cards, "same", deck="history")
+    write_card(cards, "same", deck="notes")
+    write_card(cards, "other")
+    deck = flashcards.Deck(cards)
+    assert list(deck.cards()) == ["other"]
+    # Read again, the clash is still there but logged only once.
+    assert list(deck.cards()) == ["other"]
+    clashes = [record for record in caplog.records if "flashcard id same is left out" in record.getMessage()]
+    assert len(clashes) == 1 and clashes[0].levelname == "ERROR"
+    assert "cards/history/same.md" in clashes[0].getMessage() and "cards/notes/same.md" in clashes[0].getMessage()
+    third = write_card(cards, "same", deck="spanish")
+    assert list(deck.cards()) == ["other"]
+    assert "spanish/same.md" in caplog.records[-1].getMessage()
+    third.unlink()
+    git(cards, "rm", "-q", "--", "cards/notes/same.md")
+    assert sorted(deck.cards()) == ["other", "same"] and deck.card("same").deck == "history"
+
+
+def test_a_rating_for_a_shared_id_writes_nothing_and_the_history_comes_back_with_the_card(fc_world: World,
+                                                                                          cards: Path) -> None:
+    write_card(cards, "same")
+    post(fc_world, "review", review_body("same"))
+    write_card(cards, "same", deck="notes")
+    assert "same" not in [card["id"] for card in fc_world.client.get(
+        "/api/flashcards/cards", headers=fc_world.user()).json()["cards"]]
+    post(fc_world, "review", review_body("same"), status=404)
+    conn = db.connect(fc_world.db_path)
+    assert conn.execute("SELECT COUNT(*) FROM flashcard_reviews WHERE card_id = 'same'").fetchone()[0] == 1
+    git(cards, "rm", "-q", "--", "cards/notes/same.md")
+    listed = {card["id"]: card for card in fc_world.client.get("/api/flashcards/cards", headers=fc_world.user()).json()["cards"]}
+    assert listed["same"]["deck"] == "history" and listed["same"]["state"]["state"] == 2
 
 
 def test_parse_reads_numbered_versions_and_refuses_gaps(cards: Path) -> None:
@@ -312,6 +380,8 @@ def test_a_deck_or_tag_set_to_less_often_gets_fewer_turns(cards: Path, tmp_path:
     assert less("tag", "lang::es::grammar", True, 3000) == {"decks": [], "tags": ["lang::es::grammar"]}
     assert shown_ids(conn, deck) == ["es-v1", "rome-a", "it-a", "es-v2", "rome-b", "es-g1", "es-g2"]
     assert less("tag", "lang::es", True, 3000)["tags"] == ["lang::es", "lang::es::grammar"]
+    # With every Spanish card less often through its tag, the deck waits as a less often deck does.
+    assert shown_ids(conn, deck) == ["rome-a", "it-a", "rome-b", "es-v1", "es-g1", "es-v2", "es-g2"]
     assert flashcards.card_list(conn, deck.cards(), NOW, ZONE, UNLIMITED)["less"] == {
         "decks": [], "tags": ["lang::es", "lang::es::grammar"]}
 
@@ -390,6 +460,37 @@ def test_a_less_often_tag_keeps_its_turns_review_after_review(cards: Path, tmp_p
     spanish = [turns[tag] for _, tag in groups[2:6]]
     assert max(spanish) - min(spanish) <= 1 and abs(turns["lang::it::idiom"] - turns["history::dates"]) <= 1, turns
     assert 2 <= turns["lang::es::grammar"] <= min(spanish) / 2, turns
+
+def test_a_less_often_tag_leaves_its_deck_its_share(cards: Path, tmp_path: Path) -> None:
+    groups = [("french", "lang::fr::idiom"), ("portuguese", "lang::pt::vocab"), ("portuguese", "lang::pt::grammar")]
+    for deck, tag in groups:
+        for n in range(60):
+            path = cards / "cards" / deck / f"{tag.replace('::', '-')}-{n}.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(card_text(path.stem, deck, confirmed="2026-11-02T08:00:00Z", tags=f"[{tag}]"),
+                            encoding="utf-8")
+    git(cards, "add", "-A")
+    git(cards, "commit", "-q", "-m", "Add cards")
+    conn = db.connect(tmp_path / "cockpit.db")
+    db.migrate(conn)
+    flashcards.create_tables(conn)
+    known = flashcards.Deck(cards).cards()
+    for card_id in known:
+        conn.execute("INSERT INTO flashcard_states VALUES (?, ?, '', '')", (card_id, flashcards.json.dumps(
+            fsrs(2, NOW - timedelta(minutes=1), NOW - timedelta(days=5)))))
+    flashcards.save_less(conn, known, flashcards.Less(kind="tag", name="lang::pt::grammar", less=True, at=1000))
+    turns = {tag: 0 for _, tag in groups}
+    for _ in range(100):
+        card = known[flashcards.board(conn, known, NOW, ZONE, UNLIMITED)["cards"][0]["id"]]
+        turns[card.tags[0]] += 1
+        conn.execute(
+            """INSERT INTO flashcard_reviews (card_id, reviewed_at, kind, rating, state_after, scheduler, version)
+               VALUES (?, ?, 'review', 3, '{}', '', '')""", (card.id, flashcards.iso(NOW)))
+        flashcards._save_state(conn, card.id, fsrs(2, NOW + timedelta(days=3), NOW))
+    # Portuguese keeps half the turns; its grammar's fewer turns go to its vocabulary, not to French.
+    assert turns["lang::fr::idiom"] == 50, turns
+    assert 3 * turns["lang::pt::grammar"] - 3 <= turns["lang::pt::vocab"] <= 3 * turns["lang::pt::grammar"] + 3, turns
+
 
 def test_a_less_often_tag_takes_its_turns_among_many(cards: Path) -> None:
     def card(card_id: str, tag: str, minute: int) -> flashcards.Card:
@@ -767,6 +868,150 @@ def test_ask_for_a_change_messages_the_flashcards_session(fc_world: World, cards
     assert message["item_id"] == item["id"]
 
 
+def test_a_change_request_without_a_rating_leaves_the_schedule(fc_world: World, cards: Path) -> None:
+    write_card(cards, "fresh", more="\n## Front 2\n\nSecond?\n\n## Back 2\n\nTwo.\n")
+    item = put_item(fc_world, key=SESSION_KEY, title="Flashcards", sessions=["0b7a2c4e-1f3d-4e5a-9b6c-7d8e9f0a1b2c"])
+    post(fc_world, "change", {"card_id": "fresh", "card_version": 2, "comment": "  Say when it matters most. "})
+    conn = db.connect(fc_world.db_path)
+    try:
+        message = conn.execute("SELECT * FROM messages ORDER BY id DESC").fetchone()
+        assert conn.execute("SELECT COUNT(*) FROM flashcard_reviews").fetchone()[0] == 0
+    finally:
+        conn.close()
+    assert message["text"] == ("Flashcard change request for `fresh` (cards/history/fresh.md), shown as version 2, "
+                               "not rated:\n\nSay when it matters most.")
+    assert message["item_id"] == item["id"]
+    shown = board(fc_world)
+    assert shown["cards"] == []
+    assert [(held["id"], held["deck"], held["front"]) for held in shown["held"]] == [
+        ("fresh", "history", "<p>Who founded <em>Rome</em>?</p>\n")]
+    post(fc_world, "change", {"card_id": "fresh", "card_version": 1, "comment": "   "}, status=400)
+    post(fc_world, "change", {"card_id": "gone", "card_version": 1, "comment": "Hm."}, status=404)
+
+
+def test_a_card_sent_for_a_change_comes_back_after_short_term_cards_once_its_text_changes(fc_world: World,
+                                                                                         cards: Path) -> None:
+    put_item(fc_world, key=SESSION_KEY, title="Flashcards", sessions=["0b7a2c4e-1f3d-4e5a-9b6c-7d8e9f0a1b2c"])
+    write_card(cards, "older", created="2026-11-01T10:00:00Z")
+    write_card(cards, "fresh")
+    post(fc_world, "change", {"card_id": "fresh", "card_version": 1, "comment": "Say when."})
+    assert [card["id"] for card in board(fc_world)["cards"]] == ["older"]
+    # Confirming or pausing it is no edit of its text: it keeps waiting.
+    write_card(cards, "fresh", confirmed="2026-12-14T10:00:00Z")
+    assert [card["id"] for card in board(fc_world)["cards"]] == ["older"]
+    write_card(cards, "fresh", back="Romulus, in 753 BC.")
+    shown = board(fc_world)
+    assert [card["id"] for card in shown["cards"]][:1] == ["fresh"] and shown["held"] == []
+    # Its rating ends the wait for good.
+    post(fc_world, "review", review_body("fresh"))
+    write_card(cards, "fresh", back="Romulus.")
+    assert "fresh" not in [card["id"] for card in board(fc_world)["cards"]]
+
+
+def test_edited_cards_come_after_short_term_cards_and_a_brought_back_card_first(cards: Path, tmp_path: Path) -> None:
+    for card_id in ("edited-plain", "short", "edited-short", "plain", "waiting"):
+        write_card(cards, card_id, confirmed="2026-11-02T08:00:00Z")
+    conn = db.connect(tmp_path / "cockpit.db")
+    db.migrate(conn)
+    flashcards.create_tables(conn)
+    states = {"edited-plain": fsrs(2, NOW - timedelta(days=1), NOW - timedelta(days=4)),
+              "short": fsrs(1, NOW - timedelta(minutes=1), NOW - timedelta(minutes=5)),
+              "edited-short": fsrs(3, NOW - timedelta(minutes=2), NOW - timedelta(minutes=10)),
+              "plain": fsrs(2, NOW - timedelta(days=2), NOW - timedelta(days=5)),
+              "waiting": fsrs(2, NOW - timedelta(days=3), NOW - timedelta(days=6))}
+    for card_id, state in states.items():
+        conn.execute("INSERT INTO flashcard_states VALUES (?, ?, '', '')", (card_id, flashcards.json.dumps(state)))
+    deck = flashcards.Deck(cards)
+    known = deck.cards()
+    holds = {"edited-plain": "older text", "edited-short": "older text", "waiting": flashcards._text(known["waiting"])}
+    for card_id, text in holds.items():
+        conn.execute("INSERT INTO flashcard_change_holds VALUES (?, ?, ?)", (card_id, text, "2026-12-03T11:00:00Z"))
+    shown = flashcards.board(conn, known, NOW, ZONE, UNLIMITED)
+    # The edited card still mid-session goes among the cards mid-session, by its due time.
+    assert [card["id"] for card in shown["cards"]] == ["edited-short", "short", "edited-plain", "plain"]
+    assert [card["id"] for card in shown["held"]] == ["waiting"]
+    flashcards._wake_card(conn, "plain", False)
+    shown = flashcards.board(conn, known, NOW, ZONE, UNLIMITED)
+    assert [card["id"] for card in shown["cards"]] == ["plain", "edited-short", "short", "edited-plain"]
+    assert [card["id"] for card in shown["held"]] == ["waiting"]
+
+
+def test_a_card_waiting_for_its_change_comes_back_on_a_press_or_leaves_with_a_drop(fc_world: World, cards: Path) -> None:
+    put_item(fc_world, key=SESSION_KEY, title="Flashcards", sessions=["0b7a2c4e-1f3d-4e5a-9b6c-7d8e9f0a1b2c"])
+    write_card(cards, "fresh")
+    write_card(cards, "other")
+    post(fc_world, "change", {"card_id": "fresh", "card_version": 1, "comment": "Say when."})
+    assert post(fc_world, "end-hold", {"card_id": "fresh"}) == {"ok": True}
+    shown = board(fc_world)
+    assert shown["cards"][0]["id"] == "fresh" and shown["held"] == []
+    post(fc_world, "end-hold", {"card_id": "fresh"}, 409)
+    post(fc_world, "change", {"card_id": "other", "card_version": 1, "comment": "Hm."})
+    post(fc_world, "drop", {"card_id": "other", "dropped": True})
+    post(fc_world, "drop", {"card_id": "other", "dropped": False})
+    shown = board(fc_world)
+    assert shown["held"] == [] and "other" in [card["id"] for card in shown["cards"]]
+
+
+def test_a_new_card_brought_back_from_its_change_shows_past_the_day_s_limit(fc_world: World, cards: Path,
+                                                                            monkeypatch) -> None:
+    monkeypatch.setattr(flashcards, "NEW_PER_DAY", 1)
+    put_item(fc_world, key=SESSION_KEY, title="Flashcards", sessions=["0b7a2c4e-1f3d-4e5a-9b6c-7d8e9f0a1b2c"])
+    write_card(cards, "it-a", deck="italian", created="2026-12-01T10:00:00Z")
+    write_card(cards, "it-b", deck="italian", created="2026-12-02T10:00:00Z")
+    write_card(cards, "it-c", deck="italian", created="2026-12-03T10:00:00Z")
+    write_card(cards, "it-d", deck="italian", created="2026-12-04T10:00:00Z")
+    post(fc_world, "change", {"card_id": "it-a", "card_version": 1, "comment": "Say when."})
+    post(fc_world, "change", {"card_id": "it-d", "card_version": 1, "comment": "Say where."})
+    post(fc_world, "review", review_body("it-b"))
+    [asking] = board(fc_world)["cards"]
+    assert asking["id"] == "it-c"
+    post(fc_world, "new-today", {"day": asking["ask_more"]["day"], "more": 0, "enough": True})
+    assert board(fc_world)["cards"] == []
+    # An ordinary wake, as Undo of a Drop, keeps today's limit.
+    post(fc_world, "drop", {"card_id": "it-c", "dropped": True})
+    post(fc_world, "drop", {"card_id": "it-c", "dropped": False})
+    assert board(fc_world)["cards"] == []
+    post(fc_world, "end-hold", {"card_id": "it-a"})
+    assert [(card["id"], "ask_more" in card) for card in board(fc_world)["cards"]] == [("it-a", False)]
+    # A second card brought back joins the first instead of taking its place.
+    post(fc_world, "end-hold", {"card_id": "it-d"})
+    assert [(card["id"], "ask_more" in card) for card in board(fc_world)["cards"]] == [("it-d", False), ("it-a", False)]
+    # Dropping a brought-back card on the Cards page ends its pass, so bringing it back there keeps today's limit.
+    post(fc_world, "status", {"card_id": "it-a", "was": "active", "status": "dropped"})
+    post(fc_world, "status", {"card_id": "it-a", "was": "dropped", "status": "active"})
+    assert [card["id"] for card in board(fc_world)["cards"]] == ["it-d"]
+
+
+def test_the_ask_for_more_new_cards_leaves_out_a_brought_back_card(fc_world: World, cards: Path, monkeypatch) -> None:
+    monkeypatch.setattr(flashcards, "NEW_PER_DAY", 1)
+    put_item(fc_world, key=SESSION_KEY, title="Flashcards", sessions=["0b7a2c4e-1f3d-4e5a-9b6c-7d8e9f0a1b2c"])
+    write_card(cards, "it-a", deck="italian", created="2026-12-01T10:00:00Z")
+    write_card(cards, "it-b", deck="italian", created="2026-12-02T10:00:00Z")
+    write_card(cards, "it-c", deck="italian", created="2026-12-03T10:00:00Z")
+    post(fc_world, "change", {"card_id": "it-a", "card_version": 1, "comment": "Say when."})
+    post(fc_world, "review", review_body("it-b"))
+    post(fc_world, "end-hold", {"card_id": "it-a"})
+    assert [(card["id"], card.get("ask_more", {}).get("waiting")) for card in board(fc_world)["cards"]] == [
+        ("it-a", None), ("it-c", 1)]
+
+
+def test_taking_more_after_rating_brought_back_cards_past_the_limit_shows_that_many_more(fc_world: World, cards: Path,
+                                                                                        monkeypatch) -> None:
+    monkeypatch.setattr(flashcards, "NEW_PER_DAY", 1)
+    put_item(fc_world, key=SESSION_KEY, title="Flashcards", sessions=["0b7a2c4e-1f3d-4e5a-9b6c-7d8e9f0a1b2c"])
+    for name, day in (("it-a", 1), ("it-b", 2), ("it-c", 3), ("it-d", 4)):
+        write_card(cards, name, deck="italian", created=f"2026-12-0{day}T10:00:00Z")
+    post(fc_world, "change", {"card_id": "it-a", "card_version": 1, "comment": "Say when."})
+    post(fc_world, "review", review_body("it-b"))
+    post(fc_world, "end-hold", {"card_id": "it-a"})
+    post(fc_world, "review", review_body("it-a"))
+    # Two new cards rated against a limit of one.
+    [asking] = board(fc_world)["cards"]
+    assert (asking["id"], asking["ask_more"]["today"], asking["ask_more"]["waiting"]) == ("it-c", 1, 2)
+    assert post(fc_world, "new-today", {"day": asking["ask_more"]["day"], "more": 1, "enough": False})["today"] == 3
+    assert [(card["id"], "ask_more" in card) for card in board(fc_world)["cards"]] == [("it-c", False), ("it-d", True)]
+
+
 def test_undo_takes_back_a_first_rating_and_its_looks_good(fc_world: World, cards: Path, monkeypatch) -> None:
     monkeypatch.setattr(flashcards, "NEW_PER_DAY", 1)
     # The Italian deck counts toward the new-card limit; history has none.
@@ -799,7 +1044,7 @@ def test_undo_restores_the_schedule_and_leaves_a_later_rating(fc_world: World, c
     first = fsrs(1, datetime.now(UTC) - timedelta(minutes=1), datetime.now(UTC))
     post(fc_world, "review", review_body("fresh", state_after=first))
     again = fsrs(1, datetime.now(UTC) - timedelta(seconds=30), datetime.now(UTC))
-    # Looks good given at a later rating goes with that rating.
+    # A confirmation given at a later rating goes with that rating.
     post(fc_world, "review", review_body("fresh", rating=1, looks_good=True, state_before=first, state_after=again))
     assert "\nconfirmed:\n" not in path.read_text()
     assert post(fc_world, "undo-review", {"card_id": "fresh", "state_after": again, "looks_good": True}) == {"ok": True}
@@ -1150,7 +1395,7 @@ def test_with_a_flashcards_table_the_part_loads_and_tags_its_pages(fc_world: Wor
     try:
         assert {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE name LIKE 'flashcard%'")} == {
             "flashcard_states", "flashcard_reviews", "flashcard_reviews_by_card", "flashcard_snoozes",
-            "flashcard_deck_snoozes", "flashcard_tag_snoozes"}
+            "flashcard_deck_snoozes", "flashcard_tag_snoozes", "flashcard_change_holds"}
     finally:
         conn.close()
 
@@ -1175,6 +1420,20 @@ def test_a_missing_cards_folder_stops_cockpit_at_start(world: World, tmp_path: P
     monkeypatch.setattr(config, "setup", lambda: dataclasses.replace(setup, flashcards=config.FlashcardsSetup(
         cards=missing, unlimited_decks=frozenset(), change_item=SESSION_KEY)))
     with pytest.raises(config.SetupError, match=f"\\[flashcards\\].cards is {missing}, which is not a folder"):
+        client(world, parts.installed())
+
+
+@pytest.mark.parametrize("inside_checkout", [False, True])
+def test_a_cards_folder_that_is_not_a_checkouts_top_stops_cockpit_at_start(world: World, tmp_path: Path, monkeypatch,
+                                                                         inside_checkout: bool) -> None:
+    setup = config.setup()
+    folder = tmp_path / "outer" / "cards"
+    folder.mkdir(parents=True)
+    if inside_checkout:
+        git(tmp_path / "outer", "init", "-q", "-b", "main")
+    monkeypatch.setattr(config, "setup", lambda: dataclasses.replace(setup, flashcards=config.FlashcardsSetup(
+        cards=folder, unlimited_decks=frozenset(), change_item=SESSION_KEY)))
+    with pytest.raises(config.SetupError, match=f"\\[flashcards\\].cards is {folder}, which is not the top folder"):
         client(world, parts.installed())
 
 

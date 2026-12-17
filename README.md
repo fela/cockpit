@@ -139,7 +139,7 @@ Cockpit controls Codex threads it starts through `codex app-server`, using the C
 existing login. It starts and resumes threads with the `workspace-write` sandbox
 and `on-request` approvals. New sessions use the first model in
 `config.SESSION_OPTIONS` for their provider, at high effort: Opus 5.5 for Claude
-and Sol for Codex. The new-session menu can override model and effort; saved
+and GPT-6.3 Astra for Codex. The new-session menu can override model and effort; saved
 threads keep those choices. Cockpit supplies these defaults rather than using
 the CLI's default model.
 
@@ -342,10 +342,23 @@ Tab leaves the editor. The preference is saved per browser.
 
 ```bash
 uv sync --extra test
+.venv/bin/python -m pytest -q -p no:warnings --affected
 .venv/bin/python -m pytest -q -p no:warnings
 uvx ruff@0.17.3 check src tests
 uvx ty@0.0.89 check
 ```
+
+The first pytest line runs only the test files that the changes in the checkout
+can affect, and ends with the reason for up to 15 of them. The second runs
+every test and shares them among worker processes, at most one per processor.
+A run of fewer than 60 tests stays in one process, and `-n 0` keeps any run in
+one.
+`--affected` reads a map of what each test file uses. Schedule
+`.venv/bin/python -m tests.record --commit BRANCH --workers 4` to record the
+map for the branch that changes merge into; without a map `--affected` runs
+every test.
+[docs/TECH.md](docs/TECH.md#12-tests) has the rules and what `--affected` can
+miss.
 
 Python tests use temporary databases, fake agent processes and test configuration.
 The two Linux emergency-process checks require a systemd user session and skip

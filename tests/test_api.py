@@ -17,6 +17,7 @@ from typing import Any, Self
 
 import pytest
 import uvicorn.config
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from cockpit import app as app_module
@@ -365,15 +366,17 @@ def test_a_stronger_step_takes_the_place_of_a_weaker_one(world: World) -> None:
     assert medium["id"] in queue and quick["id"] in ready
 
 
-def test_a_long_step_the_user_snoozed_keeps_its_place(world: World) -> None:
+def test_a_woken_snooze_gives_its_place_to_a_stronger_step(world: World) -> None:
     put_item(world)
     snoozed = put_card(world, need="snoozed", ask="Snoozed long step", size="large", score=10)["step"]
     world.client.post(f"/api/steps/{snoozed['id']}/snooze", json={"until": "2099-01-01T08:00:00Z"}, headers=world.user())
     filler = [put_card(world, need=f"f{n}", ask=f"Filler {n}", size="medium", score=95)["step"] for n in range(4)]
     run_sql(world, "UPDATE steps SET snoozed_until = '2026-01-04T08:00:00Z' WHERE id = ?", (snoozed["id"],))
-    put_card(world, need="quick", ask="Quick step", size="small", score=90)
-    assert snoozed["id"] in queue_ids(world)[0]  # a woken snooze keeps the place it held
-    assert {step["id"] for step in filler} <= set(queue_ids(world)[0])
+    assert snoozed["id"] in queue_ids(world)[0]  # the place it held waited for it while it slept
+    quick = put_card(world, need="quick", ask="Quick step", size="small", score=90)["step"]
+    queue, ready = queue_ids(world)
+    assert quick["id"] in queue and ready == [snoozed["id"]]  # once woken, the snooze no longer holds the place
+    assert {step["id"] for step in filler} <= set(queue)
 
 
 def test_a_long_step_the_user_started_and_paused_keeps_its_place(world: World) -> None:
@@ -1762,7 +1765,9 @@ def test_an_agent_shares_an_html_page_on_an_item_that_user_opens_sandboxed(
     # The user opens it signed in; it runs in a sandbox of its own, away from Cockpit's cookie and API.
     served = world.client.get(f"/pages/{page['id']}")
     assert served.status_code == 200
-    assert served.text == REPORT
+    # With what its visitors saved (none yet) for its script, and as stored for an agent to edit (SPEC API-9).
+    assert served.text == REPORT + app_module.owner_answers_script([])
+    assert world.client.get(f"/api/item-pages/{page['id']}/html").text == REPORT
     assert served.headers["content-type"].startswith("text/html")
     assert served.headers["content-security-policy"] == app_module.PAGE_CSP
     assert "sandbox allow-scripts" in served.headers["content-security-policy"]
@@ -1780,7 +1785,7 @@ def test_an_agent_shares_an_html_page_on_an_item_that_user_opens_sandboxed(
                                       headers=world.agent("app-pr"))
     assert updated.status_code == 200, updated.text
     assert (updated.json()["id"], updated.json()["title"], updated.json()["url"]) == (page["id"], "Now", page["url"])
-    assert world.client.get(f"/pages/{page['id']}").text == new
+    assert world.client.get(f"/api/item-pages/{page['id']}/html").text == new
     other = agent_client(world).put(f"/api/item-pages/{page['id']}", json={"title": "Mine", "html": REPORT},
                                     headers=world.agent("sweep"))
     assert other.status_code == 403 and "only pages it added" in other.json()["detail"]
@@ -2128,7 +2133,8 @@ def test_a_step_shows_a_page_or_image_of_its_item_as_a_figure(world: World) -> N
     identity = world.client.get("/api/offline/session").json()
     root = f'<html data-offline-user="{identity["user"]}" data-offline-until="{identity["until"]}" data-offline-helper="1">'
     scoped_report = REPORT.replace("<!doctype html>", "<!doctype html>" + root, 1)
-    assert served.text == scoped_report + app_module.FIGURE_SIZE_SCRIPT + app_module.FIGURE_LINK_SCRIPT + app_module.PAGE_CHOICES_SCRIPT
+    assert served.text == (scoped_report + app_module.FIGURE_SIZE_SCRIPT + app_module.FIGURE_LINK_SCRIPT
+                           + app_module.PAGE_CHOICES_SCRIPT + app_module.owner_answers_script([]))
     policy = served.headers["content-security-policy"]
     assert policy == app_module.PAGE_CSP.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
     assert "sandbox allow-scripts" in policy and "allow-same-origin" not in policy
@@ -3127,7 +3133,10 @@ def signed_in_visitor(world: World, email: str) -> TestClient:
 
 def share(world: World, page: dict, access: str, people: list[str] | None = None, client: TestClient | None = None,
           headers: dict | None = None):
-    body: dict = {"access": access, "revision": page["revision"]}
+    # Who could open the page as the user last read it, as the Share menu sends it.
+    seen = next(entry for entry in world.client.get("/api/pages").json()["pages"] if entry["id"] == page["id"])
+    body: dict = {"access": access, "revision": page["revision"],
+                  "seen": {"access": seen["access"], "people": seen["people"]}}
     if people is not None:
         body["people"] = people
     return (client or world.client).put(f"/api/item-pages/{page['id']}/sharing", json=body,
@@ -3171,8 +3180,8 @@ def test_the_user_shares_a_page_with_specific_people_and_only_they_get_in(world:
     for email in ("analee@gmail.com", "a.n.a.lee@googlemail.com", "kim@example.org", EMAIL):
         served = signed_in_visitor(world, email).get(path)
         assert served.status_code == 200, email
-        assert served.text == REPORT
-        assert served.headers["content-security-policy"] == app_module.PUBLIC_PAGE_CSP
+        assert served.text.startswith(REPORT + "<script>(() => { const url = ")
+        assert served.headers["content-security-policy"].startswith(app_module.PUBLIC_PAGE_CSP + "; connect-src ")
     # Gmail's rules don't stretch to other domains.
     assert signed_in_visitor(world, "k.im@example.org").get(path).status_code == 403
 
@@ -3243,13 +3252,48 @@ def test_sharing_refuses_a_page_that_changed_and_a_missing_list(world: World) ->
     item = put_item(world)
     page = add_page(world, item["id"], "app-pr", "Report", REPORT).json()
     stale = world.client.put(f"/api/item-pages/{page['id']}/sharing",
-                             json={"access": "anyone", "revision": page["revision"] + 1}, headers=world.user())
+                             json={"access": "anyone", "revision": page["revision"] + 1,
+                                   "seen": {"access": "me", "people": []}}, headers=world.user())
     assert stale.status_code == 409
     null = world.client.put(f"/api/item-pages/{page['id']}/sharing",
                             json={"access": "people", "revision": page["revision"], "people": None},
                             headers=world.user())
     assert null.status_code == 400
     assert share(world, page, "everyone").status_code in {400, 422}
+
+
+def test_sharing_refuses_a_change_made_from_an_older_copy(world: World) -> None:
+    item = put_item(world)
+    page = add_page(world, item["id"], "app-pr", "Report", REPORT).json()
+    path = public_path(share(world, page, "people", ["ana@example.org", "kim@example.org"]).json())
+    both = {"access": "people", "people": ["ana@example.org", "kim@example.org"]}
+
+    def put(access: str, people: list[str] | None, seen: dict):
+        body = {"access": access, "revision": page["revision"], "seen": seen} | ({"people": people} if people else {})
+        return world.client.put(f"/api/item-pages/{page['id']}/sharing", json=body, headers=world.user())
+
+    # One tab removes Ana. Another, still showing both, removes Kim: its list would let Ana back in.
+    removed = put("people", ["kim@example.org"], both)
+    assert removed.status_code == 200, removed.text
+    stale = put("people", ["ana@example.org"], both)
+    assert stale.status_code == 409, stale.text
+    assert "changed meanwhile" in stale.json()["detail"]
+    assert signed_in_visitor(world, "ana@example.org").get(path).status_code == 403
+    assert signed_in_visitor(world, "kim@example.org").get(path).status_code == 200
+    # The same change sent again, as a page does after a lost answer, finds it done.
+    assert put("people", ["kim@example.org"], both).status_code == 200
+
+    # One tab stops the sharing; another, still showing Kim, opens it to anyone or adds someone.
+    kim = {"access": "people", "people": ["kim@example.org"]}
+    assert put("me", None, kim).status_code == 200
+    assert put("anyone", None, kim).status_code == 409
+    assert put("people", ["kim@example.org", "lee@example.org"], kim).status_code == 409
+    assert world.client.get("/api/pages").json()["pages"][0]["access"] == "me"
+
+    # The user's changes say what they started from.
+    unsaid = world.client.put(f"/api/item-pages/{page['id']}/sharing",
+                              json={"access": "anyone", "revision": page["revision"]}, headers=world.user())
+    assert unsaid.status_code == 400
 
 
 def test_a_visitor_signs_in_with_google_and_comes_back_to_the_page(world: World) -> None:
@@ -3299,7 +3343,7 @@ def test_a_visitor_signs_in_with_google_and_comes_back_to_the_page(world: World)
     assert "Secure" in visitor_cookie and "HttpOnly" in visitor_cookie and "SameSite=Lax" in visitor_cookie
     assert any(value.startswith(auth.VISITOR_SIGN_IN_COOKIE + "=;") for value in set_cookies)
     browser.cookies.set(auth.VISITOR_COOKIE, done.cookies[auth.VISITOR_COOKIE])
-    assert browser.get(path).text == REPORT
+    assert browser.get(path).text.startswith(REPORT + "<script>")
 
     # Signing out needs the public host's own page to ask.
     assert browser.post(app_module.PUBLIC_SIGN_OUT_PATH).status_code == 404
@@ -3363,6 +3407,42 @@ def test_the_visitor_cookie_is_signed_and_expires() -> None:
     assert auth.visitor_cookie_email(f"{encoded}.{int(expires) + 1}.{signature}", key, 1_999_999_999) is None
     for junk in (None, "", "x", "a.b.c"):
         assert auth.visitor_cookie_email(junk, key, 1_999_999_999) is None
+
+
+def test_every_route_builds_as_fastapi_builds_it(world: World) -> None:
+    """Tests build a route on its first use (shared_app_building in tests/conftest.py). Here every route of the app
+    is built, so a route FastAPI cannot build fails a test, and the parts set ahead of building match FastAPI's."""
+    routes = [route for route in world.client.app.routes if isinstance(route, APIRoute)]
+    assert len(routes) > 200
+
+    def parts(route: APIRoute) -> tuple:
+        return (route.path, route.name, route.methods, route.path_regex, route.path_format, route.param_convertors,
+                route.endpoint)
+
+    ahead = [parts(route) for route in routes]
+    unbuilt = [route.path for route in routes if "dependant" not in vars(route)]
+    for route in routes:
+        assert route.dependant.call is route.endpoint and callable(route.app)
+    assert len(unbuilt) > 200 and [parts(route) for route in routes] == ahead
+
+
+def test_a_database_a_newer_cockpit_changed_starts_and_warns_on_the_page(world: World, caplog) -> None:
+    newer = len(db.MIGRATIONS) + 1
+    run_sql(world, f"PRAGMA user_version = {newer}")
+    conn = db.connect(world.db_path)
+    try:
+        with caplog.at_level(logging.WARNING, logger="cockpit.db"):
+            db.migrate(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == newer
+    finally:
+        conn.close()
+    assert f"The database is at version {newer}, newer than this code's {len(db.MIGRATIONS)}" in caplog.text
+    warning = f"Database version {newer} is newer than this Cockpit supports ({len(db.MIGRATIONS)})."
+    assert any(text.startswith(warning) for text in world.client.get("/api/state").json()["warnings"])
+    board = agent_client(world).get("/api/sweeps/board", headers=world.agent("sweeper")).json()
+    assert any(text.startswith(warning) for text in board["warnings"])
+    run_sql(world, f"PRAGMA user_version = {len(db.MIGRATIONS)}")
+    assert not any("newer Cockpit" in text for text in world.client.get("/api/state").json()["warnings"])
 
 
 def test_local_titles_fill_only_missing_chip_titles(world: World, monkeypatch, tmp_path) -> None:

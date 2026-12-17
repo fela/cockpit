@@ -202,6 +202,9 @@
     tipFor = el;
     tipVia = via;
     for (const animation of tip.getAnimations()) animation.cancel();
+    // A modal dialog sits above everything else on the page, so a tooltip for something in it goes inside it.
+    const host = el.closest("dialog:modal") || document.body;
+    if (tip.parentElement !== host) host.append(tip);
     tip.hidden = false;
     const below = placeTip(el);
     if (!instant) {
@@ -639,6 +642,8 @@
   // within COVER_MS of the call (an action that drew nothing leaves no cover behind for a later one).
   let coveredAt = -Infinity;
   const COVER_MS = 1000;
+  // Set by fromTop(): the next redraw the user's action brings, within COVER_MS, shows Next up from its top (UI-64).
+  let topAt = -Infinity;
   let wasHidden = document.hidden;
   let keyAt = -Infinity;
   let pressed = null;
@@ -1479,7 +1484,7 @@
   // margin takes the height, so the text stays put. Something that grows above it later takes the
   // room first. The room goes while the tab is hidden, and once the user scrolls it out of view above,
   // by scrolling back the same height, so that column holds still.
-  const COLUMN_ROOM = ".layout > .primary, .layout > .side";
+  const COLUMN_ROOM = ".layout > .primary";
   let userScrollAt = -Infinity;
   let roomTimer = 0;
 
@@ -1540,11 +1545,23 @@
     const card = block && block.closest("[data-parts]");
     if (!card || card.closest(".motion-ghost")) return null;
     const words = blockWords(block);
-    return words ? { part: { card: keyOf(card), tag: block.tagName, words }, top: block.getBoundingClientRect().top } : null;
+    return words ? { part: { card: keyOf(card), tag: block.tagName, words }, top: restingTop(block) } : null;
   }
 
   function nearAnchor(el) {
-    return { key: keyOf(el), nested: Boolean(el.parentElement.closest(KEYED)), top: el.getBoundingClientRect().top };
+    return { key: keyOf(el), nested: Boolean(el.parentElement.closest(KEYED)), top: restingTop(el) };
+  }
+
+  // Where an element shows once the slides of what is entering around it (enter()) end. A redraw during a card's
+  // slide in would otherwise hold the card at its lowered top, and read the rest of the slide as something going
+  // above it, which a poll keeps as room at the column's top (UI-16).
+  function restingTop(el) {
+    let top = el.getBoundingClientRect().top;
+    for (let node = el; node; node = node.parentElement) {
+      if (!node.getAnimations().some((animation) => live(animation) && kindOf(animation) === "enter")) continue;
+      top -= parseFloat(getComputedStyle(node).translate.split(" ")[1] || "0");
+    }
+    return top;
   }
 
   // What the page holds still, best first: the field the user types in; what the pointer rests on in the
@@ -1556,7 +1573,7 @@
     const focused = document.activeElement;
     if (focused instanceof Element && focused.matches(FIELDS)) {
       const rect = focused.getBoundingClientRect();
-      if (rect.height && rect.bottom > 0 && rect.top < window.innerHeight) candidates.push({ field: focused, fieldKey: focused.dataset.key, top: rect.top });
+      if (rect.height && rect.bottom > 0 && rect.top < window.innerHeight) candidates.push({ field: focused, fieldKey: focused.dataset.key, top: restingTop(focused) });
     }
     const line = headerLine();
     const { column, at, el: under } = pointed();
@@ -1585,8 +1602,8 @@
       const { top, height } = el.getBoundingClientRect();
       if (!height || top < line || top >= window.innerHeight) continue;
       const own = Boolean(first && first.contains(el));
-      if (el.matches("section")) shown.push({ id: el.id, top, own });
-      else if (!el.parentElement.closest(KEYED) && !el.closest(".motion-ghost")) shown.push({ key: keyOf(el), nested: false, top, own });
+      if (el.matches("section")) shown.push({ id: el.id, top: restingTop(el), own });
+      else if (!el.parentElement.closest(KEYED) && !el.closest(".motion-ghost")) shown.push({ key: keyOf(el), nested: false, top: restingTop(el), own });
     }
     shown.sort((a, b) => (b.own - a.own) || (a.top - b.top));
     candidates.push(...shown);
@@ -1632,7 +1649,7 @@
     const column = el.closest(COLUMN_ROOM);
     const correct = () => {
       if (!el.isConnected) return false;
-      let off = el.getBoundingClientRect().top - top;
+      let off = restingTop(el) - top;
       // Something grew above: the column's kept room gives way first.
       if (off > 0.5 && column && roomOf(column)) {
         const taken = Math.min(off, roomOf(column));
@@ -1641,7 +1658,7 @@
       }
       if (Math.abs(off) >= 0.5) window.scrollBy({ top: off, behavior: "instant" });
       // Something went above, more than the page can scroll back: the column keeps its room.
-      const short = top - el.getBoundingClientRect().top;
+      const short = top - restingTop(el);
       if (cause === "poll" && column && short > 0.5) setRoom(column, roomOf(column) + short);
       return true;
     };
@@ -1770,7 +1787,11 @@
     // A page catching up after the tab came back (app.js, UI-60) draws what changed meanwhile as the tab's return does.
     const returned = wasHidden || document.body.classList.contains("catching-up");
     const covered = cause === "action" && performance.now() - coveredAt < COVER_MS;
-    if (cause === "action") coveredAt = -Infinity;
+    const toTop = covered || (cause === "action" && performance.now() - topAt < COVER_MS);
+    if (cause === "action") {
+      coveredAt = -Infinity;
+      topAt = -Infinity;
+    }
     const still = first || returned || document.hidden || performance.now() - keyAt < KEY_QUIET_MS;
     painted = true;
     if (!document.hidden) wasHidden = false;
@@ -1786,10 +1807,9 @@
     } catch (error) {
       logError("motion: reading the page before the redraw failed", error);
     }
+    let slides = [];
     try {
-      // A step's card sliding to or from its column beside a page (page-overlay.js) lands first: measured
-      // mid-slide, it would hold the page's scroll to a place the card is only passing through.
-      for (const animation of document.getAnimations()) if (animation.id === "beside-slide") animation.finish();
+      slides = landSlides();
       if (!first) anchor = pickAnchor();
       if (cause === "poll") holdSidebar = sidebarAnchor();
       if (still) settle();
@@ -1803,13 +1823,18 @@
       logError("motion: measuring before the redraw failed", error);
       before = null;
     }
+    // Read before the draw: a shorter page brings the scroll up at once, while the old height's animation still
+    // makes room for holdAnchor to take it back down.
+    const scrolled = window.scrollY;
     draw();
     try {
       holdSidebar?.();
       const started = before ? play(before, carried, ghosts, covered, holdSidebar !== null) : [];
-      // After a Send or close on the card, the next step shows from its top (SPEC UI-64), not where the old one was read.
-      const revealed = covered && revealNext();
+      // After a Send or close on the card, or a flashcard's rating, drop or snooze, the next step shows from its top
+      // (SPEC UI-64), not where the old one was read.
+      const revealed = toTop && revealNext(scrolled);
       if (anchor.length && !revealed) holdAnchor(anchor, started, cause);
+      slideOn(slides);
     } catch (error) {
       logError("motion: the redraw animation failed", error);
     }
@@ -1817,6 +1842,40 @@
       if (words) markChanged(words);
     } catch (error) {
       logError("motion: marking what the poll changed failed", error);
+    }
+  }
+
+  // A step's card sliding to or from its column beside a page (page-overlay.js) lands before a redraw measures the
+  // page: measured mid-slide, the redraw would hold the page's scroll to a place the card is only passing through.
+  // Each slide goes on after the draw from where it was (slideOn), so the card does not jump to its place.
+  function landSlides() {
+    const slides = [];
+    for (const animation of document.getAnimations()) {
+      if (animation.id !== "beside-slide") continue;
+      const { target } = animation.effect;
+      slides.push({
+        target,
+        key: target.matches(KEYED) ? keyOf(target) : null,
+        keyframes: animation.effect.getKeyframes(),
+        timing: animation.effect.getTiming(),
+        startTime: animation.playState === "running" ? animation.startTime : null,
+        currentTime: animation.currentTime,
+      });
+      animation.finish();
+    }
+    return slides;
+  }
+
+  // A slide on a card the draw replaced goes on on the card drawn in its place; a card the draw took away has no slide
+  // to go on. A running slide keeps its start time, as resume() does, so it does not stand still for a frame.
+  function slideOn(slides) {
+    for (const slide of slides) {
+      const el = slide.target.isConnected ? slide.target : slide.key
+        && [...document.querySelectorAll(KEYED)].find((each) => keyOf(each) === slide.key && !each.closest(".motion-ghost, .close-copy"));
+      if (!el) continue;
+      const animation = el.animate(slide.keyframes, { ...slide.timing, id: "beside-slide" });
+      if (slide.startTime !== null) animation.startTime = slide.startTime;
+      else animation.currentTime = slide.currentTime;
     }
   }
 
@@ -1941,14 +2000,22 @@
     return Math.max(0, at - y < 240 ? y : at);
   }
 
-  // With the page scrolled down the card a Send or close took away, the page goes at once to the next step's top,
-  // under the leaving card's animation. Returns whether it moved the page, so the redraw does not also hold it still.
-  function revealNext() {
+  // With the page scrolled down the card a Send or close took away (`scrolled`, the scroll before the redraw), the page
+  // goes at once to the next step's top, under the leaving card's animation. Returns whether it moved the page, so the
+  // redraw does not also hold it still.
+  function revealNext(scrolled) {
     const y = nextTop();
-    if (y === null || window.scrollY <= y + 1) return false;
+    if (y === null || scrolled <= y + 1) return false;
     window.scrollTo({ top: y, behavior: "instant" });
     return true;
   }
 
-  window.Motion = Object.freeze({ redraw, coverNext, arrive });
+  // For a press that takes Next up's card away with no animation of its own (a flashcard's rating, its drop, or a snooze
+  // of the card, its tag, its deck or all cards): the redraw it brings goes to the next card's top as after a close, and
+  // draws as usual.
+  function fromTop() {
+    topAt = performance.now();
+  }
+
+  window.Motion = Object.freeze({ redraw, coverNext, arrive, fromTop });
 })();

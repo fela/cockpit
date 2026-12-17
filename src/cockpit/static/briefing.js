@@ -121,12 +121,16 @@ function renderTeam(text, savesAtRead) {
   if (savesAtRead !== team.saves || team.saving || field.value !== team.saved || document.activeElement === field) return;
   team.saved = text || "";
   field.value = team.saved;
-  team.save.disabled = true;
   if (team.held !== null) {
     field.value = team.held;
     team.held = null;
-    team.save.disabled = field.value.trim() === team.saved;
   }
+  showSave();
+}
+
+// Save can be pressed only once the box differs from the saved team (CONTROL-36).
+function showSave() {
+  team.save.disabled = team.saving || team.field.value.trim() === team.saved;
 }
 
 function drawTeam() {
@@ -134,12 +138,12 @@ function drawTeam() {
     id: "team-field", class: "field", rows: 5, "aria-label": "The people you work with most closely",
     placeholder: "One person a line, with what they do: Ana works on Tasks reminders",
   });
-  team.save = h("button", { class: "button small primary", type: "button", disabled: true, text: "Save" });
+  team.save = h("button", { class: "button small primary", type: "button", text: "Save" });
   team.said = h("span", { class: "note", role: "status" });
   team.field.value = team.saved = "";
   team.field.addEventListener("input", () => {
-    team.save.disabled = team.saving || team.field.value.trim() === team.saved;
     team.said.textContent = "";
+    showSave();
   });
   team.save.addEventListener("click", saveTeam);
   document.getElementById("team").replaceChildren(
@@ -148,16 +152,18 @@ function drawTeam() {
     team.field,
     h("div", { class: "briefing-team-actions" }, team.save, team.said),
   );
+  showSave();
 }
 
 // Words typed while the save is under way stay in the box, for the next save.
 async function saveTeam() {
   if (team.saving) return;
-  const { field, save, said } = team;
+  const { field, said } = team;
   const sent = field.value;
   team.saving = true;
   team.saves += 1;
-  save.disabled = true;
+  said.textContent = "";
+  showSave();
   try {
     const saved = await api("PUT", "/api/team", { team: sent });
     team.saved = saved.team;
@@ -169,7 +175,7 @@ async function saveTeam() {
   } finally {
     team.saves += 1;
     team.saving = false;
-    save.disabled = field.value.trim() === team.saved;
+    showSave();
   }
   refresh();
 }

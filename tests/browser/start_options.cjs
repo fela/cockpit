@@ -1,9 +1,9 @@
 // The settings a new session starts with (SPEC SESSION-22). With Claude and Codex both on, checks:
-// - the New session box shows a button per choice, Agent, Model, Effort and Account, each with its icon, starting on
-//   Claude Opus 5.5 at high effort with the account picked automatically;
-// - each button opens its own list, which marks the default; effort draws one to five bars, each account shows its
-//   initial;
-// - picking Codex resets the model and effort to Codex's own defaults and drops the account;
+// - the New session box shows a button per choice, the model with its effort and the account, each with its icon,
+//   starting on Claude Opus 5.5 at high effort with the account picked automatically;
+// - the model button opens the model picker (model_picker.cjs checks it in full); the account list marks the default
+//   and shows each account's initial;
+// - picking a Codex model takes Codex's default effort and drops the account;
 // - the message Send makes names the agent, model and effort picked, and the picks go with the draft;
 // - a message to a running session shows no such line;
 // - the Add dialog offers the same settings, and the item Add makes carries them;
@@ -65,7 +65,7 @@ async function main() {
       return { context, page, posted };
     };
     const wide = (page) => page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-    // The start buttons under `scope` as they read, such as "Claude | Opus 5.5 | high | Auto", and their icons; the Also pick (SPEC SESSION-31) is not one of them.
+    // The start buttons under `scope` as they read, such as "Opus 5.5 high | Auto", and their icons; the Also pick (SPEC SESSION-31) is not one of them.
     const line = (page, scope) => page.evaluate((scope) => [...document.querySelectorAll(`${scope} .start-options:not(.add-also) .start-button`)]
       .map((button) => button.textContent.trim()).join(" | "), scope);
     const buttonIcons = (page, scope) => page.evaluate((scope) => [...document.querySelectorAll(`${scope} .start-options:not(.add-also) .start-button`)]
@@ -74,6 +74,20 @@ async function main() {
     const choose = async (page, scope, key, value) => {
       await page.locator(`${scope} .start-button[data-key="${key}"]`).click();
       await page.locator(`${scope} .start-pick:has(> .start-button[data-key="${key}"]) .menu-list button[data-value="${value}"]`).click();
+    };
+    // Opens the model picker of the button `key` under `scope`, finds the model named `label` and picks it, at `effort`
+    // when one is given.
+    const chooseModel = async (page, scope, key, label, effort) => {
+      await page.locator(`${scope} .model-trigger[data-key="${key}"]`).click();
+      await page.locator("dialog.model-picker input").fill(label);
+      const row = page.locator("dialog.model-picker .model-row")
+        .filter({ has: page.locator(".model-name", { hasText: new RegExp(`^${label.replace(/[.]/g, "\\.")}$`) }) });
+      if (effort) {
+        await row.hover();
+        await row.locator(`[data-effort="${effort}"]`).click();
+      } else await row.locator(".model-name").click();
+      // On a phone the first tap on a row shows its efforts, and the second picks it.
+      if (await page.locator("dialog.model-picker[open]").count()) await row.locator(".model-name").click();
     };
 
     let { context, page, posted } = await open({ viewport: { width: 1440, height: 900 }, colorScheme: "light" });
@@ -92,24 +106,14 @@ async function main() {
     const box = page.locator("#work .composer:has(textarea[data-key='msg:new-session'])");
     await box.locator(".start-button").first().waitFor();
     check("the New session box shows a button per choice, each with its icon",
-      (await line(page, "#work")) === "Claude | Opus 5.5 | high | Auto"
-        && JSON.stringify(await buttonIcons(page, "#work")) === '[["claude"],[],["effort-3"],["meter"]]',
+      (await line(page, "#work")) === "Opus 5.5 high | Auto"
+        && JSON.stringify(await buttonIcons(page, "#work")) === '[["claude"],["meter"]]',
       `${await line(page, "#work")} ${JSON.stringify(await buttonIcons(page, "#work"))}`);
     const keys = await box.locator(".start-button").evaluateAll((buttons) => buttons.map((button) => button.dataset.key.split(":").pop()));
-    check("the buttons are Agent, Model, Effort and Account", JSON.stringify(keys) === '["provider","model","effort","account"]',
-      JSON.stringify(keys));
+    check("the buttons are Model and Account", JSON.stringify(keys) === '["model","account"]', JSON.stringify(keys));
     const marked = await box.locator(".start-pick").evaluateAll((menus) =>
       menus.map((menu) => menu.querySelector(".menu-list button.picked")?.dataset.value));
-    check("each list marks the default as picked", JSON.stringify(marked) === '["claude","claude-opus-5-5","high",""]',
-      JSON.stringify(marked));
-    await box.locator('.start-button[data-key="msg:new-session:effort"]').click();
-    const efforts = await box.locator('.start-pick:has(> [data-key="msg:new-session:effort"]) .menu-list button').evaluateAll((buttons) =>
-      buttons.map((button) => `${button.dataset.value}:${button.querySelector(".menu-label .icon").classList[1]}`));
-    check("the effort list draws one to five bars for low to max",
-      JSON.stringify(efforts) === '["low:icon-effort-1","medium:icon-effort-2","high:icon-effort-3","xhigh:icon-effort-4","max:icon-effort-5"]',
-      JSON.stringify(efforts));
-    if (shots) await page.screenshot({ path: path.join(shots, "new-session-effort-1440-light.png") });
-    await page.keyboard.press("Escape");
+    check("the account list marks the default as picked", JSON.stringify(marked) === '[""]', JSON.stringify(marked));
     await box.locator('.start-button[data-key="msg:new-session:account"]').click();
     const letters = await box.locator('.start-pick:has(> [data-key="msg:new-session:account"]) .menu-list button').evaluateAll((buttons) =>
       buttons.map((button) => button.querySelector(".menu-label").textContent.trim()));
@@ -117,41 +121,46 @@ async function main() {
       JSON.stringify(letters) === '["Automatic","Ppersonal","Wwork"]', JSON.stringify(letters));
     if (shots) await page.screenshot({ path: path.join(shots, "new-session-account-1440-light.png") });
     await box.locator('.start-pick:has(> [data-key="msg:new-session:account"]) .menu-list button[data-value="work"]').click();
-    check("a picked account shows its letter", (await line(page, "#work")) === "Claude | Opus 5.5 | high | W", await line(page, "#work"));
+    check("a picked account shows its letter", (await line(page, "#work")) === "Opus 5.5 high | W", await line(page, "#work"));
     check("the list closes on a pick", await page.evaluate(() => !document.querySelector("#work .start-pick[open]")), "still open");
-    await choose(page, "#work", "msg:new-session:provider", "claude");
-    check("picking the agent already picked keeps the other picks and focus on its button",
-      (await line(page, "#work")) === "Claude | Opus 5.5 | high | W"
-        && await page.evaluate(() => document.activeElement.dataset.key === "msg:new-session:provider"),
+    await chooseModel(page, "#work", "msg:new-session:model", "Opus 5.5", null);
+    check("picking the model already picked keeps the other picks and focus on its button",
+      (await line(page, "#work")) === "Opus 5.5 high | W"
+        && await page.evaluate(() => document.activeElement.dataset.key === "msg:new-session:model"),
       await line(page, "#work"));
     await choose(page, "#work", "msg:new-session:account", "");
 
-    await choose(page, "#work", "msg:new-session:provider", "codex");
+    await chooseModel(page, "#work", "msg:new-session:model", "GPT-6.3 Astra", null);
     const codex = await box.locator(".start-button").evaluateAll((buttons) => buttons.map((button) => button.dataset.key.split(":").pop()));
-    check("picking Codex resets the model and effort and drops the account",
-      (await line(page, "#work")) === "Codex | GPT-6.2 Sol | high | Standard" && JSON.stringify(codex) === '["provider","model","effort","speed"]',
+    check("picking a Codex model takes Codex's default effort and drops the account",
+      (await line(page, "#work")) === "GPT-6.3 Astra high | Standard" && JSON.stringify(codex) === '["model","speed"]',
       `${await line(page, "#work")} ${JSON.stringify(codex)}`);
     check("a button left out leaves no stray text", await page.evaluate(() =>
       [...document.querySelector("#work .start-options").childNodes].every((node) => node.nodeType === Node.ELEMENT_NODE)), "text beside the buttons");
-    check("focus stays on the agent button", await page.evaluate(() => document.activeElement.dataset.key === "msg:new-session:provider"),
+    check("focus stays on the model button", await page.evaluate(() => document.activeElement.dataset.key === "msg:new-session:model"),
       "focus moved");
+    if (shots) await page.screenshot({ path: path.join(shots, "codex-default-1440-light.png") });
+    await chooseModel(page, "#work", "msg:new-session:model", "GPT-6.2 Sol", null);
     await choose(page, "#work", "msg:new-session:speed", "ultrafast");
-    check("Sol offers Ultrafast with its included usage cost", (await line(page, "#work")) === "Codex | GPT-6.2 Sol | high | Ultrafast"
-      && await box.locator('.start-button[data-key="msg:new-session:speed"]').getAttribute("aria-label").then((title) => title.includes("8×")), await line(page, "#work"));
+    check("Sol offers Ultrafast with its included usage cost", (await line(page, "#work")) === "GPT-6.2 Sol high | Ultrafast"
+      && await box.locator('.start-button[data-key="msg:new-session:speed"]').getAttribute("aria-label").then((title) => title.includes("6×")), await line(page, "#work"));
     if (shots) {
       await page.screenshot({ path: path.join(shots, "sol-ultrafast-1440-light.png") });
       await box.locator('.start-button[data-key="msg:new-session:speed"]').click();
       await page.screenshot({ path: path.join(shots, "sol-speed-menu-1440-light.png") });
       await page.keyboard.press("Escape");
     }
-    await choose(page, "#work", "msg:new-session:model", "gpt-6.1-terra");
+    await chooseModel(page, "#work", "msg:new-session:model", "GPT-6.3 Astra", null);
     check("a model without Ultrafast goes back to Standard", (await line(page, "#work")).endsWith("Standard"), await line(page, "#work"));
     await box.locator('.start-button[data-key="msg:new-session:speed"]').click();
-    check("Terra offers Standard and Fast", await box.locator('.start-pick[open] button').evaluateAll((buttons) => buttons.map((button) => button.dataset.value).join(",")) === "standard,fast", "unexpected speeds");
+    const speeds = box.locator('.start-pick[open] button');
+    check("Astra 6.3 offers Standard and Fast and shows the Fast usage rate",
+      await speeds.evaluateAll((buttons) => buttons.map((button) => button.dataset.value).join(",")) === "standard,fast"
+      && (await speeds.filter({ hasText: "Fast" }).innerText()).includes("2× included usage"), "unexpected speeds or usage rate");
     await page.keyboard.press("Escape");
     await choose(page, "#work", "msg:new-session:speed", "fast");
-    await choose(page, "#work", "msg:new-session:effort", "xhigh");
-    check("the buttons follow the picks", (await line(page, "#work")) === "Codex | GPT-6.1 Terra | xhigh | Fast", await line(page, "#work"));
+    await chooseModel(page, "#work", "msg:new-session:model", "GPT-6.3 Astra", "xhigh");
+    check("the buttons follow the picks", (await line(page, "#work")) === "GPT-6.3 Astra extra high | Fast", await line(page, "#work"));
     check("no sideways scroll at 1440 px", (await wide(page)) <= 0, `${await wide(page)} px`);
     if (shots) await page.screenshot({ path: path.join(shots, "new-session-codex-1440-light.png") });
 
@@ -163,7 +172,7 @@ async function main() {
     check("Cockpit takes the message", sent && sent.status === 200, JSON.stringify(sent && sent.status));
     const target = sent && sent.body.target;
     check("Send names the agent, model and effort picked",
-      target && target.new_cwd && target.provider === "codex" && target.model === "gpt-6.1-terra" && target.effort === "xhigh"
+      target && target.new_cwd && target.provider === "codex" && target.model === "gpt-6.3-astra" && target.effort === "xhigh"
         && target.account === null && target.speed === "fast", JSON.stringify(sent && sent.body));
     check("the picks are cleared once sent", await page.evaluate(() => !ui.starts.has("msg:new-session")),
       "still set");
@@ -196,17 +205,21 @@ async function main() {
     await page.locator(".sidebar-add").click();
     const addArea = page.locator('#add-box textarea[data-key="add:new"]');
     await addArea.waitFor();
-    check("Add offers the start buttons too", (await line(page, "#add-box")) === "Claude | Opus 5.5 | high | Auto", await line(page, "#add-box"));
-    await choose(page, "#add-box", "add:new:model", "claude-sonnet-5-5");
-    await choose(page, "#add-box", "add:new:effort", "low");
+    check("Add offers the start buttons too", (await line(page, "#add-box")) === "Opus 5.5 high | Auto", await line(page, "#add-box"));
+    await chooseModel(page, "#add-box", "add:new:model", "Sonnet 5.5", "low");
     await choose(page, "#add-box", "add:new:account", "work");
     const account = "work";
-    await page.locator('#add-box .start-button[data-key="add:new:effort"]').click();
+    await page.locator('#add-box .start-button[data-key="add:new:account"]').click();
     await page.keyboard.press("Escape");
     check("Escape closes an open list in Add and leaves Add open",
       await page.evaluate(() => !document.querySelector("#add-box .start-pick[open]") && ui.adding
-        && document.activeElement.dataset.key === "add:new:effort"), "Add closed or the list stayed open");
-    await page.locator('#add-box .start-button[data-key="add:new:effort"]').click();
+        && document.activeElement.dataset.key === "add:new:account"), "Add closed or the list stayed open");
+    await page.locator('#add-box .model-trigger[data-key="add:new:model"]').click();
+    await page.keyboard.press("Escape");
+    check("Escape closes the model picker in Add and leaves Add open",
+      await page.evaluate(() => !document.querySelector("dialog.model-picker") && ui.adding
+        && document.activeElement.dataset.key === "add:new:model"), "Add closed or the picker stayed open");
+    await page.locator('#add-box .start-button[data-key="add:new:account"]').click();
     await addArea.focus();
     await page.keyboard.press("Escape");
     check("Escape in Add's text box closes an open list first, and Add stays open",
@@ -220,14 +233,13 @@ async function main() {
     const added = posted.find((entry) => entry.path === "/api/items/add");
     check("the item Add makes carries the picks",
       added && added.status === 200 && added.body.model === "claude-sonnet-5-5" && added.body.effort === "low" && added.body.account === account
-        && added.body.provider === null, JSON.stringify(added && added.body));
+        && added.body.provider === "claude", JSON.stringify(added && added.body));
 
     // A refused Add keeps its picks with its words, also after a reload.
     await page.route("**/api/items/add", (route) => route.fulfill({ status: 400, contentType: "application/json",
       body: JSON.stringify({ detail: "refused for the check" }) }));
     await page.locator(".sidebar-add").click();
-    await choose(page, "#add-box", "add:new:model", "claude-sonnet-5-5");
-    await choose(page, "#add-box", "add:new:effort", "low");
+    await chooseModel(page, "#add-box", "add:new:model", "Sonnet 5.5", "low");
     await addArea.fill("Refused add");
     await addArea.press("Enter");
     await page.waitForFunction(() => ui.drafts.get("add:new") === "Refused add", null, { timeout: 15000 });
@@ -237,14 +249,14 @@ async function main() {
     // The reload's notice of the refusal may cover the button.
     await page.evaluate(() => { if (!ui.adding) openAddBox(); });
     await addArea.waitFor();
-    check("a refused Add keeps its picks after a reload", (await line(page, "#add-box")) === "Claude | Sonnet 5.5 | low | Auto",
+    check("a refused Add keeps its picks after a reload", (await line(page, "#add-box")) === "Sonnet 5.5 low | Auto",
       await line(page, "#add-box"));
     await page.keyboard.press("Escape");
 
     // Another tab that saves its drafts keeps this tab's picks.
     await page.evaluate(() => startKeyboardSession());
     await area.fill("Two tabs");
-    await choose(page, "#work", "msg:new-session:model", "claude-haiku-5-5");
+    await chooseModel(page, "#work", "msg:new-session:model", "Haiku 5.5", null);
     const other = await context.newPage();
     await other.goto(`${info.origin}/`);
     await other.waitForFunction(() => typeof ui !== "undefined" && ui.state);
@@ -279,7 +291,7 @@ async function main() {
       line: [...document.querySelectorAll("#work .start-options .start-button")].map((button) => button.textContent.trim()).join(" | "), sends: startPicks("msg:new-session", null).model,
       focused: document.activeElement.dataset.key }));
     check("in the tab where the user types in that box, the line shows what Send would start, and focus stays",
-      typed.line === "Claude | Opus 5.5 | high | Auto" && typed.sends === null && typed.focused === "msg:new-session", JSON.stringify(typed));
+      typed.line === "Opus 5.5 high | Auto" && typed.sends === null && typed.focused === "msg:new-session", JSON.stringify(typed));
 
     // Another tab's switch to Codex takes the Account button away from under the user's focus; focus stays on the line.
     await box.locator('.start-button[data-key="msg:new-session:account"]').focus();
@@ -310,7 +322,7 @@ async function main() {
     const sends = await idle.evaluate(() => ({ model: startPicks("add:new", null).model,
       focused: document.activeElement.classList.contains("start-button") }));
     check("an open Add box shows another tab's picks, the ones Add sends, with focus kept",
-      (await line(idle, "#add-box")) === "Claude | Sonnet 5.5 | low | Auto" && sends.model === "claude-sonnet-5-5" && sends.focused,
+      (await line(idle, "#add-box")) === "Sonnet 5.5 low | Auto" && sends.model === "claude-sonnet-5-5" && sends.focused,
       `${await line(idle, "#add-box")} / ${JSON.stringify(sends)}`);
     await sender.evaluate(() => { ui.starts.delete("add:new"); saveDrafts(); });
     await idle.waitForFunction(() => !ui.starts.has("add:new"));
@@ -320,7 +332,7 @@ async function main() {
       putBack("add:new", "Refused words", null, { provider: "codex", model: "gpt-6.1-terra", effort: "xhigh", account: null });
       return [...document.querySelectorAll("#add-box .start-options:not(.add-also) .start-button")].map((button) => button.textContent.trim()).join(" | ");
     });
-    check("a refusal received while Add is open shows the picks put back", restored === "Codex | GPT-6.1 Terra | xhigh | Standard", restored);
+    check("a refusal received while Add is open shows the picks put back", restored === "GPT-6.1 Terra extra high | Standard", restored);
     // Its words show in the open box too, and typing there keeps them.
     const addField = idle.locator('#add-box textarea[data-key="add:new"]');
     const shownWords = await addField.inputValue();
@@ -351,7 +363,7 @@ async function main() {
       return { before, after, focused };
     });
     check("an open Add box redraws when the setup stops offering its picks, with focus kept",
-      followed.before === "Codex | GPT-6.1 Terra | xhigh | Standard" && followed.after === "Opus 5.5 | high | Auto" && followed.focused,
+      followed.before === "GPT-6.1 Terra extra high | Standard" && followed.after === "Opus 5.5 high | Auto" && followed.focused,
       JSON.stringify(followed));
 
     // Picks put back for an agent no longer enabled count as the defaults: the line shows them, Add sends them, and
@@ -368,9 +380,17 @@ async function main() {
     });
     check("picks for an agent no longer enabled count as the defaults, and the refused words still come back",
       disabled.thrown === null && (disabled.words || "").includes("Words for a disabled agent")
-        && Object.values(disabled.sends).every((value) => value === null) && disabled.line === "Opus 5.5 | high | Auto",
+        && Object.values(disabled.sends).every((value) => value === null) && disabled.line === "Opus 5.5 high | Auto",
       JSON.stringify(disabled));
     await idle.evaluate(() => { ui.starts.delete("add:new"); ui.drafts.delete("add:new"); saveDrafts(); });
+    // The tab sends its drafts to Cockpit a moment after the last change; closed before then, it would leave the Codex
+    // picks put back above on Cockpit, and the phone's Add box below would open with them.
+    for (let tries = 0; ; tries += 1) {
+      const state = await (await fetch(`${info.origin}/api/state`, { headers: { cookie: `${info.name}=${info.value}` } })).json();
+      if (!state.drafts.entries["starts/add:new"]) break;
+      if (tries === 50) throw new Error(`Add's picks stayed on Cockpit: ${state.drafts.entries["starts/add:new"][0]}`);
+      await sleep(100);
+    }
     await idle.close();
     await sender.close();
 
@@ -417,7 +437,9 @@ async function main() {
       el.scrollIntoView({ behavior: "instant", block: "center", inline: "nearest" }));
     if (shots) await page.screenshot({ path: path.join(shots, "new-session-390-dark.png"), fullPage: false });
     await page.keyboard.press("Escape");
-    await choose(page, "#work", "msg:new-session:provider", "codex");
+    await chooseModel(page, "#work", "msg:new-session:model", "GPT-6.3 Astra", null);
+    if (shots) await page.screenshot({ path: path.join(shots, "codex-default-390-dark.png") });
+    await chooseModel(page, "#work", "msg:new-session:model", "GPT-6.2 Sol", null);
     await page.locator('#work .start-button[data-key="msg:new-session:speed"]').click();
     const speedFits = await page.evaluate(() => {
       const bounds = document.querySelector('#work .start-pick[open] > .menu-list').getBoundingClientRect();
@@ -425,14 +447,18 @@ async function main() {
     });
     check("at 390 px the Sol speed menu and usage costs fit", speedFits && (await wide(page)) <= 0, `${await wide(page)} px`);
     if (shots) await page.screenshot({ path: path.join(shots, "sol-speed-menu-390-dark.png") });
+    await page.keyboard.press("Escape");
+    await chooseModel(page, "#work", "msg:new-session:model", "GPT-6.3 Astra", null);
+    await page.locator('#work .start-button[data-key="msg:new-session:speed"]').click();
+    if (shots) await page.screenshot({ path: path.join(shots, "astra-speed-menu-390-dark.png"), animations: "disabled" });
     await page.locator('#work textarea[data-key="msg:new-session"]').fill("");
     await sleep(200);
     check("a list whose buttons hide closes, so the page's shortcuts work again",
       await page.evaluate(() => !document.querySelector("details.menu[open]") && ![...ui.open].some((each) => each.startsWith("start:"))),
       "a list stayed open");
-    await page.evaluate(() => { ui.open.add("start:msg:new-session:effort"); render(); });
+    await page.evaluate(() => { ui.open.add("start:msg:new-session:speed"); render(); });
     check("an empty box drawn again, as after Send, opens no list left open before",
-      await page.evaluate(() => !document.querySelector("details.menu[open]") && !ui.open.has("start:msg:new-session:effort")), "a list opened");
+      await page.evaluate(() => !document.querySelector("details.menu[open]") && !ui.open.has("start:msg:new-session:speed")), "a list opened");
     await page.evaluate(() => openAddBox());
     await page.locator('#add-box .start-button[data-key="add:new:account"]').click();
     await sleep(200);

@@ -10,10 +10,8 @@
   // Z snoozes the card on screen as long as it snoozes a step in Next up (app.js SNOOZE_KEY_HOURS).
   const SNOOZE_KEY_MS = 2 * 3600 * 1000;
   const MARK = `<svg class="icon fc-mark" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4.5" width="10" height="9" rx="1.5"/><path d="M4.5 2.5h8a1.5 1.5 0 0 1 1.5 1.5v7"/></svg>`;
-  const BOX = `<svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="2.5"/></svg>`;
   const BIN = `<svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5"/></svg>`;
   const TAG = `<svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3.5v4l6 6 5-5-6-6h-4a1 1 0 0 0-1 1z"/><circle cx="5.5" cy="5.5" r=".9" fill="currentColor" stroke="none"/></svg>`;
-  const TICK = `<svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="2.5" fill="currentColor" fill-opacity=".14"/><path d="m5.2 8.2 2 2 3.8-4.4"/></svg>`;
 
   // A press on Next up's card redraws it at once (renderAfterPress). Text selected on the card would hold that redraw
   // until the selection ends, and the browser keeps a selection through a button press, so the card stayed with its
@@ -25,7 +23,7 @@
     renderAfterPress();
   }
 
-  // The card on screen: { card, shownIn, el, shownAt, revealedAt, looksGood, asking, answer, behind, leftAt }.
+  // The card on screen: { card, shownIn, el, shownAt, revealedAt, asking, answer, behind, leftAt }.
   let shown = null;
   // Cards rated or dropped here, by id: hidden until a state asked for after Cockpit saved the change.
   const settled = new Map();
@@ -45,6 +43,9 @@
   const snoozes = new Map();
   const deckSnoozes = new Map();
   const tagSnoozes = new Map();
+  // Cards sent for a change here without a rating, by id, and their wakes from Waiting, shown the same way: Cockpit keeps
+  // such a card out of reviews until an edit changes it.
+  const holds = new Map();
   // Cards this page snoozed in the user's words, by id: the card, the words, the card as it left Next up and the id
   // Cockpit gave the read once it took the snooze, so the page tells the outcome of its own read once (`noticeReads`, as
   // app.js `noticeSnoozeReads` for a step).
@@ -69,14 +70,20 @@
   let chosen = null;
   // More new cards taken here for review day `day`, { day, today, savedAt }, before Cockpit's state shows them.
   let newToday = null;
+  // A Take more on its way. A rating waits for it: Cockpit adds the more to the new cards already rated, so a card rated
+  // first would count twice.
+  let taking = Promise.resolve();
   // Confirmations sent to seed, as "id confirmed": a changed confirmation is sent again.
   const seeding = new Set();
   // FSRS-7, once fsrs.js has it ready; cards wait for it. It is taken at once: the page can draw its saved copy (SPEC
   // UI-91) before it finished loading, and a card that came only then replaced the step drawn first. The page's own
-  // scripts (ui, toast) run after this one, so what needs them waits for the load.
+  // scripts (ui, toast) run after this one, so what needs them waits for the load. When fsrs.js did not load (errors.js
+  // reports it), the rest of this file still runs: no card is drawn without the scheduler, and a card picked before a
+  // reload or Back stays the pick the page's history names (FLASH-17).
   let scheduler = null;
   const loaded = new Promise((done) => document.addEventListener("DOMContentLoaded", done));
-  CockpitFsrs.scheduler.then((ready) => {
+  const fsrs = window.CockpitFsrs ? CockpitFsrs.scheduler : Promise.reject(new Error("its script did not load"));
+  fsrs.then((ready) => {
     scheduler = ready;
     loaded.then(() => { if (ui.state) safeRender(); });
   }, (error) => loaded.then(() => toast(`Couldn't load the flashcard scheduler: ${error.message}`, true)));
@@ -214,9 +221,6 @@
     const kept = stillShown(board, now);
     if (kept) {
       if (!cardComing()) wanted = null;
-      // An agent's edit to the card asks for a fresh look before Looks good confirms it.
-      // The new-card question it carries changes when an allowance saves, which is no edit.
-      if (JSON.stringify({ ...kept, ask_more: null }) !== JSON.stringify({ ...shown.card, ask_more: null })) shown.looksGood = false;
       shown.card = kept;
       shown.behind = first ? first.id : null;
       if (look(board) !== shown.look) draw(board);
@@ -238,7 +242,7 @@
     const asking = (fits && draft.asking) || null;
     const answer = (fits && draft.answer) || answerBox(card.id);
     shown = { card, shownIn: first && !settings(board).back_to_back ? "between_steps" : "back_to_back", shownAt: Date.now(), revealedAt: null,
-      looksGood: false, asking, answer, behind: first ? first.id : null, leftAt: null, byItself: picked?.id !== card.id };
+      asking, answer, behind: first ? first.id : null, leftAt: null, byItself: picked?.id !== card.id };
     shown.el = h("div", { class: "fc fcA", "data-card": card.id });
     draw(board);
     return shown.el;
@@ -252,6 +256,7 @@
     for (const [id, entry] of snoozes) if (entry.savedAt !== null && ui.stateAskedAt > entry.savedAt) snoozes.delete(id);
     for (const [deck, entry] of deckSnoozes) if (entry.savedAt !== null && ui.stateAskedAt > entry.savedAt) deckSnoozes.delete(deck);
     for (const [tag, entry] of tagSnoozes) if (entry.savedAt !== null && ui.stateAskedAt > entry.savedAt) tagSnoozes.delete(tag);
+    for (const [id, entry] of holds) if (entry.savedAt !== null && ui.stateAskedAt > entry.savedAt) holds.delete(id);
     if (chosen && chosen.savedAt && ui.stateAskedAt > chosen.savedAt) chosen = null;
     if (newToday && newToday.savedAt && ui.stateAskedAt > newToday.savedAt) newToday = null;
   }
@@ -394,7 +399,8 @@
 
   // What the drawn card depends on: its text and the pace, count and pause it shows.
   function look(board) {
-    return JSON.stringify([shown.card, board.due, board.base, board.day_ends, settings(board),
+    const { shift, paused_until, back_to_back } = settings(board);
+    return JSON.stringify([shown.card, board.due, board.base, board.day_ends, [shift, paused_until, back_to_back],
       unreadNote(board, shown.card)?.textContent, asksMore(shown.card)]);
   }
 
@@ -454,8 +460,10 @@
     newToday = mine;
     if (shown) shown.shownAt = Date.now();
     redrawCard();
+    const request = api("POST", "/api/flashcards/new-today", { day: mine.day, more: n, enough: false });
+    taking = request.then(() => {}, () => {});
     try {
-      await api("POST", "/api/flashcards/new-today", { day: mine.day, more: n, enough: false });
+      await request;
       mine.savedAt = Date.now();
       refresh();
     } catch (error) {
@@ -489,11 +497,9 @@
     }
   }
 
-  // A new card's tag on its top line is also its Looks good toggle: ticking it confirms the card when it is rated.
+  // A card's first showing is marked on its top line. Rating it keeps the card as it is (SPEC FLASH-6).
   function newTag() {
-    const good = shown.looksGood;
-    return h("button", { class: `fc-newtag${good ? " on" : ""}`, type: "button", "aria-pressed": String(good), onclick: toggleGood,
-      title: "Looks good: confirms the card when you rate it" }, svg(good ? TICK : BOX), h("span", { text: "New card, check it reads right" }), keyHint("L"));
+    return h("span", { class: "fc-newtag" }, "New card");
   }
 
   // Why the words the card was snoozed in could not be read, on the card until it is rated or snoozed again, as on a
@@ -558,8 +564,10 @@
     if (shown.asking) {
       const box = shown.asking;
       return h("div", { class: "fc-ask" }, box,
-        h("div", { class: "hint" }, h("span", { text: "Your rating sends this to the flashcards session" }),
-          h("span", { class: "grow" }), h("button", { type: "button", onclick: closeAsk }, "Cancel")));
+        h("div", { class: "hint" }, h("span", { text: "Send to rate it once changed" }),
+          h("span", { class: "grow" }), h("button", { type: "button", onclick: closeAsk }, "Cancel"),
+          h("button", { type: "button", class: "send", title: "Rate it once it's changed (Ctrl+Enter)",
+            onclick: sendAsk }, icon("send"), "Send")));
     }
     return h("div", { class: "fc-acts" },
       shown.card.new && h("button", { type: "button", onclick: dropCard }, svg(BIN), h("span", { text: "Drop" }), keyHint("X")),
@@ -743,6 +751,7 @@
     if (next.paused_until && shown && !shortTerm(shown.card, serverNow())) {
       keep(shown);
       shown = null;
+      Motion.fromTop();
     }
     redrawCard();
     try {
@@ -765,23 +774,15 @@
     shown.el.querySelector(".fc-rate .good")?.focus({ preventScroll: true });
   }
 
-  function toggleGood() {
-    if (!shown || !shown.card.new) return;
-    shown.looksGood = !shown.looksGood;
-    // Swapped in place, without a redraw, so a focused tag keeps focus and a second Space unticks it.
-    const tag = shown.el.querySelector(".fc-newtag");
-    const focused = document.activeElement === tag;
-    const fresh = newTag();
-    tag.replaceWith(fresh);
-    if (focused) fresh.focus({ preventScroll: true });
-  }
-
   function openAsk() {
     if (!shown || shown.revealedAt === null) return;
     if (!shown.asking) {
       shown.asking = h("textarea", { rows: 3, maxlength: 4000, "aria-label": "What should change on this card?", "data-key": `flashcard:ask:${shown.card.id}`,
         placeholder: "What should change on this card?",
-        onkeydown: (event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeAsk(); } } });
+        onkeydown: (event) => {
+          if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeAsk(); }
+          else if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); sendAsk(); }
+        } });
     }
     redraw();
     shown.asking.focus();
@@ -791,6 +792,48 @@
     if (!shown) return;
     shown.asking = null;
     redraw();
+  }
+
+  // Sends the change request on its own, without a rating: the card leaves Next up and waits in Waiting until an edit
+  // changes it, then comes back right after the cards mid-session, to rate then.
+  async function sendAsk() {
+    const was = shown;
+    const box = was?.asking;
+    const comment = box ? box.value.trim() : "";
+    if (!comment) { box?.focus(); return; }
+    const { card } = was;
+    settled.set(card.id, null);
+    const mine = { id: card.id, deck: card.deck, front: card.front, asked_at: serverNow().toISOString(),
+      savedAt: null };
+    holds.set(card.id, mine);
+    was.leftAt = Date.now();
+    shown = null;
+    Motion.fromTop();
+    redrawCard();
+    // The whole send, Undo's wait included, so a press on its Waiting row meanwhile waits for it (endHold).
+    const undoFailed = new Error("Undo failed");
+    mine.saving = afterUndo(card.id).then((undone) => {
+      if (!undone) throw undoFailed;
+      return api("POST", "/api/flashcards/change", { card_id: card.id, card_version: card.version, comment });
+    });
+    try {
+      await mine.saving;
+      settled.set(card.id, Date.now());
+      mine.savedAt = Date.now();
+      toast("Sent: it returns once changed", false,
+        { label: "Bring back", run: () => endHold(card.id, mine.asked_at) });
+    } catch (error) {
+      if (error === undoFailed) {
+        if (holds.get(card.id) === mine) holds.delete(card.id);
+        return safeRender();
+      }
+      settled.delete(card.id);
+      if (holds.get(card.id) === mine) holds.delete(card.id);
+      if (!shown) shown = was;
+      else keep(was);
+      toast(`Couldn't send your change: ${error.message}`, true);
+      safeRender();
+    }
   }
 
   async function rate(grade) {
@@ -804,25 +847,29 @@
     const after = plain(next);
     const comment = was.asking ? was.asking.value.trim() : "";
     const answer = was.answer.value.trim();
+    // A new card rated without a change request is kept as it is: the rating confirms it.
+    const looksGood = card.new && !comment;
     settled.set(card.id, null);
     was.leftAt = Date.now();
     if (shown === was) shown = null;
+    Motion.fromTop();
     redrawCard();
     if (!await afterUndo(card.id)) return;
+    await taking;
     try {
       await api("POST", "/api/flashcards/review", {
         card_id: card.id, rating: grade, reveal_ms: was.revealedAt - was.shownAt, rate_ms: was.leftAt - was.revealedAt,
         state_before: card.state, state_after: after, shown_in: was.shownIn, card_version: card.version,
-        looks_good: was.looksGood,
+        looks_good: looksGood,
         comment: comment || null, answer: answer || null, reviewed_at: now.toISOString(),
       });
       settled.set(card.id, Date.now());
       const name = RATINGS.find(([value]) => value === grade)[1];
-      // Undo takes back the rating and its Looks good; the card comes back as it was, with its answer showing. A change
+      // Undo takes back the rating and its confirmation; the card comes back as it was, with its answer showing. A change
       // request already went to the flashcards session.
       toast(comment ? `Rated ${name} and sent your change` : `Rated ${name}: back in ${interval(now, next.dueAt)}`, false,
         { label: "Undo", run: () => bringBack(card.id, was.behind, { ...was, asking: null }, "/api/flashcards/undo-review",
-          { card_id: card.id, state_after: after, looks_good: was.looksGood }) });
+          { card_id: card.id, state_after: after, looks_good: looksGood }) });
     } catch (error) {
       settled.delete(card.id);
       if (!shown) shown = was;
@@ -863,6 +910,7 @@
     if (was) {
       was.leftAt = Date.now();
       shown = null;
+      Motion.fromTop();
     }
     redrawCard();
     if (!await afterUndo(card.id)) {
@@ -914,7 +962,9 @@
         // Not snoozed, so the card takes its place in Next up back while the step that took it still holds it; this
         // runs before the page takes the state that lists the card again.
         const behind = sent.was ? sent.was.behind : null;
-        if (behind !== null && drawn(ui.state).timer?.step_id === behind) setTimeout(() => takePlaceBack(id, behind, null));
+        const holding = drawn(ui.state).timer?.step_id === behind
+          || (selectedItem() === null && ui.queueFirst?.id === behind && stepHoldsNext(ui.queueFirst));
+        if (behind !== null && holding) setTimeout(() => takePlaceBack(id, behind, null));
         toast(`Not snoozed: ${entry.reason}`, false, { label: "Other time…", run: () => snoozeInWords(sent.card, entry.words) }, tip);
       }
     }
@@ -937,6 +987,7 @@
     tagSnoozes.set(tag, mine);
     was.leftAt = Date.now();
     shown = null;
+    Motion.fromTop();
     redrawCard();
     try {
       mine.saving = api("POST", "/api/flashcards/snooze-tag", { tag, until: mine.until, ends: null });
@@ -967,6 +1018,7 @@
     deckSnoozes.set(card.deck, mine);
     was.leftAt = Date.now();
     shown = null;
+    Motion.fromTop();
     redrawCard();
     try {
       mine.saving = api("POST", "/api/flashcards/snooze-deck", { deck: card.deck, until: mine.until, ends: null });
@@ -993,6 +1045,7 @@
     settled.set(card.id, null);
     was.leftAt = Date.now();
     shown = null;
+    Motion.fromTop();
     redrawCard();
     if (!await afterUndo(card.id)) return;
     try {
@@ -1035,6 +1088,21 @@
   function unsnoozeTag(tag, ends, id, was) {
     return endSnooze(tagSnoozes, tag, ends,
       () => bringBack(id, was?.behind ?? null, was, "/api/flashcards/snooze-tag", { tag, until: null, ends }));
+  }
+
+  // A card waiting for its change, brought back from Waiting as it stands. Its Send may still be on its way.
+  async function endHold(id, askedAt) {
+    const before = holds.get(id);
+    const mine = { asked_at: null, savedAt: null };
+    holds.set(id, mine);
+    renderAfterPress();
+    const saved = before?.asked_at !== askedAt || await before.saving.then(() => true, () => false);
+    if (saved && await bringBack(id, null, null, "/api/flashcards/end-hold", { card_id: id })) mine.savedAt = Date.now();
+    else if (holds.get(id) === mine) {
+      if (saved && before) holds.set(id, before);
+      else holds.delete(id);
+      safeRender();
+    }
   }
 
   // Waiting can show a snooze before the save finishes. Let that save reach Cockpit before ending it.
@@ -1136,6 +1204,17 @@
       about: `${deckName(card.deck)} flashcard`, until: card.until, reading: Boolean(card.reading), mark: svg(MARK),
       wake: () => wakeCard(card.id, card.until),
     }));
+    // A card waiting for its change sorts by when it was asked, ahead of the snoozes.
+    const held = new Map((board.held || []).map((entry) => [entry.id, entry]));
+    for (const [id, entry] of holds) {
+      if (entry.asked_at === null) held.delete(id);
+      else held.set(id, entry);
+    }
+    for (const card of held.values()) {
+      rows.push({ key: card.id, title: cardHtml("", card.front).textContent.trim().replace(/\s+/g, " "),
+        about: `${deckName(card.deck)} flashcard`, until: card.asked_at, held: true, mark: svg(MARK),
+        wake: () => endHold(card.id, card.asked_at) });
+    }
     for (const { deck, until } of current(board.snoozed_decks, deckSnoozes, "deck")) {
       const title = `${deckName(deck)} cards`;
       rows.push({ key: `deck:${deck}`, title, about: "Flashcard deck", until, mark: svg(MARK),
@@ -1173,7 +1252,7 @@
     if (shown.asks) {
       // The card's other keys wait for the choice; only X stops new cards for today, so Drop's D, pressed by habit,
       // never decides it.
-      if (![" ", "w", "z", "e", "l", "r", "c", "1", "2", "3", "4", "x", "d"].includes(key)) return;
+      if (![" ", "w", "z", "e", "r", "c", "1", "2", "3", "4", "x", "d"].includes(key)) return;
       if (key === " " && event.target.closest?.("button, a, summary")) return;
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -1191,7 +1270,6 @@
     else if (key === "z") { const { card } = shown; act = () => snoozeCard(card, new Date(serverNow().getTime() + SNOOZE_KEY_MS), null); }
     else if (revealed && /^[1-4]$/.test(key)) act = () => rate(Number(key));
     else if (revealed && key === "e") act = () => rate(3);
-    else if (key === "l" && shown.card.new) act = toggleGood;
     else if (key === "x" || key === "d") act = dropCard;
     else if (revealed && (key === "r" || key === "c")) act = openAsk;
     if (!act) return;

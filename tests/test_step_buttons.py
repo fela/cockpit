@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from cockpit import commands, db, delivery, permissions, store, sweeper
-from tests.conftest import SESSION_A, SESSION_B, World
+from tests.conftest import SESSION_A, SESSION_B, World, make_session
 from tests.test_api import agent_client, put_card, put_item, put_step
 from tests.test_permission_answers import events
 
@@ -184,6 +184,9 @@ def test_run_on_a_step_with_no_session_starts_one_that_gets_the_output(world: Wo
     step = step_put(world, ask="Check the export folder", command=command).json()["step"]
     assert state_step(world, step["id"])["target"] is None
     seen = {"command": command["run"], "cwd": command["cwd"], "session_id": None}
+    # The machine lists the session once it starts. Unlisted, it counts as gone when the output goes to it, and the
+    # output's message names no session while another one takes the task over.
+    world.cache.sessions.append(make_session(SESSION_B, pid=None, cwd=str(world.checkout)))
 
     pressed = world.client.post(f"/api/steps/{step['id']}/run", json=seen | new_start(world), headers=world.user())
     assert pressed.status_code == 200, pressed.text

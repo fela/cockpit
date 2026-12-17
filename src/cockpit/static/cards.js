@@ -153,6 +153,7 @@
   const latest = new Map();
   let edits = 0;
   let reloadWanted = false;
+  let reads = 0;
   function begin(key) {
     const entry = pending.get(key) || { count: 0, from: 0, timer: 0 };
     entry.count += 1;
@@ -385,9 +386,12 @@
           <li><button type="button" class="chip" data-act="group" data-deck="${esc(deck)}" data-group="" data-k="group:${esc(deck)}:all" aria-pressed="${!picked}">All<span>${all.length - dropped}</span></button></li>
           ${top.map(([tag, count], i) => chipHtml(deck, tag, count, picked === tag, folded && i >= 3 && tag !== topPicked?.[0])).join("")}
           ${folded ? `<li class="more-chip"><button type="button" class="chip" data-act="more-chips" data-deck="${esc(deck)}" data-k="more:${esc(deck)}">More<span>${top.length - 3}</span></button></li>` : ""}</ul>`;
-        const below = topPicked ? groupsOf(deck, topPicked[0]) : [];
-        if (below.length) {
-          body += `<ul class="groups sub" aria-label="Within ${esc(tagWord(topPicked[0]))}">${below.map(([tag, count]) => chipHtml(deck, tag, count, picked === tag, false)).join("")}</ul>`;
+        // One more row for each level picked, down to the picked tag's own.
+        for (let parent = topPicked?.[0]; parent;) {
+          const below = groupsOf(deck, parent);
+          if (!below.length) break;
+          body += `<ul class="groups sub" aria-label="Within ${esc(tagWord(parent))}">${below.map(([tag, count]) => chipHtml(deck, tag, count, picked === tag, false)).join("")}</ul>`;
+          parent = below.find(([tag]) => picked === tag || picked.startsWith(`${tag}::`))?.[0];
         }
         if (picked) body += groupLine(deck, picked, list, rows);
       }
@@ -519,6 +523,7 @@
   async function load() {
     if (pending.size) { reloadWanted = true; return; }
     reloadWanted = false;
+    const mine = ++reads;
     let fresh;
     try { fresh = await read("/api/flashcards/cards"); }
     catch (error) {
@@ -530,6 +535,8 @@
       });
       return;
     }
+    // A later read has started since, so this one may be older than what that one shows.
+    if (mine !== reads) return;
     if (pending.size) { reloadWanted = true; return; }
     if (!data && fresh.cards.length) ui.open.add(decksOf(fresh.cards)[0]);
     take(fresh);

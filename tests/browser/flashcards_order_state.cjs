@@ -103,6 +103,13 @@ assert.deepEqual(
   Array.from(dueCards({ cards: [learning, review], coming: [italian] }, new Date(now)),
     (one) => one.id),
   ["legion", "es-few-days", "dictator"], "a card that came due goes among the cards mid-session by due time");
+// Cockpit sends an edited card after the cards mid-session (FLASH-5), so a card that came due goes before it, as in
+// Cockpit's next board.
+const edited = card("forum", { state: 2, lastReviewAt: minutesAgo(4 * 24 * 60), dueAt: minutesAgo(24 * 60) });
+assert.deepEqual(
+  Array.from(dueCards({ cards: [learning, edited, review], coming: [coming("rostra", -2)] }, new Date(now)),
+    (one) => one.id),
+  ["legion", "rostra", "forum", "dictator"], "a card that came due goes before an edited card, as Cockpit orders them");
 const wokenCard = card("basilica", { state: 1, lastReviewAt: minutesAgo(3), dueAt: minutesAgo(2) });
 assert.deepEqual(
   Array.from(dueCards({ cards: [wokenCard, learning, review], coming: [italian],

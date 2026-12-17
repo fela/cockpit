@@ -8,7 +8,7 @@ const path = require("node:path");
 const { startPreview, fullState } = require("./work.cjs");
 const { chromium } = require("./playwright.cjs");
 const oldStatic = process.argv[2];
-const fields = ["priority", "provider", "model", "effort", "speed", "account", "ways"];
+const fields = ["priority", "speed", "account", "ways"];
 const select = (field) => field === "ways" ? "#add-box .add-ways" : `#add-box .start-pick:has(> summary[data-key="add:new:${field}"])`;
 const settle = (page) => page.evaluate(async () => {
   await Promise.all(document.getElementById("add-box").getAnimations({ subtree: true }).map((animation) => animation.finished.catch(() => {})));
@@ -19,8 +19,10 @@ const settle = (page) => page.evaluate(async () => {
 // Plenty of real entries and a long label, offered through the synthetic state response on every poll.
 function offers(state) {
   const speeds = [{ name: "standard", label: "Standard", hint: "default" }, { name: "fast", label: "Fast", hint: "faster" }];
-  const models = Array.from({ length: 36 }, (_, i) => ({ name: `fixture-${i}`, label: i === 35 ? "Final model with a deliberately long descriptive name that must wrap within the viewport" : `Model ${i + 1}`, speeds }));
-  const choices = { models, efforts: ["low", "medium", "high", "xhigh", "max"], effort: "high" };
+  const efforts = ["low", "medium", "high", "xhigh", "max"];
+  const models = Array.from({ length: 36 }, (_, i) => ({ name: `fixture-${i}`, label: i === 35 ? "Final model with a deliberately long descriptive name that must wrap within the viewport" : `Model ${i + 1}`,
+    speeds, efforts, released: "2026-01-01", capacity: null }));
+  const choices = { models, efforts, effort: "high" };
   state.default_provider = "claude";
   state.session_options = { claude: choices, codex: choices };
   state.session_accounts = Array.from({ length: 36 }, (_, i) => ({ name: `Account ${i + 1}`, letter: "A" }));
@@ -94,6 +96,39 @@ async function pickLast(page, field) {
   assert(await page.locator(`${select(field)} > summary`).evaluate((el) => document.activeElement === el), `${field}: selection restores focus`);
 }
 
+// The model picker opens over Add inside the screen; its last Codex model is reachable, and picking it leaves Add open
+// with the Claude-only account cleared.
+async function pickPickerLast(page) {
+  for (const summary of await page.locator("#add-box details.menu[open] > summary").all()) { await summary.focus(); await page.keyboard.press("Escape"); }
+  const trigger = page.locator('#add-box [data-key="add:new:model"]');
+  await trigger.click();
+  const dialog = page.locator("dialog.model-picker[open]");
+  await dialog.waitFor();
+  await dialog.locator('[data-tab="codex"]').click();
+  const geometry = await dialog.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: innerWidth, height: innerHeight };
+  });
+  assert(geometry.left >= 0 && geometry.top >= 0 && geometry.right <= geometry.width && geometry.bottom <= geometry.height,
+    `model picker fits viewport: ${JSON.stringify(geometry)}`);
+  const last = dialog.locator(".model-row").last();
+  const name = last.locator(".model-name");
+  await name.scrollIntoViewIfNeeded();
+  assert(await name.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const top = document.elementFromPoint(r.left + Math.min(20, r.width / 2), r.top + r.height / 2);
+    return (el === top || el.contains(top)) && r.right <= el.closest("dialog").getBoundingClientRect().right;
+  }), "model picker: final model receives pointer events inside the dialog");
+  await name.click();
+  // On a phone the first tap on a row shows its efforts, and the second picks it.
+  if (await dialog.count()) await name.click();
+  await dialog.waitFor({ state: "detached" });
+  assert(await page.locator("#add-box textarea").isVisible(), "picking a model leaves Add open");
+  assert(await page.evaluate(() => { const p = ui.starts.get("add:new"); return p.provider === "codex" && p.model === "fixture-35" && p.account === null; }),
+    "a Codex model clears the Claude account");
+  assert(await trigger.evaluate((el) => el === document.activeElement), "picking a model restores focus to its button");
+}
+
 async function main() {
   const { work, info } = await startPreview("cockpit-add-menu-viewport-");
   console.log(`work: ${work}`);
@@ -142,17 +177,17 @@ async function main() {
       await settle(page);
       if (scenario.position) {
         // The production docking path is exercised above. Pin its resulting panel to deterministic edges
-        // for all seven menus, independent of fixture item height or surrounding machine's fonts.
+        // for every list, independent of fixture item height or surrounding machine's fonts.
         await page.evaluate((position) => {
           const panel = document.querySelector("#add-box .add-panel");
           panel.dataset.testPosition = position;
         }, scenario.position);
       }
-      // Keep Claude for the account test; provider is picked separately at the end.
-      for (const field of fields.filter((field) => field !== "provider" && field !== "ways")) {
+      // Keep Claude for the account test; a Codex model is picked at the end.
+      for (const field of fields.filter((field) => field !== "ways")) {
         await open(page, field);
         const before = await fits(page, field, scenario.direction);
-        if (field === "model" || field === "account") assert(before.scrollHeight > before.clientHeight, `${field}: long list scrolls`);
+        if (field === "account") assert(before.scrollHeight > before.clientHeight, `${field}: long list scrolls`);
         // Sample across frames: opening/scrolling the list must not resize or move its panel.
         const stable = await page.locator("#add-box .add-panel").evaluate(async (panel) => {
           const boxes = [];
@@ -178,21 +213,15 @@ async function main() {
       await page.locator("#add-box .pin-key").click();
       assert.equal(await page.evaluate(() => JSON.stringify([ui.addPriority, ui.starts.get("add:new"), ui.drafts.get("add:new")])), staged,
         "redrawing Add preserves staged picks and draft");
-      await open(page, "provider");
-      await fits(page, "provider", scenario.direction);
-      await pickLast(page, "provider");
-      assert(await page.evaluate(() => { const p = ui.starts.get("add:new"); return p.provider === "codex" && p.model === null && p.account === null; }), "provider resets dependent selections");
-      checks++;
-
       // The same open menu follows actual scrolling, resize, and a docking move without becoming detached.
-      await open(page, "model");
+      await open(page, "account");
       await page.evaluate(() => renderAddBox());
       await settle(page);
-      await fits(page, "model");
+      await fits(page, "account");
       await page.evaluate(() => { document.querySelector("#add-box .add-panel").style.top = "40px"; });
       await page.setViewportSize({ width: scenario.width, height: scenario.height - 70 });
       await settle(page);
-      await fits(page, "model");
+      await fits(page, "account");
       await page.evaluate(() => {
         const box = document.getElementById("add-box");
         const spacer = document.createElement("div");
@@ -205,7 +234,9 @@ async function main() {
         panel.scrollTop = 30;
       });
       await settle(page);
-      await fits(page, "model");
+      await fits(page, "account");
+      checks++;
+      await pickPickerLast(page);
       checks++;
       await open(page, "ways");
       await fits(page, "ways");
@@ -213,7 +244,7 @@ async function main() {
       checks++;
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "no sideways page scroll");
       assert.equal(errors.length, 0, errors.join("\n"));
-      console.log(`PASS ${scenario.name}: all seven menus, final-option clicks, focus, Escape, scroll/resize, steady panel`);
+      console.log(`PASS ${scenario.name}: the Add lists and model picker, final-option clicks, focus, Escape, scroll/resize, steady panel`);
       await page.unrouteAll({ behavior: "ignoreErrors" });
       await context.close();
     }

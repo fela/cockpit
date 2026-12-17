@@ -108,7 +108,17 @@ def prepared(conn: sqlite3.Connection, html: str) -> tuple[str, dict[str, str]]:
         return html, {}
     where = folder(conn)
     _save(where, payloads)
-    if _joined(stored, lambda digest: (where / digest).read_bytes().decode("latin-1")) != html:
+
+    def read_back(digest: str) -> bytes:
+        try:
+            return (where / digest).read_bytes()
+        except FileNotFoundError:
+            # The clean-up read a reused file's age before `_save` refreshed it and removed it after. It has passed
+            # that file, and the one written again is new, so it stays until `keep` records it.
+            _save(where, {digest: payloads[digest]})
+            return (where / digest).read_bytes()
+
+    if _joined(stored, lambda digest: read_back(digest).decode("latin-1")) != html:
         log.error("a page's HTML did not come back byte for byte from its image files in %s; stored it whole", where)
         return html, {}
     return stored, payloads
@@ -205,7 +215,7 @@ def move_existing(db_path: Path) -> dict[str, float]:
 def remove_unused(db_path: Path, backups: list[Path]) -> int:
     """Remove the image files neither the database nor any of `backups` uses, and temporary files a stop cut off,
     once they are older than WRITING_SECONDS. Returns how many files it removed. Runs in a write transaction, so a
-    page write that reuses a file waits."""
+    page write that reuses a file waits, and puts the database's log on disk before removing any file."""
     conn = db.connect(db_path)
     try:
         where = folder(conn)
@@ -222,6 +232,15 @@ def remove_unused(db_path: Path, backups: list[Path]) -> int:
         removed = 0
         with db.transaction(conn):
             kept.update(row[0] for row in conn.execute("SELECT DISTINCT digest FROM page_blobs"))
+            # With synchronous = NORMAL a power cut can undo the last commits, bringing back a page's use of a file
+            # removed here. The write lock keeps new commits out, so putting the log on disk now makes every commit
+            # read above last. SQLite refuses a checkpoint inside a write transaction, hence the fsync of its log.
+            log_file = os.open(f"{db_path}-wal", os.O_RDONLY)
+            try:
+                os.fsync(log_file)
+            finally:
+                os.close(log_file)
+            _fsync_folder(Path(db_path).parent)
             for path in where.iterdir():
                 unused = DIGEST_NAME.fullmatch(path.name) is not None and path.name not in kept
                 if (unused or path.name.endswith(".tmp")) and time.time() - path.stat().st_mtime > WRITING_SECONDS:

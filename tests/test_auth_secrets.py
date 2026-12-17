@@ -103,3 +103,25 @@ def test_the_pending_secret_is_named_as_a_key_so_cockpit_never_shows_it(
     [(pending, shown)] = seen
     assert pending.endswith(".key")
     assert shown is None
+
+
+def test_the_google_client_file_must_be_a_private_web_client_with_a_real_secret(tmp_path: Path) -> None:
+    path = tmp_path / "google-client.json"
+
+    def written(text: str, mode: int) -> Path:
+        path.write_text(text)
+        path.chmod(mode)
+        return path
+
+    good = '{"web": {"client_id": " app.apps.googleusercontent.com ", "client_secret": "GOCSPX-0123456789abcdef"}}'
+    client = auth.read_google_client(written(good, 0o600))
+    assert (client.client_id, client.client_secret) == ("app.apps.googleusercontent.com", "GOCSPX-0123456789abcdef")
+    with pytest.raises(ValueError, match="permissions must be 0600"):
+        auth.read_google_client(written(good, 0o640))
+    for text, words in (
+        ('{"installed": {"client_id": "app", "client_secret": "GOCSPX-0123456789abcdef"}}', 'top-level "web" object'),
+        ('{"web": {"client_id": " ", "client_secret": "GOCSPX-0123456789abcdef"}}', '"web.client_id" must be'),
+        ('{"web": {"client_id": "app", "client_secret": "short"}}', '"web.client_secret" must be at least 16'),
+    ):
+        with pytest.raises(ValueError, match=words):
+            auth.read_google_client(written(text, 0o600))

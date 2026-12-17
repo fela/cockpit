@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 from collections.abc import Generator, Iterable
@@ -12,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from cockpit import parts
+
+log = logging.getLogger(__name__)
 
 MIGRATIONS: list[str] = [
     """
@@ -1983,6 +1986,16 @@ MIGRATIONS: list[str] = [
     ALTER TABLE schedules ADD COLUMN provider TEXT;
     ALTER TABLE schedules ADD COLUMN model TEXT;
     """,
+    # What a page shared with specific people saved for each visitor: their latest JSON value, by canonical address.
+    """
+    CREATE TABLE page_answers (
+        page_id INTEGER NOT NULL REFERENCES item_pages(id) ON DELETE CASCADE,
+        email TEXT NOT NULL,
+        data TEXT NOT NULL,
+        saved_at TEXT NOT NULL,
+        PRIMARY KEY (page_id, email)
+    );
+    """,
 ]
 
 JSON_COLUMNS = frozenset(
@@ -2115,6 +2128,10 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
 def migrate(conn: sqlite3.Connection) -> None:
     """Run the pending migrations, then create the tables of this install's parts that are missing."""
     version = conn.execute("PRAGMA user_version").fetchone()[0]
+    # A newer Cockpit changed this database, before a rollback or with a test copy on the live database. Cockpit still
+    # starts, so a rollback works, and the page warns (store.newer_database_warnings).
+    if version > len(MIGRATIONS):
+        log.warning("The database is at version %d, newer than this code's %d", version, len(MIGRATIONS))
     applied = set()
     if CODEX_AHEAD <= version < CODEX_MIGRATION and _has_table(conn, "codex_threads"):
         applied = {CODEX_MIGRATION}

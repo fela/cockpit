@@ -209,10 +209,14 @@ async function main() {
       await page.evaluate(() => document.fonts.ready);
       return { context, page };
     };
-    // Opens the Hub service fold, which the page starts with closed.
+    // Opens the Hub service fold, which the page starts with closed, and waits for it to finish growing open
+    // (motion.js), as the fold's content is hidden until then.
     const openFold = async (page) => {
       await page.click(".hub-fold > summary");
-      await page.waitForFunction(() => document.querySelector(".hub-fold").open, null, { timeout: 5e3 });
+      await page.waitForFunction(() => {
+        const fold = document.querySelector(".hub-fold");
+        return fold.open && !fold.classList.contains("motion-opening");
+      }, null, { timeout: 5e3 });
     };
     // Opens an account's ⋯ menu and presses one of its entries.
     const fromMenu = async (page, email, entry) => {
@@ -269,10 +273,11 @@ async function main() {
         .filter((tip) => tip.split("\n").length > 2 || tip.split("\n").some((line) => line.length > 80)));
       const charts = await page.evaluate(() => [...document.querySelectorAll("#hub-accounts .hub-traffic")].map((el) => {
         const count = el.querySelector(".hub-traffic-failed").getBoundingClientRect();
-        const right = Math.max(...[...el.querySelectorAll(".hub-span")].map((span) => span.getBoundingClientRect().right));
-        return count.width ? Math.round(count.left - right) : null;
+        const spans = [...el.querySelectorAll(".hub-span")].map((span) => span.getBoundingClientRect());
+        const [left, right, bottom] = [Math.min(...spans.map((span) => span.left)), Math.max(...spans.map((span) => span.right)), Math.max(...spans.map((span) => span.bottom))];
+        return count.width ? { beside: Math.round(Math.max(count.left - right, left - count.right)), under: Math.round(count.top - bottom) } : null;
       }).filter((space) => space !== null));
-      check(`${width} px ${scheme}: a long request chart ends before its failed count`, charts.length >= 2 && charts.every((space) => space >= 6), JSON.stringify(charts));
+      check(`${width} px ${scheme}: a long request chart and its failed count stand apart`, charts.length >= 2 && charts.every((space) => space.beside >= 6 || space.under >= 2), JSON.stringify(charts));
       check(`${width} px ${scheme}: account hover text fits two lines of 80 characters`, longTips.length === 0, JSON.stringify(longTips));
       if (width === 1280) {
         const columns = await page.evaluate(() => {

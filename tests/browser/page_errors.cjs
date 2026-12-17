@@ -164,8 +164,9 @@ async function main() {
     await page.unroute("**/api/state");
     await sleep(1e3);
     const notJson = await page.evaluate(() => ui.error);
-    check("a success with no JSON shows and is logged",
-      notJson.startsWith("Cockpit answered 200 with no JSON") && reports.length === 1 && reports[0].place === "refreshing the page",
+    check("a success with no JSON shows and is logged, without its text",
+      notJson.startsWith("Cockpit answered 200 with no JSON") && reports.length === 1 && reports[0].place === "refreshing the page"
+        && !JSON.stringify(reports).includes("<html>"),
       JSON.stringify({ notJson, reports }));
 
     // A laptop asleep or a network dropped on the user's side says nothing about Cockpit: while the browser

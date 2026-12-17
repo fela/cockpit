@@ -50,7 +50,7 @@
   }
 
   function clip(text, length) {
-    return text.length > length ? `${text.slice(0, length - 1)}…` : text;
+    return text.length > length ? `${text.slice(0, length - 1).replace(/[\uD800-\uDBFF]$/, "")}…` : text;
   }
 
   // The page's own toast when it has one (the Spec page), else one of this script's. `link`: {label, href}

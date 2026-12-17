@@ -13,6 +13,8 @@ window.PageComments = (() => {
   const QUOTE_MAX = 2000;
   const CONTEXT_MAX = 64;
   const PATH_MAX = 1000;
+  const HEADING_MAX = 200;
+  const HEADINGS_MAX = 6;
   const SHOWN_QUOTE = 160;
   // Keep deletions across column redraws, including refusals, until the comment is successfully deleted.
   const deletions = new Map();
@@ -45,16 +47,22 @@ window.PageComments = (() => {
     return el;
   }
 
-  const clip = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text);
+  const clip = (text, length) => (text.length > length ? `${text.slice(0, length - 1).replace(/[\uD800-\uDBFF]$/, "")}…` : text);
   const isText = (value, min, max) => typeof value === "string" && value.length >= min && value.length <= max;
+
+  const validHeadings = (headings) => Array.isArray(headings) && headings.length <= HEADINGS_MAX
+    && headings.every((heading) => isText(heading, 1, HEADING_MAX));
 
   function validAnchor(anchor) {
     if (!anchor || typeof anchor !== "object") return null;
+    // A page frame loaded just before a deploy sends no headings.
+    const headings = anchor.headings === undefined ? [] : anchor.headings;
+    if (!validHeadings(headings)) return null;
     if (anchor.kind === "text" && isText(anchor.quote, 1, QUOTE_MAX) && isText(anchor.prefix, 0, CONTEXT_MAX) && isText(anchor.suffix, 0, CONTEXT_MAX)) {
-      return { kind: "text", quote: anchor.quote, prefix: anchor.prefix, suffix: anchor.suffix };
+      return { kind: "text", quote: anchor.quote, prefix: anchor.prefix, suffix: anchor.suffix, headings };
     }
     if (anchor.kind === "part" && isText(anchor.path, 1, PATH_MAX) && isText(anchor.text, 0, QUOTE_MAX)) {
-      return { kind: "part", path: anchor.path, text: anchor.text };
+      return { kind: "part", path: anchor.path, text: anchor.text, headings };
     }
     return null;
   }

@@ -357,6 +357,41 @@ def visitor_cookie_email(value: str | None, key: bytes, now: float) -> str | Non
     return email
 
 
+# A page shared with specific people can save its visitor's answers. The page's script holds a save key that names the
+# page and the visitor's canonical address; the sandboxed page sends no cookies, so the key is the whole credential.
+# Its signing key is derived with a label of its own, so a save key never passes as a visitor cookie or the reverse.
+ANSWERS_KEY_MAX_AGE = 30 * 24 * 60 * 60
+
+
+def answers_key(session_key: bytes) -> bytes:
+    return hmac.new(session_key, b"page-answers", hashlib.sha256).digest()
+
+
+def _answers_signature(key: bytes, page_id: int, email: str, expires: int) -> str:
+    return hmac.new(key, f"page-answers\0{page_id}\0{email}\0{expires}".encode(), hashlib.sha256).hexdigest()
+
+
+def answers_save_key(key: bytes, page_id: int, email: str, expires: int) -> str:
+    return f"{_base64url(email.encode())}.{expires}.{_answers_signature(key, page_id, email, expires)}"
+
+
+def answers_save_key_email(value: str, key: bytes, page_id: int, now: float) -> str | None:
+    """The canonical address a save key for this page was made for, or None for a forged, expired or other page's key."""
+    match = _VISITOR_PATTERN.fullmatch(value)
+    if match is None:
+        return None
+    expires = int(match.group(2))
+    if expires <= now:
+        return None
+    try:
+        email = base64.urlsafe_b64decode(match.group(1) + "=" * (-len(match.group(1)) % 4)).decode()
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not hmac.compare_digest(_answers_signature(key, page_id, email, expires), match.group(3)):
+        return None
+    return email
+
+
 def local_page_secret(key: bytes, session: str) -> str:
     """The origin-scoped browser credential, derived separately from the cookie signature."""
     return hmac.new(key, b"cockpit-local-page\0" + session.encode(), hashlib.sha256).hexdigest()

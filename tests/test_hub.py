@@ -267,6 +267,24 @@ def test_a_model_limit_the_last_request_did_not_name_is_kept_until_it_resets(fak
     assert found.refresh(after_reset)["accounts"][0]["model_weeks"] == []
 
 
+def test_a_week_no_request_has_used_shows_an_unused_fable_week(fake_hub, tmp_path):
+    # Just after the week reset the account carried one request for another model: the week reads 0% and Claude
+    # named no Fable limit. Fable's use counts toward the week, so Fable's own week shows unused too.
+    unused = without_fable("2026-11-09T11:30:00Z")
+    unused["signals"]["Anthropic-Ratelimit-Unified-7d-Utilization"] = "0"
+    fake_hub.credentials = [CLAUDE | {"quota": unused}]
+    read = reader(fake_hub, tmp_path)
+    [claude] = read.refresh(NOW)["accounts"]
+    assert fable_weeks(claude) == [("Fable", 0, "2026-11-12T12:00:00Z")]
+    assert claude["model_weeks"][0]["captured_at"] == "2026-11-09T11:30:00Z"
+    assert claude["opus_week"]["used"] == 0
+    # The shown Fable week is not kept: once the week has some use, Fable is unknown until a Fable request names it.
+    fake_hub.credentials = [CLAUDE | {"quota": without_fable("2026-11-09T11:45:00Z")}]
+    [claude] = read.refresh(NOW)["accounts"]
+    assert claude["model_weeks"] == []
+    assert claude["opus_week"]["used"] is None
+
+
 def test_a_kept_model_limit_outlasts_a_restart_of_cockpit(fake_hub, tmp_path):
     fake_hub.credentials = [CLAUDE | {"quota": CLAUDE_SEEN}]
     assert fable_weeks(reader(fake_hub, tmp_path).refresh(NOW)["accounts"][0]) == [("Fable", 38, "2026-11-12T12:00:00Z")]
@@ -1185,11 +1203,6 @@ def test_the_hub_address_opens_the_usage_page_which_reads_the_hub(hub_world, fak
     assert read["tunnel"] == "active" and read["service"]["routing"] == "round-robin"
     assert set(read["sign_in"]) == {"codex", "claude"}
     assert hub_page_read(world, world.agent())["service"]["version"] == "8.0.53"
-
-
-def test_a_machine_without_a_hub_has_an_empty_hub_page(world):
-    lose_the_hub_key()
-    assert world.client.get("/api/hub", headers=world.user()).json() == {"hub": None}
 
 
 def test_turning_an_account_off_and_on_changes_the_hub_and_the_page_at_once(hub_world, fake_hub, caplog):

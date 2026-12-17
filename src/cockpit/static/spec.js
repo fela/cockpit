@@ -65,6 +65,9 @@ const ui = {
   // The block tapped last; on touch screens it shows that block's actions.
   selected: null,
   drafts: new Map(),
+  // Each part draft's block as it read when the writing began: the draft saves against that text, so the server
+  // refuses it over newer text.
+  bases: new Map(),
   // Unsent writing brought back over Reload (UI-13), until the first spec it can be placed on.
   held: window.PageReload?.take() ?? null,
   // Writing brought back for a part that changed meanwhile. It shows in a banner and never opens over the newer text.
@@ -568,6 +571,10 @@ function focusSoon(key) {
 function closeAll() {
   // Writing left as it opened is no draft, so the next Edit opens on the newest text.
   if (ui.editing === "all" && ui.drafts.get("edit:all") === ui.spec.text) ui.drafts.delete("edit:all");
+  const base = ui.bases.get(ui.editing);
+  if (base && ui.drafts.has(draftKey(base)) && !draftChanged(base, ui.drafts.get(draftKey(base)))) {
+    ui.drafts.delete(draftKey(base));
+  }
   ui.editing = null;
   ui.commenting = null;
   if (ui.moved) { ui.fingerprint = ""; load(); }
@@ -648,12 +655,15 @@ function commentBox(block) {
 
 function proseEditor(block) {
   const key = `edit:${block.key}`;
-  const submit = () => savePart(block, ui.drafts.get(key) ?? block.text);
+  if (!ui.drafts.has(key)) ui.bases.set(block.key, block);
+  const base = ui.bases.get(block.key);
+  const submit = () => savePart(base, ui.drafts.get(key));
   const area = textBox(key, block.text, Math.min(14, block.text.split("\n").length + 2), submit);
   area.classList.add("grow");
   return h("div", { class: "spec-box" },
     area,
     h("div", { class: "edit-foot" },
+      saveOver(base, block, () => ui.drafts.get(key)),
       cancelButton(),
       h("button", {
         class: "button primary", type: "button", "data-key": "Ctrl+Enter", "data-save": true,
@@ -665,9 +675,13 @@ function proseEditor(block) {
 // Strength, Status and Origin are chip menus; the cells it folds away stay folded here.
 function rowEditor(block, requirement) {
   const key = `row:${block.key}`;
-  if (!ui.drafts.has(key)) ui.drafts.set(key, [...block.cells]);
+  if (!ui.drafts.has(key)) {
+    ui.drafts.set(key, [...block.cells]);
+    ui.bases.set(block.key, block);
+  }
   const values = ui.drafts.get(key);
-  const submit = () => savePart(block, rowText(values));
+  const base = ui.bases.get(block.key);
+  const submit = () => savePart(base, rowText(values));
   const columns = block.columns
     .map((name, index) => ({ name: name || `Column ${index + 1}`, index }))
     .filter(({ name }) => !(requirement && UNEDITED_COLUMNS.has(name)));
@@ -701,8 +715,23 @@ function rowEditor(block, requirement) {
       h("summary", { text: folded[0].name }),
       folded.map((column) => field(column, true))),
     h("div", { class: "edit-foot" },
+      saveOver(base, block, () => rowText(values)),
       cancelButton(),
       h("button", { class: "button primary", type: "button", "data-key": "Ctrl+Enter", "data-save": true, title: saveWords, onclick: submit }, "Save")));
+}
+
+// A kept draft reopened after its part changed saves only against the text it began on; this saves it over the newer text.
+function saveOver(base, block, text) {
+  if (base.text === block.text) return null;
+  return h("button", { class: "button", type: "button", "data-save": true, onclick: () => savePart(block, text()) }, "Save over newer changes");
+}
+
+function draftKey(block) {
+  return `${block.kind === "row" ? "row" : "edit"}:${block.key}`;
+}
+
+function draftChanged(block, value) {
+  return block.kind === "row" ? rowText(value) !== rowText(block.cells) : value !== block.text;
 }
 
 function selectedClass(block) {
@@ -939,7 +968,6 @@ function tuckToc() {
 function writingToKeep() {
   if (ui.held) return ui.held;
   if (!ui.spec) return null;
-  const blocks = new Map(ui.spec.blocks.map((block) => [block.key, block]));
   const drafts = [];
   const bases = {};
   for (const [key, value] of ui.drafts) {
@@ -948,16 +976,14 @@ function writingToKeep() {
       continue;
     }
     const [kind, blockKey] = draftParts(key);
-    const block = blocks.get(blockKey);
     if (kind === "comment") {
       if (value.trim()) drafts.push([key, value]);
       continue;
     }
-    const changed = !block || (kind === "row" ? rowText(value) !== rowText(block.cells) : value !== block.text);
-    if (!changed) continue;
+    const base = ui.bases.get(blockKey);
+    if (!draftChanged(base, value)) continue;
     drafts.push([key, value]);
-    // While something is open ui.spec stays the version it opened on, so this is the text the writing started from.
-    if (block) bases[blockKey] = block.text;
+    bases[blockKey] = base.text;
   }
   if (!drafts.length && !ui.orphans.length && !ui.editing && !ui.commenting) return null;
   return {
@@ -995,6 +1021,7 @@ function placeHeld(spec) {
     const block = blocks.get(blockKey);
     if (block && (kind === "comment" || block.text === bases[blockKey])) {
       ui.drafts.set(key, value);
+      if (kind !== "comment") ui.bases.set(blockKey, block);
     } else {
       ui.orphans.push(kind === "row" ? rowText(value) : value);
       lost.add(blockKey);
@@ -1162,8 +1189,9 @@ for (const link of document.querySelectorAll(".brand-menu a")) {
   else link.removeAttribute("aria-current");
 }
 // Ghosts stand in the page until its file arrives; a failed load takes them away, and the banner says why (UI-48).
-const LOADING = Loading.ghost("tall w-50|gap|w-90|w-80|w-90|w-60|gap|gap|tall w-30|w-90|w-70|w-80|w-90|w-50", `Loading ${DOC.name}`, "ghost-doc");
-fill("doc", LOADING);
+// They are in spec.html, so they show before this script arrives; the label names the file once it knows which.
+const LOADING = document.querySelector("#doc > [data-ghost]");
+LOADING.setAttribute("aria-label", `Loading ${DOC.name}`);
 document.getElementById("spec-more").hidden = Boolean(DOC.list || DOC.writing);
 document.querySelector("main").classList.toggle("skill-index", Boolean(DOC.list || DOC.writing));
 

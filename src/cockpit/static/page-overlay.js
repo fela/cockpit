@@ -156,6 +156,9 @@
     if (on === besideShown) return;
     const before = beside && cardIn(beside.home, beside.stepId);
     const from = before && before.getBoundingClientRect();
+    // A slide still running, when the page closes or opens again mid-slide, ends here: the card's resting place is
+    // measured without it, and the column does not go on sliding with the rest of Cockpit's page back in it.
+    for (const animation of document.getAnimations()) if (animation.id === "beside-slide") animation.cancel();
     if (on) scrolled = scrollY;
     besideShown = on;
     document.documentElement.classList.toggle("page-beside", on);
@@ -167,7 +170,9 @@
     }
     if (!card || !from) return;
     const to = card.getBoundingClientRect();
-    animate(card, [{ transform: `translate(${from.left - to.left}px, ${from.top - to.top}px)` }, { transform: "none" }], IN_MS, "beside-slide");
+    // On the way in the card's column scrolls, so it clips what lies outside it: the whole column slides, the card in
+    // it, or the card would vanish for a frame and then slide in cut off at the column's edge.
+    animate(on ? document.querySelector("main.layout") : card, [{ transform: `translate(${from.left - to.left}px, ${from.top - to.top}px)` }, { transform: "none" }], IN_MS, "beside-slide");
   }
 
   // The card's column follows each redraw of Cockpit's page, keeping where the user scrolled it. app.js calls this

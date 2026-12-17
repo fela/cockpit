@@ -127,7 +127,7 @@ def test_sweeper_leaves_limited_claude_reuses_codex_and_returns_to_opus(world, a
     fallback = world.client.post("/api/update", headers=world.user()).json()
     assert fallback["provider"] == "codex" and fallback["session_id"] is None
     start = next(params for method, params in agent.rpc.calls if method == "thread/start")
-    assert start["model"] == "gpt-6.2-sol" and start["serviceTier"] == "default"
+    assert start["model"] == "gpt-6.3-astra" and start["serviceTier"] == "default"
     assert start["config"]["model_reasoning_effort"] == "high"
     world.cache.sessions = agent.sessions()
     # Provider recovery cannot replace a sweep that is still starting or running.
@@ -152,7 +152,7 @@ def test_sweeper_leaves_limited_claude_reuses_codex_and_returns_to_opus(world, a
     assert world.runner.calls[-1][0][2:6] == ["--model", config.MAIN_MODEL, "--effort", "high"]
 
 
-@pytest.mark.parametrize("model,usable", [("gpt-6.2-sol", True), ("gpt-6-luna", False)])
+@pytest.mark.parametrize("model,usable", [("gpt-6.3-astra", True), ("gpt-6.2-sol", False)])
 def test_codex_sweeper_validates_its_own_model(world, agent, model, usable):
     sid = agent.start(world.checkout, "Cockpit sweep", "hello", model, "high", "standard")
     conn = db.connect(world.db_path)
@@ -216,18 +216,20 @@ def test_a_codex_thread_starts_without_the_offload_tools_folder_when_it_cannot_b
         f"Could not make {offload.CONTROL_DIR}, so Codex threads start without the offload tool's folder"]
 
 
-@pytest.mark.parametrize(("speed", "tier"), [("standard", "default"), ("fast", "priority"), ("ultrafast", "ultrafast")])
-def test_codex_speed_reaches_start_and_survives_restart(world, agent, speed, tier):
+# Ultrafast is offered on Sol, not on Astra, Codex's default.
+@pytest.mark.parametrize(("speed", "tier", "model"), [("standard", "default", None), ("fast", "priority", None),
+                                                      ("ultrafast", "ultrafast", "gpt-6.2-sol")])
+def test_codex_speed_reaches_start_and_survives_restart(world, agent, speed, tier, model):
     response = world.client.post("/api/messages", json={"text": "hello", "target": {
-        "new_cwd": str(world.checkout), "provider": "codex", "speed": speed}}, headers=world.user())
+        "new_cwd": str(world.checkout), "provider": "codex", "model": model, "speed": speed}}, headers=world.user())
     assert response.status_code == 200, response.text
     [started] = [params for method, params in agent.rpc.calls if method == "thread/start"]
     assert started["serviceTier"] == tier
-    assert started["model"] == "gpt-6.2-sol"
+    assert started["model"] == (model or "gpt-6.3-astra")
     conn = db.connect(world.db_path)
     try:
         chosen = conn.execute("SELECT model, speed FROM codex_threads WHERE session_id = ?", (SESSION_B,)).fetchone()
-        assert tuple(chosen) == ("gpt-6.2-sol", speed)
+        assert tuple(chosen) == (started["model"], speed)
     finally:
         conn.close()
     finish(agent)
@@ -257,7 +259,7 @@ def test_speed_is_validated_for_the_provider_and_model(world, agent, provider, m
 
 def test_speed_picked_on_add_reaches_the_first_session(world, agent):
     added = world.client.post("/api/items/add", json={"text": "Try Sol Ultrafast", "part": None, "pinned": False,
-        "provider": "codex", "speed": "ultrafast"}, headers=world.user())
+        "provider": "codex", "model": "gpt-6.2-sol", "speed": "ultrafast"}, headers=world.user())
     assert added.status_code == 200, added.text
     sent = world.client.post("/api/messages", json={"text": "start", "target": {
         "item_id": added.json()["id"], "new_cwd": str(world.checkout)}}, headers=world.user())
@@ -277,7 +279,8 @@ def test_codex_dropping_requested_speed_fails_before_sending_a_prompt(world, age
 
     agent.rpc.request = drops_speed
     response = world.client.post("/api/messages", json={"text": "hello", "target": {
-        "new_cwd": str(world.checkout), "provider": "codex", "speed": "ultrafast"}}, headers=world.user())
+        "new_cwd": str(world.checkout), "provider": "codex", "model": "gpt-6.2-sol", "speed": "ultrafast"}},
+        headers=world.user())
     message = world.client.get(f"/api/messages/{response.json()['id']}").json()
     assert message["state"] == "failed" and "did not apply ultrafast" in message["detail"]
     assert message["session_id"] == SESSION_B

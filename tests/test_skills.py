@@ -157,6 +157,25 @@ def test_only_user_edits_a_skill_and_only_skills_that_exist(world: World, remote
     assert world.client.post("/api/skills/missing/part", json=edit, headers=world.user()).status_code == 404
 
 
+def test_a_whole_skill_edit_is_pushed_once_and_a_stale_or_empty_one_is_refused(
+    world: World, remote: Path, tmp_path: Path
+) -> None:
+    page = world.client.get("/api/skills/example-skill").json()
+    whole = {"version": page["version"], "text": page["text"] + "\nThen the tests.\n"}
+    assert world.client.put("/api/skills/example-skill", json=whole, headers=world.agent()).status_code == 403
+    response = world.client.put("/api/skills/example-skill", json=whole, headers=world.user())
+    assert response.status_code == 200 and response.json()["committed"] is True, response.json()
+    pushed = git(remote, "log", "--format=%s", "skills").splitlines()
+    assert pushed[0].startswith("example-skill: Sam edited ")
+    assert (tmp_path / "skills-repo" / "skills" / "example-skill" / "SKILL.md").read_text().endswith("Then the tests.\n")
+    stale = world.client.put("/api/skills/example-skill", json=whole | {"text": "Other words.\n"}, headers=world.user())
+    assert stale.status_code == 409
+    fresh = world.client.get("/api/skills/example-skill").json()["version"]
+    empty = world.client.put("/api/skills/example-skill", json={"version": fresh, "text": " \n"}, headers=world.user())
+    assert empty.status_code == 400
+    assert git(remote, "log", "--format=%s", "skills").splitlines() == pushed
+
+
 def test_a_skill_edit_waits_for_the_checkout_to_be_on_the_skills_branch(world: World, remote: Path, tmp_path: Path) -> None:
     git(tmp_path / "skills-repo", "switch", "-q", "-c", "elsewhere")
     response = world.client.post(

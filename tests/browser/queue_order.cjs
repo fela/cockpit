@@ -72,8 +72,8 @@ async function main() {
         return [...new Set(ids)].filter((id) => byId.has(id)).map((id) => {
           const step = byId.get(id);
           const taken = Boolean(step.taken_at) && step.taken_at === step.queued_at;
-          // A place `_stronger_first` cannot move: the user's take, a timer run in it, a snooze.
-          return { id, taken, held: taken || step.started_in_place || Boolean(step.snoozed_until), score: step.score };
+          // A place `_stronger_first` cannot move: the user's take or a timer run in it.
+          return { id, taken, held: taken || step.started_in_place, score: step.score };
         });
       });
     };

@@ -292,8 +292,9 @@ function renderAccountList(hub) {
     const columns = HUB_LIMIT_COLUMNS.filter((column) => hub.accounts.some((account) => hubLimits(account).some((row) => row.key === column.key)));
     const list = h("div", { class: "hub-accounts" });
     // Even an all-unknown list reserves one track for its explanation.
-    const tracks = columns.length ? columns.map((column) => column.key === "opus" ? "minmax(100px, 1.1fr)" : "minmax(78px, 1fr)") : ["minmax(0, 1fr)"];
-    list.style.setProperty("--hub-columns", `minmax(190px, 2fr) ${tracks.join(" ")} minmax(100px, 1fr) 132px`);
+    const tracks = columns.length ? columns.map((column) => column.key === "opus" ? "minmax(96px, 1.1fr)" : "minmax(66px, 1fr)") : ["minmax(0, 1fr)"];
+    // The last track is as wide as the widest row's keys, so a list without a key gives the room to its bars.
+    list.style.setProperty("--hub-columns", `minmax(190px, 2fr) ${tracks.join(" ")} minmax(100px, 1fr) max-content`);
     list.style.setProperty("--hub-limit-end", String(tracks.length + 2));
     list.append(h("div", { class: "hub-account-columns" },
       h("span", { class: "hub-column-account", text: "Account" }),

@@ -3,11 +3,11 @@ shown one at a time between the steps on the main page and scheduled by FSRS-7 i
 from fsrs/). The part runs only when the setup file has a [flashcards] table.
 
 The card files are the source of truth for what a card says; their reviews and scheduling state live here, by card id.
-Looks good and Drop edit one front-matter line of the card's file and commit it on the cards repo's main branch.
+Confirming a new card at its first rating, and Drop, edit one front-matter line of the card's file and commit it on the cards repo's main branch.
 Snooze keeps one card, one deck or one tag out of reviews until a time, or pauses them all (settings' paused_until); a
 card snoozed in the user's own words sleeps until a stand-in time while Claude reads them, as a step's (SPEC VIEW-29).
 Undo of a rating takes it back while it is the card's last. Ask for a change sends the comment to the flashcards
-session, the one on the setup's change_item."""
+session, the one on the setup's change_item, with the rating or on its own."""
 
 from __future__ import annotations
 
@@ -85,7 +85,8 @@ SETTINGS_KEY = "flashcard_settings"
 # (answer, empty when none, SPEC FLASH-18). A seed row records a confirmation made before Cockpit's first review as
 # that review, rated Good; drop and undrop rows record Drop and its Undo; Undo of a rating deletes its row.
 # flashcard_snoozes, flashcard_deck_snoozes and flashcard_tag_snoozes keep a card, a deck, or a tag with the tags
-# beneath it out of reviews until their time.
+# beneath it out of reviews until their time. flashcard_change_holds keeps a card out of reviews after a change request
+# sent without a rating, until an edit changes its text (`card_text`, the text when asked), so it comes back to check.
 TABLES = """
 CREATE TABLE IF NOT EXISTS flashcard_states (
     card_id TEXT PRIMARY KEY,
@@ -114,6 +115,9 @@ CREATE INDEX IF NOT EXISTS flashcard_reviews_by_card ON flashcard_reviews(card_i
 CREATE TABLE IF NOT EXISTS flashcard_snoozes (card_id TEXT PRIMARY KEY, until TEXT NOT NULL, snoozed_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS flashcard_deck_snoozes (deck TEXT PRIMARY KEY, until TEXT NOT NULL, snoozed_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS flashcard_tag_snoozes (tag TEXT PRIMARY KEY, until TEXT NOT NULL, snoozed_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS flashcard_change_holds (
+    card_id TEXT PRIMARY KEY, card_text TEXT NOT NULL, asked_at TEXT NOT NULL
+);
 """
 
 
@@ -130,12 +134,14 @@ def create_tables(conn: sqlite3.Connection) -> None:
 # When the steps the pace counts began: the last card's review or drop.
 COUNTED_KEY = "flashcard_counted_from"
 WOKEN_KEY = "flashcard_woken"
+BROUGHT_BACK_KEY = "flashcard_brought_back"
 # The cards snoozed in the user's own words in the last READ_KEPT, by card id: the words, the read's id, its status
 # ("reading", "read" or "unread"), the time the card sleeps until and, when unread, the reason.
 READS_KEY = "flashcard_snooze_reads"
 READ_KEPT = timedelta(days=1)
 READ_CUT = "Cockpit restarted before it read the time"
 CARD_ID = r"^[a-z0-9][a-z0-9-]{0,119}$"
+STATUSES = ("draft", "active", "suspended", "dropped")
 
 TAGS = Tags(styles=("flashcards.css",), scripts=("fsrs.js", "flashcards.js"))
 
@@ -208,6 +214,8 @@ def parse(repo: Path, path: Path) -> Card:
         raise CardError(f"id {fields['id']!r} is not lowercase letters, digits and dashes")
     if fields["type"] != "basic":
         raise CardError(f"type {fields['type']!r}: Cockpit shows basic cards only")
+    if fields["status"] not in STATUSES:
+        raise CardError(f"status {fields['status']!r} is not one of {', '.join(STATUSES)}")
     body = "\n".join(lines[end + 1:])
     parts = _SECTION.split(body)
     sections = {parts[index]: parts[index + 1].strip() for index in range(1, len(parts), 2)}
@@ -246,12 +254,17 @@ class Deck:
     def __init__(self, repo: Path) -> None:
         self.repo = repo
         self._read: dict[Path, tuple[tuple[int, int], Card | None]] = {}
+        self._clashes: dict[str, tuple[Path, ...]] = {}
 
     def cards(self) -> dict[str, Card]:
-        found: dict[str, Card] = {}
+        """Each card by its id; an id that two or more files share is left out, since its reviews could belong to any."""
+        found: dict[str, list[tuple[Path, Card]]] = {}
         seen: dict[Path, tuple[tuple[int, int], Card | None]] = {}
         for path in sorted(self.repo.glob("cards/*/*.md")):
-            stat = path.stat()
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                continue  # deleted since the glob listed it
             version = (stat.st_mtime_ns, stat.st_size)
             kept = self._read.get(path)
             if kept is not None and kept[0] == version:
@@ -259,14 +272,21 @@ class Deck:
             else:
                 try:
                     card = parse(self.repo, path)
+                except FileNotFoundError:
+                    continue  # deleted since its stat; uncached, so a file put back the same is read again
                 except (CardError, UnicodeDecodeError) as error:
                     log.error("flashcard %s is left out of reviews: %s", path, error)
                     card = None
             seen[path] = (version, card)
             if card is not None:
-                found[card.id] = card
+                found.setdefault(card.id, []).append((path, card))
         self._read = seen
-        return found
+        clashes = {card_id: tuple(path for path, _ in copies) for card_id, copies in found.items() if len(copies) > 1}
+        for card_id, paths in clashes.items():
+            if self._clashes.get(card_id) != paths:
+                log.error("flashcard id %s is left out of reviews: %s all use it", card_id, ", ".join(map(str, paths)))
+        self._clashes = clashes
+        return {card_id: copies[0][1] for card_id, copies in found.items() if len(copies) == 1}
 
     def card(self, card_id: str) -> Card:
         card = self.cards().get(card_id)
@@ -482,13 +502,16 @@ def mix(waiting: list[tuple[datetime, Card]], recent: list[Card], less: tuple[se
         return min(groups, key=lambda key: (
             -(deck_clock[deck] - group_turn[key] + 1) / key[2], key[2], groups[key][0][0], key[1]))
 
+    def deck_cost(deck: str) -> int:
+        return min(key[2] for key in pending[deck])
+
     ahead = {deck: next_group(deck) for deck in pending}
     order = []
     while ahead:
-        # A deck waits as long as the card it would show next: a less often deck always, a normal one for a less often
-        # group's turn.
+        # A deck waits longer only when all its cards due are less often, so a less often tag's turns come out of its
+        # own deck's, never the other decks'.
         deck = min(ahead, key=lambda deck: (
-            -(clock - deck_turn[deck] + 1) / ahead[deck][2], ahead[deck][2], pending[deck][ahead[deck]][0][0], deck))
+            -(clock - deck_turn[deck] + 1) / deck_cost(deck), deck_cost(deck), pending[deck][ahead[deck]][0][0], deck))
         key = ahead[deck]
         _, card = pending[deck][key].popleft()
         order.append(card)
@@ -505,6 +528,19 @@ def mix(waiting: list[tuple[datetime, Card]], recent: list[Card], less: tuple[se
 def snooze_reads(conn: sqlite3.Connection, now: datetime) -> dict[str, dict[str, str]]:
     reads = db.kv_get(conn, READS_KEY) or {}
     return {card_id: entry for card_id, entry in reads.items() if _time(entry["at"], "at") > now - READ_KEPT}
+
+
+def _text(card: Card) -> str:
+    """What an edit of the card changes: its versions, explanation and tags, not its status or confirmation."""
+    return json.dumps([card.versions, card.explanation, card.tags])
+
+
+def _holds(conn: sqlite3.Connection) -> dict[str, sqlite3.Row]:
+    return {row["card_id"]: row for row in conn.execute("SELECT * FROM flashcard_change_holds")}
+
+
+def _end_hold(conn: sqlite3.Connection, card_id: str) -> None:
+    conn.execute("DELETE FROM flashcard_change_holds WHERE card_id = ?", (card_id,))
 
 
 def _resting(snoozed: dict[str, datetime], snoozed_decks: dict[str, datetime],
@@ -537,6 +573,11 @@ def board(conn: sqlite3.Connection, cards: dict[str, Card], now: datetime, zone:
     snoozed_decks = _snoozed_decks(conn, now)
     snoozed_tags = _snoozed_tags(conn, now)
     resting = _resting(snoozed, snoozed_decks, snoozed_tags)
+    holds = _holds(conn)
+    # Cards whose change request is still waiting for its edit, and cards edited since, which come back right after
+    # the cards mid-session; an edited card mid-session goes among those.
+    held: list[Card] = []
+    edited: list[Card] = []
     due: list[tuple[bool, datetime, Card]] = []
     coming: list[tuple[datetime, Card]] = []
     limited: list[Card] = []
@@ -545,17 +586,26 @@ def board(conn: sqlite3.Connection, cards: dict[str, Card], now: datetime, zone:
         if resting(card):
             continue
         state = stored.get(card.id)
+        if state is None and card.confirmed is not None:
+            seed.append({"id": card.id, "confirmed": iso(card.confirmed)})
+            continue
+        hold = holds.get(card.id)
+        if hold is not None:
+            if hold["card_text"] == _text(card):
+                held.append(card)
+            elif state is not None and _short_term(state, now):
+                due.append((False, _due(state), card))
+            else:
+                edited.append(card)
+            continue
         if state is not None:
             when, short = _due(state), _short_term(state, now)
-        elif card.confirmed is None:
+        else:
             if card.deck not in unlimited:
                 if card.created <= now:
                     limited.append(card)
                 continue
             when, short = card.created, False
-        else:
-            seed.append({"id": card.id, "confirmed": iso(card.confirmed)})
-            continue
         if when <= now:
             due.append((not short, when, card))
         elif short and when <= now + COMING:
@@ -566,15 +616,20 @@ def board(conn: sqlite3.Connection, cards: dict[str, Card], now: datetime, zone:
     limited = _new_order(conn, limited, started, less)
     new_today = _new_today(conn, now, zone)
     left = _new_left(started, new_today["today"])
-    due.extend((True, card.created, card) for card in limited[:left])
+    # New cards the user brought back from their change show now, even past today's limit; other wakes keep it.
+    brought_back = set(db.kv_get(conn, BROUGHT_BACK_KEY) or [])
+    shown = limited[:left] + [card for card in limited[left:] if card.id in brought_back]
+    waiting = [card for card in limited[left:] if card.id not in brought_back]
+    due.extend((True, card.created, card) for card in shown)
     # Then cards mid-session, the most overdue first, then the rest mixed.
     short = [card for _, _, card in sorted((entry for entry in due if not entry[0]),
                                            key=lambda entry: (entry[1], entry[2].id))]
     mixed = mix([(when, card) for regular, when, card in due if regular], recent, less)
-    queue = sorted([(False, card) for card in short] + [(True, card) for card in mixed],
-                   key=lambda entry: entry[1].id != woken)
+    edited.sort(key=lambda card: (holds[card.id]["asked_at"], card.id))
+    queue = sorted([(False, card) for card in short] + [(True, card) for card in edited]
+                   + [(True, card) for card in mixed], key=lambda entry: entry[1].id != woken)
     # Last, while new cards wait past today's, the next of them asks how many more to take today.
-    asking = limited[left] if len(limited) > left and not new_today["enough"] else None
+    asking = waiting[0] if waiting and not new_today["enough"] else None
     reviewable = len(queue)
     if asking is not None:
         queue.append((True, asking))
@@ -594,7 +649,7 @@ def board(conn: sqlite3.Connection, cards: dict[str, Card], now: datetime, zone:
     return {
         "cards": [_shown(conn, card, stored.get(card.id))
                   | ({"ask_more": {"day": new_today["day"], "today": new_today["today"],
-                                   "waiting": len(limited) - left}} if card is asking else {})
+                                   "waiting": len(waiting)}} if card is asking else {})
                   for _, card in queue[:AHEAD]],
         "due": reviewable,
         # Cards mid-session not due yet, soonest first, for the page to count once due.
@@ -619,6 +674,12 @@ def board(conn: sqlite3.Connection, cards: dict[str, Card], now: datetime, zone:
              "reading": reads.get(card_id, {}).get("status") == "reading"}
             for card_id, until in sorted(snoozed.items(), key=lambda entry: (entry[1], entry[0]))
             if card_id in cards and cards[card_id].status == "active"
+        ],
+        # For the Waiting list too, where pressing a card brings it back now, as it stands.
+        "held": [
+            {"id": card.id, "deck": card.deck, "front": _shown(conn, card, None)["front"],
+             "asked_at": holds[card.id]["asked_at"]}
+            for card in sorted(held, key=lambda card: (holds[card.id]["asked_at"], card.id))
         ],
         "snoozed_decks": [
             {"deck": deck, "until": iso(until)}
@@ -690,11 +751,21 @@ def _session_item(conn: sqlite3.Connection, item_key: str) -> int:
 RATINGS = {1: "Again", 2: "Hard", 3: "Good", 4: "Easy"}
 
 
-def change_request(card: Card, version: int | None, rating: int, comment: str) -> str:
+def change_request(card: Card, version: int | None, rating: int | None, comment: str) -> str:
     # The version the page showed, which an edit since may have removed from the file.
     shown = f", shown as version {version}" if version is not None and (len(card.versions) > 1 or version > 1) else ""
-    return (f"Flashcard change request for `{card.id}` ({card.path}){shown}, rated {RATINGS[rating]}:\n\n"
-            f"{comment.strip()}")
+    rated = "not rated" if rating is None else f"rated {RATINGS[rating]}"
+    return f"Flashcard change request for `{card.id}` ({card.path}){shown}, {rated}:\n\n{comment.strip()}"
+
+
+def _send_change(
+    conn: sqlite3.Connection, card: Card, version: int | None, rating: int | None, comment: str, item_id: int,
+    checkouts_dir: Path,
+) -> int:
+    message = store.create_message(conn, "user", change_request(card, version, rating, comment), {"item_id": item_id},
+                                   checkouts_dir)
+    store.reopen_for_message(conn, item_id)
+    return message["id"]
 
 
 class Review(Body):
@@ -717,11 +788,21 @@ class Review(Body):
     reviewed_at: Annotated[str, Field(max_length=40)]
 
 
+class Change(Body):
+    card_id: Annotated[str, Field(pattern=CARD_ID)]
+    card_version: Annotated[StrictInt, Field(ge=1)]
+    comment: Annotated[str, Field(min_length=1, max_length=4000)]
+
+
+class EndHold(Body):
+    card_id: Annotated[str, Field(pattern=CARD_ID)]
+
+
 class UndoReview(Body):
     card_id: Annotated[str, Field(pattern=CARD_ID)]
     # The schedule the rating saved, so Undo leaves a rating made since on another page alone.
     state_after: dict[str, Any]
-    # Whether the rating gave Looks good, which Undo takes back.
+    # Whether the rating confirmed a new card, which Undo takes back.
     looks_good: StrictBool
 
 
@@ -797,7 +878,7 @@ class Settings(Body):
 def review(
     conn: sqlite3.Connection, deck: Deck, body: Review, checkouts_dir: Path, now: datetime, item_key: str,
 ) -> tuple[dict[str, Any], int | None]:
-    """Record one rating; with Looks good, confirm the card's file first. Returns the new state and the change
+    """Record one rating; with looks_good, a new card's rating with no change request, confirm the card's file first. Returns the new state and the change
     request's message id, if any, for delivery once committed."""
     at = _page_time(body.reviewed_at, now)
     _check_state(body.state_after, "state_after")
@@ -809,8 +890,6 @@ def review(
         card = deck.card(body.card_id)
         if card.status != "active":
             raise store.Conflict(f"flashcard {card.id} is {card.status}, not active")
-        if body.looks_good and card.confirmed is not None:
-            raise store.Invalid(f"flashcard {card.id} is already confirmed")
         if body.answer is not None and body.card_version is None:
             raise store.Invalid("a typed answer needs card_version, the version of the card it answered")
         stored = _stored(conn).get(card.id)
@@ -818,27 +897,54 @@ def review(
             raise store.Conflict(f"flashcard {card.id} was reviewed elsewhere; it shows again with its new schedule")
         if stored is None and card.confirmed is not None:
             raise store.Conflict(f"flashcard {card.id} still needs its confirmation recorded as its first review")
+        if body.looks_good and card.confirmed is not None:
+            raise store.Invalid(f"flashcard {card.id} is already confirmed")
         _log(conn, card.id, iso(at), "review", body.rating, (body.reveal_ms, body.rate_ms), body.state_before,
              body.state_after, body.shown_in, body.card_version, body.answer)
         _save_state(conn, card.id, body.state_after)
         db.kv_set(conn, COUNTED_KEY, db.now_iso())
         _clear_woken(conn, card.id)
+        _end_hold(conn, card.id)
         if body.comment is not None and item_id is not None:
-            message = store.create_message(
-                conn, "user", change_request(card, body.card_version, body.rating, body.comment), {"item_id": item_id},
-                checkouts_dir,
-            )
-            store.reopen_for_message(conn, item_id)
-            message_id = message["id"]
+            message_id = _send_change(conn, card, body.card_version, body.rating, body.comment, item_id, checkouts_dir)
         if body.looks_good:
             set_field(deck.repo, card, "confirmed", now.strftime("%Y-%m-%dT%H:%M:%SZ"),
                       f"Confirm {card.id} at its first review in Cockpit")
     return body.state_after, message_id
 
 
+def send_change(conn: sqlite3.Connection, deck: Deck, body: Change, checkouts_dir: Path, item_key: str) -> int:
+    """Send a change request without a rating: the schedule stays as it is, and the card stays out of reviews until an
+    edit changes its text, then comes back right after the cards mid-session. Returns the message id, for delivery once committed."""
+    if not body.comment.strip():
+        raise store.Invalid("a change request needs some text")
+    item_id = _session_item(conn, item_key)
+    with db.transaction(conn):
+        card = deck.card(body.card_id)
+        if card.status != "active":
+            raise store.Conflict(f"flashcard {card.id} is {card.status}, not active")
+        conn.execute(
+            """INSERT INTO flashcard_change_holds (card_id, card_text, asked_at) VALUES (?, ?, ?)
+               ON CONFLICT(card_id) DO UPDATE SET card_text = excluded.card_text, asked_at = excluded.asked_at""",
+            (card.id, _text(card), db.now_iso_ms()),
+        )
+        # The next card waits for the pace, as after a rating.
+        db.kv_set(conn, COUNTED_KEY, db.now_iso())
+        _clear_woken(conn, card.id)
+        return _send_change(conn, card, body.card_version, None, body.comment, item_id, checkouts_dir)
+
+
+def end_hold(conn: sqlite3.Connection, body: EndHold) -> None:
+    """Bring a card waiting for its change back now, as it stands (a row in Waiting)."""
+    with db.transaction(conn):
+        if conn.execute("DELETE FROM flashcard_change_holds WHERE card_id = ?", (body.card_id,)).rowcount == 0:
+            raise store.Conflict(f"flashcard {body.card_id} is no longer waiting for its change")
+        _wake_card(conn, body.card_id, True)
+
+
 def undo_review(conn: sqlite3.Connection, deck: Deck, body: UndoReview) -> None:
-    """Take back a card's newest rating: the schedule before it returns, the rating leaves the log, and a Looks good it
-    gave is taken back. A change request sent with it stays sent."""
+    """Take back a card's newest rating: the schedule before it returns, the rating leaves the log, and a confirmation
+    it gave is taken back. A change request sent with it stays sent."""
     with db.transaction(conn):
         card = deck.card(body.card_id)
         if card.status != "active":
@@ -854,7 +960,7 @@ def undo_review(conn: sqlite3.Connection, deck: Deck, body: UndoReview) -> None:
         # Deleting the row, rather than logging an undo, keeps the version shown next and today's new cards right.
         conn.execute("DELETE FROM flashcard_reviews WHERE id = ?", (row["id"],))
         # The card shows again, ready now and ahead of the backlog, as after Undo of a Drop.
-        _wake_card(conn, card.id)
+        _wake_card(conn, card.id, False)
         if row["state_before"] is not None:
             _save_state(conn, card.id, json.loads(row["state_before"]))
         else:
@@ -885,7 +991,7 @@ def seed(conn: sqlite3.Connection, deck: Deck, body: Seed) -> None:
 def drop(conn: sqlite3.Connection, deck: Deck, body: Drop) -> None:
     """Drop an active card (status: dropped, so it leaves reviews and agents don't make it again), or undo that."""
     with db.transaction(conn):
-        # Read under the write lock, so a Looks good from another page lands before this or not at all.
+        # Read under the write lock, so a confirmation from another page lands before this or not at all.
         card = deck.card(body.card_id)
         if body.dropped and card.status != "active":
             raise store.Conflict(f"flashcard {card.id} is {card.status}, not active")
@@ -895,9 +1001,10 @@ def drop(conn: sqlite3.Connection, deck: Deck, body: Drop) -> None:
         if body.dropped:
             db.kv_set(conn, COUNTED_KEY, db.now_iso())
             _clear_woken(conn, card.id)
+            _end_hold(conn, card.id)
             set_field(deck.repo, card, "status", "dropped", f"Drop {card.id} in Cockpit")
         else:
-            _wake_card(conn, card.id)
+            _wake_card(conn, card.id, False)
             set_field(deck.repo, card, "status", "active", f"Undo dropping {card.id} in Cockpit")
 
 
@@ -918,6 +1025,7 @@ def set_status(conn: sqlite3.Connection, deck: Deck, body: Status) -> None:
             _log(conn, card.id, db.now_iso_ms(), kind, None, None, None, None, None, None, None)
         if body.status != "active":
             _clear_woken(conn, card.id)
+            _end_hold(conn, card.id)
         words = "Bring back" if body.was == "dropped" and body.status == "active" else STATUS_WORDS[body.status]
         set_field(deck.repo, card, "status", body.status, f"{words} {card.id} on the Cards page in Cockpit")
 
@@ -984,13 +1092,22 @@ def card_list(conn: sqlite3.Connection, cards: dict[str, Card], now: datetime, z
     }
 
 
-def _wake_card(conn: sqlite3.Connection, card_id: str) -> None:
+def _wake_card(conn: sqlite3.Connection, card_id: str, past_limit: bool) -> None:
     conn.execute("DELETE FROM kv WHERE key = ?", (COUNTED_KEY,))
     db.kv_set(conn, WOKEN_KEY, card_id)
+    _set_brought_back(conn, card_id, past_limit)
 
 
 def _clear_woken(conn: sqlite3.Connection, card_id: str) -> None:
+    """The card left the queue (rated, sent, dropped or snoozed), so it is no longer the card just woken and loses its
+    pass past today's limit."""
     conn.execute("DELETE FROM kv WHERE key = ? AND value = ?", (WOKEN_KEY, json.dumps(card_id)))
+    _set_brought_back(conn, card_id, False)
+
+
+def _set_brought_back(conn: sqlite3.Connection, card_id: str, brought_back: bool) -> None:
+    others = set(db.kv_get(conn, BROUGHT_BACK_KEY) or []) - {card_id}
+    db.kv_set(conn, BROUGHT_BACK_KEY, sorted(others | {card_id} if brought_back else others))
 
 
 def _until(until: str | None, ends: str | None) -> datetime:
@@ -1026,7 +1143,7 @@ def snooze(conn: sqlite3.Connection, deck: Deck, body: Snooze) -> str | None:
             ).rowcount == 0:
                 raise store.Conflict(f"flashcard {body.card_id} is no longer snoozed until {end}")
             db.kv_set(conn, READS_KEY, reads)
-            _wake_card(conn, body.card_id)
+            _wake_card(conn, body.card_id, False)
             return None
         if at <= datetime.now(UTC):
             raise store.Conflict(f"the snooze ended at {end} before it reached Cockpit")
@@ -1047,6 +1164,7 @@ def snooze(conn: sqlite3.Connection, deck: Deck, body: Snooze) -> str | None:
         # The next card waits for the pace, as after a rating.
         db.kv_set(conn, COUNTED_KEY, db.now_iso())
         _clear_woken(conn, card.id)
+        _end_hold(conn, card.id)
         return read_id
 
 
@@ -1064,7 +1182,7 @@ def settle_read(conn: sqlite3.Connection, card_id: str, read_id: str, until: dat
             return
         if until is None:
             conn.execute("DELETE FROM flashcard_snoozes WHERE card_id = ?", (card_id,))
-            _wake_card(conn, card_id)
+            _wake_card(conn, card_id, False)
             reads[card_id] = entry | {"status": "unread", "reason": reason}
         else:
             conn.execute("UPDATE flashcard_snoozes SET until = ? WHERE card_id = ?", (iso(until), card_id))
@@ -1183,25 +1301,34 @@ def save_settings(conn: sqlite3.Connection, body: Settings) -> dict[str, Any]:
     return chosen
 
 
-def save_new_today(conn: sqlite3.Connection, body: NewToday, now: datetime, zone: ZoneInfo) -> dict[str, Any]:
+def save_new_today(conn: sqlite3.Connection, cards: dict[str, Card], unlimited: frozenset[str], body: NewToday,
+                   now: datetime, zone: ZoneInfo) -> dict[str, Any]:
     day = iso(_review_day_start(now, zone))
     if body.day != day:
         raise store.Invalid("that review day is over; the new day starts with its own new cards")
     with db.transaction(conn):
-        chosen = {"day": day, "today": _new_today(conn, now, zone)["today"] + body.more, "enough": body.enough}
+        # Brought-back cards rated past the limit count as started, so the cards taken count from whichever is higher.
+        started = len(_started_today(conn, cards, now, zone, unlimited))
+        today = max(_new_today(conn, now, zone)["today"], started) + body.more
+        chosen = {"day": day, "today": today, "enough": body.enough}
         db.kv_set(conn, NEW_TODAY_KEY, chosen)
     return chosen
 
 
 def part(context: Context) -> Part:
-    """The flashcards part, for a setup with a [flashcards] table (parts.installed); a cards folder that is missing
-    stops Cockpit at start."""
+    """The flashcards part, for a setup with a [flashcards] table (parts.installed); a cards folder that is missing, or
+    is not the top folder of a git checkout, stops Cockpit at start."""
     setup = config.setup().flashcards
     if setup is None:
         raise ValueError("the flashcards part needs a [flashcards] table in the setup")
     if not setup.cards.is_dir():
         raise config.SetupError(f"[flashcards].cards is {setup.cards}, which is not a folder; make it the cards' "
                                 "checkout, or leave the [flashcards] table out for no flashcards")
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=setup.cards, capture_output=True, text=True,
+                         timeout=30, check=False)
+    if top.returncode != 0 or Path(top.stdout.removesuffix("\n")).resolve() != setup.cards.resolve():
+        raise config.SetupError(f"[flashcards].cards is {setup.cards}, which is not the top folder of a git checkout; "
+                                "Cockpit commits the cards' changes there")
     deck = Deck(setup.cards)
     user = [Depends(context.user_only)]
     conn = db.connect(context.db_path)
@@ -1235,6 +1362,16 @@ def part(context: Context) -> Part:
             if message_id is not None:
                 context.deliver(message_id)
             return {"state": state}
+
+        @app.post("/api/flashcards/change", dependencies=user)
+        def post_change(body: Change, conn: Conn) -> dict[str, bool]:
+            context.deliver(send_change(conn, deck, body, context.checkouts_dir, setup.change_item))
+            return {"ok": True}
+
+        @app.post("/api/flashcards/end-hold", dependencies=user)
+        def post_end_hold(body: EndHold, conn: Conn) -> dict[str, bool]:
+            end_hold(conn, body)
+            return {"ok": True}
 
         @app.post("/api/flashcards/undo-review", dependencies=user)
         def post_undo_review(body: UndoReview, conn: Conn) -> dict[str, bool]:
@@ -1294,7 +1431,8 @@ def part(context: Context) -> Part:
 
         @app.post("/api/flashcards/new-today", dependencies=user)
         def post_new_today(body: NewToday, conn: Conn) -> dict[str, Any]:
-            return save_new_today(conn, body, datetime.now(UTC), config.setup().timezone)
+            return save_new_today(conn, deck.cards(), setup.unlimited_decks, body, datetime.now(UTC),
+                                  config.setup().timezone)
 
         @app.put("/api/flashcards/settings", dependencies=user)
         def put_settings(body: Settings, conn: Conn) -> dict[str, Any]:

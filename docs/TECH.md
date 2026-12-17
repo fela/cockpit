@@ -114,7 +114,12 @@ Cockpit's main page, says who that link lets in:
 The menu also has Copy link and New link. Only the user changes the sharing, from the
 page being read, and the request carries the version on the screen
 (`PUT /api/item-pages/<id>/sharing` with `access`, `revision` and, for Specific people,
-`people`). Every change records an event and wakes the sweeper. A session can choose
+`people`). The request also carries `seen`, who could open the page as the menu showed
+it. Cockpit refuses a change whose `seen` no longer matches with 409, unless the change
+is already in effect, so a menu drawn from an older copy cannot let back in someone just
+removed. `seen` is required for every change except Only me without a new list, the one
+change a session may make; the page sends it then too. Every change records an event
+and wakes the sweeper. A session can choose
 Only me and nothing else. It sees who can open a page (`access`), but never the link
 or the list of people. The older `POST`/`DELETE /api/item-pages/<id>/public` routes
 and `cockpit page unpublish` still work and map onto the same choice.
@@ -134,6 +139,7 @@ only these requests, with a 404 for everything else:
 | `GET /p/<token>/sign-in` | Starts Google sign-in (with PKCE) for a page shared with people |
 | `GET /p/google/callback` | Google sends the visitor back here; Cockpit sets the visitor cookie |
 | `POST /p/sign-out` | Clears the visitor cookie; the `Origin` header must be the public host |
+| `POST /p/<token>/answers` | Saves the answers of a signed-in visitor to a page shared with people |
 
 Cockpit's own sign-in cookie and session tokens count for nothing on the public host.
 The **visitor cookie**, `__Host-p_visitor`, holds the visitor's address, an expiry 30
@@ -148,10 +154,11 @@ Leaving `public_origin` out turns sharing off, and local mode refuses it.
 
 All of this rests on the `Content-Security-Policy` response header, so check after
 installing that the reverse proxy keeps it. The policy gives the page a sandbox with
-scripts and `confirm()` and nothing else: it can't save, open a window, start a
-download, or read cookies, so it can't read the visitor cookie either. It loads
-nothing from other websites, and scripts, styles and fonts have to sit inside the
-file. Other limits:
+scripts and `confirm()` and nothing else: it can't open a window, start a download,
+or read cookies, so it can't read the visitor cookie either. It sends no request
+anywhere, except that a page shared with specific people can save its visitor's
+answers to one address (below). It loads nothing from other websites, and scripts,
+styles and fonts have to sit inside the file. Other limits:
 
 - **A page's script can still send what it knows elsewhere.** It can move the visitor's
   tab to another website with data in the address, and WebRTC (a browser's way of calling
@@ -170,6 +177,45 @@ file. Other limits:
   Sharing again revives the old link, so a leaked link needs New link, not Only me.
 - **A leaked link can slow Cockpit.** Shared pages have no rate limit, so many
   readers of a large page at once slow every other request.
+- **A shared page saving its visitor's answers.** A page shared with Specific people
+  can keep one JSON value per visitor (SPEC API-9). When it serves the page to a
+  visitor who got in, Cockpit adds a small script after the page's HTML. The script
+  gives the page `cockpit.visitor` (the address), `cockpit.saved` (what that visitor
+  last saved, or `null`) and `cockpit.save(data)`. That response alone widens the
+  policy with `connect-src <public_origin>/p/<token>/answers`, which lets the page's
+  script send requests to that one address only; pages shared with anyone and the
+  sign-in pages keep the policy as it was. The page's frame has no origin of its own
+  and sends no cookies, so the script carries a **save key**: the visitor's address,
+  an expiry 30 days out and an HMAC over the page's id, the address and the expiry,
+  with a key derived from Cockpit's cookie key under its own label. The save is a
+  `text/plain` POST of `{"key": …, "data": …}`, a request the browser sends without
+  asking first, and the answer allows any origin. Cockpit checks the key in constant
+  time, then that the link still names a page shared with people and that the page
+  still lets that address in. It runs these checks before it takes the database's
+  write lock, so a forged key never holds it, and again inside the transaction that
+  writes. It keeps the newest value for each page and address. The 64 KB limit counts
+  the JSON text as stored, with everything outside ASCII escaped, so a character
+  outside ASCII counts as 6 characters and an emoji as 12. The value nests at most 32
+  arrays and objects deep, and its numbers stay within the range of a double. Cockpit
+  refuses a malformed body, deeper nesting or a number out of range (400), a bad or
+  expired key (401), an address taken off the list (403), a page no longer shared with
+  people (404) and anything too large (413). Anyone holding a key can save as that
+  visitor until it expires or the user takes the address off the list or stops
+  sharing. There is no rate limit, so a page holds one value of at most 64 KB for
+  every address that saved while the list let it in. A visitor's answers stay when
+  their address leaves the list and through `cockpit page update`, and go with their
+  page. On Cockpit's own host, the page and its figure carry every visitor's answers
+  as `cockpit.answers`, and `GET /api/item-pages/<id>/answers` and `cockpit page
+  answers` return them, the API in ASCII-only JSON since a saved string can hold half
+  of a surrogate pair, which UTF-8 can't encode. **What visitors save is untrusted
+  data.** It goes back only, as data, to the page's own script and to the API and CLI.
+  It never becomes a step, an instruction, a notification or a reason to wake a
+  session. Cockpit escapes `<`, `>`, `&`, U+2028 and U+2029 wherever it writes answers
+  into a script, and the script reads them with `JSON.parse`, so a `__proto__` key
+  stays an ordinary key. Because the page as Cockpit serves it now carries those
+  answers, `cockpit page get` reads the stored HTML from `GET
+  /api/item-pages/<id>/html` instead, so an update never bakes one visitor's answers
+  into the page others see.
 - **Google's word is taken for some addresses.** Anyone can make a personal Google
   account with an address that isn't Gmail, such as a work address. Cockpit accepts
   that account for its address, as Google does. Someone who once made one with a work
@@ -180,7 +226,7 @@ file. Other limits:
 Tokens stay out of the table of past presses. The server's request log shows `/p/…`
 for every public-host path and drops the query string, which carries Google's sign-in
 code on the way back. The reverse proxy's public site should keep no access log, pass
-only the four requests above, pass the `Cookie` header, and strip `Authorization`,
+only the five requests above, pass the `Cookie` header, and strip `Authorization`,
 `Forwarded` and `X-Forwarded-*`. For example, with Caddy:
 
 ```
@@ -213,14 +259,14 @@ p.example.com {
 		method GET HEAD
 		path_regexp ^/p/([A-Za-z0-9_-]{43}(/sign-in)?|google/callback)$
 	}
-	@signout {
+	@post {
 		method POST
-		path /p/sign-out
+		path_regexp ^/p/(sign-out|[A-Za-z0-9_-]{43}/answers)$
 	}
 	handle @read {
 		import cockpit_public
 	}
-	handle @signout {
+	handle @post {
 		import cockpit_public
 	}
 	handle {
@@ -235,10 +281,40 @@ replaces the whole path and query string, and drops the `Referer` header, which 
 the link when a visitor presses Sign in. Caddy already hides the `Cookie` header in
 logs while `log_credentials` stays off, its default.
 
+A proxy that doesn't pass `POST /p/<token>/answers` answers a save with its own 404,
+which carries no `Access-Control-Allow-Origin` header. The browser then reports a
+network failure, so `cockpit.save` rejects with `status` 0, not 404.
+
 Every site in front of Cockpit drops `Authorization`, so the agents' local token
 works only from the machine itself. The Mac recorder therefore sends its key in
 `X-Cockpit-Mac-Key`; Cockpit reads the agent token from `Authorization` alone, so
 that header never counts as the token.
+
+### Phone widget feed (`widget.py`, SPEC API-10)
+
+The Claude app's Home Screen widgets read a website the user approves, but not one
+that needs a key. The feed is therefore a link whose token is the key:
+`<public_origin>/p/<token>`, 32 random bytes like a shared page's token, kept in the
+`kv` table under `widget_token`. `GET /p/<token>` on the public host checks it in
+constant time before looking for a shared page, so the proxy rules above pass it
+unchanged. It answers JSON with `Cache-Control: no-store` and any origin allowed:
+`checked_at`, `cockpit` (Cockpit's own address), `top_cards` (titles),
+`waiting_on_you` and `oldest_waiting_minutes` over the whole queue, and `queue`, its first four steps as
+`task` (the item's title), `ask` and `link` (`<origin>/#item/<id>`).
+
+Only the user makes the link: `POST /api/widget-link` answers `url` and `prompt`, the
+text the user pastes into the Claude app; it needs the Settings page on and
+`public_origin` set. The page's action history keeps no copy of that answer.
+`DELETE /api/widget-link`, open to the user and sessions, deletes the token; the next
+press of Copy prompt makes a new one. `GET /api/settings` says whether a link exists in
+`widget`.
+
+**Anyone who holds the link reads the feed.** No sign-in stands in front of it, so
+whoever has the link sees the titles of the cards above the queue, the first four
+steps' task titles and asks, and the links into Cockpit (opening those still needs a
+sign-in). Treat the link like a password; it also passes through the Claude app that
+builds the widget. Turn it off in Settings, or with `DELETE /api/widget-link`, when a
+phone is lost or the link went somewhere it shouldn't.
 
 ## 3. Data model
 
@@ -310,7 +386,10 @@ write guarded by the page's `revision` and `created_at` so an edit made meanwhil
 copies are pruned, `page_blobs.remove_unused` removes the files neither the database nor a kept backup uses,
 and temporary files, once they are older than an hour. A write sets the time of each file it reuses to now,
 so a write in progress keeps its files; it also holds the write lock, so a write that reuses a file either
-records it first or writes the file again in `keep`. `python -m cockpit.page_blobs put-back` puts every image
+records it first or writes the file again in `keep`. A reused file the clean-up removed after reading its age
+and before the refresh, `prepared` writes again when its read-back finds it missing. Before removing anything,
+the clean-up fsyncs `cockpit.db-wal` and the database's folder while it holds the write lock, so a power cut
+cannot undo a commit that dropped a page's last use of a file it removes. `python -m cockpit.page_blobs put-back` puts every image
 back into its row, for a build from before this change.
 
 Before serving, a start runs VACUUM when free pages are over 40% of the database file and over 200 MB
@@ -335,7 +414,8 @@ Keep backups private: a board can contain conversations, links and shared report
 A backup also holds the secret links of pages that were shared when it was taken, and
 restoring it makes those links work again. After restoring one, end them all with
 `UPDATE item_pages SET public_token = NULL, access = 'me'`, then share again whatever
-should be. Each then gets a new link.
+should be. Each then gets a new link. The phone widget's link comes back the same way; end it with
+`DELETE FROM kv WHERE key = 'widget_token'` and copy the prompt again if the widget should stay.
 
 ## 4. Server loops
 
@@ -401,8 +481,10 @@ The next-run time that `cockpit schedule list` shows skips slots the same way, s
 Set `provider` and `model` in the `cockpit schedule put` JSON to choose the
 provider and model for that schedule's future sessions. Omit the fields when
 creating a schedule to use the defaults. On updates, omitted fields keep their
-settings and `null` restores the default. The selected provider receives the
-schedule prompt and the evidence the session reads.
+settings and `null` restores the default. Resetting only `provider` keeps the
+saved model, which must also suit the default provider; reset or replace `model`
+in the same put when it does not. The selected provider receives the schedule
+prompt and the evidence the session reads.
 
 ## 5. Sessions, messages and delivery
 
@@ -432,7 +514,7 @@ its newline-delimited JSON protocol, correlates requests and receives notificati
 on a reader thread. It uses the CLI's existing sign-in and managed restrictions,
 and explicitly starts and resumes threads with `workspace-write` and `on-request`
 approvals. New Claude sessions use Opus 5.5 at high effort; new Codex sessions use
-Sol at high effort. `config.MAIN_MODEL` and `config.SESSION_OPTIONS` define these
+GPT-6.3 Astra at high effort. `config.MAIN_MODEL` and `config.SESSION_OPTIONS` define these
 defaults; `delivery.py` passes the selected model and effort explicitly. The
 new-session menu can override them, and saved Codex threads retain those choices.
 
@@ -684,16 +766,181 @@ dirty deployment checkout refuses spec edits and names the affected files.
 
 ```bash
 uv sync --extra test
+.venv/bin/python -m pytest -q -p no:warnings tests/test_spec.py
+.venv/bin/python -m pytest -q -p no:warnings --affected
 .venv/bin/python -m pytest -q -p no:warnings
 uvx ruff@0.17.3 check src tests
 uvx ty@0.0.89 check
 ```
 
+The three pytest lines go from narrow to wide: one test file while working on
+it, the test files a change can affect before pushing it, and every test file.
+Once the scheduled full run is set up (see "The scheduled full run" below),
+every test file runs once a day, so the third line is for a change to the test
+setup itself.
 The Python fixtures create temporary databases, repositories, provider settings
 and fake agent processes. `tests/test_spec.py` checks Markdown block parsing and
 spec editing. Provider tests use fake protocol requests rather than live model
 calls. See [browser test instructions](../tests/browser/README.md) for separate
 browser checks and their environment requirements.
+
+### Worker processes
+
+pytest-xdist shares a run among worker processes. `pyproject.toml` passes
+`-n auto` to every run, and `tests/conftest.py` decides how many workers that
+starts: one for each 30 tests in the files the run covers, at most one per
+processor. It estimates the tests by counting the `def test_` lines in those
+files, so a parametrized test counts once. A run of fewer than 60 tests stays
+in one process, because each worker starts Python and imports the app before
+its first test. A run with `-s`
+stays in one process too, because workers swallow what a test prints. So does a
+run with `-k`, which picks a few tests out of the files it covers. A number on
+the command line, such as `-n 0` or `-n 4`, replaces the count.
+
+Each test builds its own app. The app builds a route when a test first requests
+it, because building all of its routes, over two hundred, was most of a test's
+setup. A server builds every route when it starts, so one test for each kind
+of app a server starts builds them all, and a route FastAPI cannot build fails
+it: the base app (`tests/test_api.py`), the app with local sign-in
+(`tests/test_local.py`) and the app with the hub (`tests/test_hub_setup.py`).
+A part that adds its routes only when something
+is set up, such as a folder it reads, needs such a test of its own with that in
+place.
+
+Each test gets a temporary folder of its own from pytest. After a test that
+passed, `tests/conftest.py` deletes the files in that folder and keeps the empty
+folder. The files of a whole run are large, and on a machine whose `/tmp` is
+on a slow disk, keeping them slows the run down. The empty folder
+stays so that pytest gives every test a path no earlier test had. A background
+thread that outlives its test and opens the database again by its path then
+finds its own old folder, never a later test's database. A failed test's files
+stay under `/tmp/pytest-of-<user>/` for the next three runs. Tests keep their
+folders under `/tmp`: Cockpit treats `/tmp` as the system's temporary folder,
+and some tests rely on their folder being inside it.
+
+### The tests a change can affect
+
+`pytest --affected` leaves out each test file that the changes in the checkout
+cannot affect. The test files it keeps are called the pick below. The run ends
+with the pick and the reason for each test file in it, for up to 15 test
+files. `.venv/bin/python -m tests.affected` prints the whole pick with its
+reasons and runs nothing. A test file named on the command line runs whether
+or not it is in the pick.
+
+A run whose pick is empty exits 0 with `no tests ran`, because nothing to run
+is then the answer. So does a run that names a folder holding none of the
+picked test files. A filter (`-k` or `-m`) that leaves no test of the picked
+test files, or of a test file the command names, exits 5, as it does without
+`--affected`.
+
+The pick rests on the test map: for each test file, the functions it ran, the
+files it read and the folders it listed, at one commit. `tests/record.py`
+records the map. It checks the commit out into a folder of its own and runs
+each test file alone, with a recorder (`tests/tracer/sitecustomize.py`) loaded
+into pytest and into each Python process the tests start. The map is the file
+`cockpit-test-map.json` in the main repository's git folder, so every worktree
+reads the same one and it is never committed. `tests/affected.py` compares the
+checkout with the map's commit, uncommitted and untracked files included.
+
+| What differs from the map's commit | Test files that run |
+| --- | --- |
+| A test file | That test file |
+| The code of a function | The test files that ran the function |
+| Code outside functions that only sets names: an import, a class, or an assignment that calls nothing but builders (below) | The test files that ran a function, or loaded a file, that mentions one of those names |
+| Any other code outside functions | Every test file that loaded the file |
+| A function that is new in a `conftest.py` | Every test file that loaded that `conftest.py`, because pytest finds fixtures and hooks by their names |
+| Changed code in a Python file that no test file picked by the rows above loads | The quickest test file that loads the file (the one with the shortest recorded run time), so that code no test ran is at least imported |
+| A comment or blank line | None |
+| A file that is not Python | The test files that read it |
+| A file that appeared or went | Also the test files that listed its folder |
+| A new `conftest.py` | Every test file below its folder |
+| `pyproject.toml` or `uv.lock` | Every test file |
+
+A test file without an entry in the map always runs. That covers a new test
+file and one that failed when the map was recorded. Without a map, or with a
+map for a commit the repository lacks, every test file runs and the summary
+says why. A checkout that is behind the map's commit differs from it in the
+commits it lacks too, so the summary says how many those are; merging the
+map's commit into the checkout narrows the pick.
+
+Python files are compared on their syntax trees, function by function. Names
+are followed only for a change that sets names, and only as far as the code
+spells them. When `LIMIT = 5` becomes `LIMIT = 6`, the test files that ran a
+function mentioning `LIMIT` run. An assignment that calls something is
+followed by its names only when every call in it is a builder: a call that
+only makes the value it returns, such as `frozenset`, `re.compile` or `Path`
+(`BUILDERS` in `tests/affected.py` lists them). Any other call can change more
+than the names the assignment sets, as `seen = REGISTRY.setdefault(key, [])`
+changes `REGISTRY`. Such an assignment counts as other code outside functions,
+when it changes and when it uses a changed name: every test file that loaded
+the file runs. A class is followed by its name because code
+reaches a class and its instances through code that names the class. A file
+that takes a changed name with `from … import` holds the name itself. When no
+picked test file loads that file together with the changed one, the quickest
+test file that loads both runs too.
+
+**What the pick can miss.** It reads a recording and the names in the code, so
+it misses a dependency that shows in neither:
+
+- A base class that keeps its subclasses, through `__init_subclass__`,
+  `__subclasses__()` or an inherited metaclass. The repository has none.
+- An import that matters for what it loads rather than for the name it sets,
+  such as the one `import a.b` that makes `a.b` available to other files.
+- A name reached without being spelled: `getattr` with a computed name,
+  `hasattr` or `getattr` with a default on a name that is new, another file's
+  star import (the repository has none), a name set on a module from outside
+  it, and an instance made without naming its class.
+- A new name that hides another: a new function with the name of an import
+  in the same file, or a new name in a package's `__init__.py` with the name
+  of one of its submodules.
+- A changed default value or annotation in a function's header. It counts as
+  the function's code, so only the test files that ran the function run.
+- A function that goes while another file still imports it, when no test ran
+  the function and the one quickest test file does not load the importing
+  file. Here nearly every test file loads the whole app, so the import is
+  loaded anyway.
+- A function defined inside another one that sets a name declared `global`.
+- A call in a class body that changes something other than the class, such as
+  one that adds the class to a registry. A class counts as code that sets only
+  its own name. The calls in class bodies here declare fields and validators.
+- A builder that is not what its name says. The builders are read by name, so
+  a file that defines a `Path` or a `frozenset` of its own is read as using
+  the builder.
+- What a test skipped by the recording would have used. The map holds what
+  each test file used when it was recorded. The browser checks, for one, are
+  skipped on a machine without Playwright set up, so a change to one of their
+  scripts does not pick `tests/test_browser_checks.py` there.
+- A check that a file exists, which the recorder does not see. It sees a file
+  opened and a folder listed. A new `conftest.py` is the one case handled.
+- A file read by a process the recorder is not in: a program that is not
+  Python, or Python started with `-I`, `-E` or from another installation.
+  Files opened relative to a folder handle (`dir_fd`) are not recorded either.
+
+In the other direction the pick errs wide: an attribute counts as a use of
+every changed name it shares its spelling with.
+
+**The scheduled full run.** Schedule `tests/record.py` on the machine that
+holds the main checkout, with cron or a similar tool, so nobody records the map
+by hand. It records what has landed on the branch that changes merge into, so
+it catches what a pick missed once the change is merged. `BRANCH` below is that
+branch's name:
+
+```bash
+.venv/bin/python -m tests.record --commit BRANCH --workers 4
+.venv/bin/python -m tests.record --commit BRANCH --workers 4 --all
+```
+
+The first line brings the map to the branch's newest commit by running only
+the test files that the changes since the map's commit can affect, so it can
+run every few minutes; a map that is already at the newest commit takes under
+a second. The second line records every test file again, which is a full run
+of the suite at that commit, to run once a day. The recording runs a
+failed test file once more, and a test file that collects no tests counts as
+failed. Both lines exit non-zero when a test file fails both times, so the
+scheduler can report that failure. Such a test file gets no entry in the map,
+so every `--affected` run includes it and the next recording runs it again. A
+test file that passes the second time keeps its entry: the recording prints
+that first failure and does not exit non-zero for it.
 
 ## 13. Deployment
 
@@ -722,7 +969,8 @@ For remote access:
 5. For Claude permission cards, install the two hooks shown in the README.
 6. For public pages, give them a host of their own and set `public_origin`. Point its
    site at the same `127.0.0.1:8790` with the proxy setup under "Public pages" in
-   section 2: it passes the four public requests and the `Cookie` header, which a
+   section 2: it passes the five public requests, a visitor's saved answers
+   (`POST /p/<token>/answers`) among them, and the `Cookie` header, which a
    visitor's sign-in needs, and strips the headers above. Keep no access log for it,
    and keep the link out of the proxy's error log, which records a request that fails
    while Cockpit restarts.

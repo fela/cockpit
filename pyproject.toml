@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8", "httpx>=0.27"]
+test = ["pytest>=8", "pytest-xdist>=3.8", "httpx>=0.27"]
 
 [project.scripts]
 cockpit = "cockpit.cli:main"
@@ -39,6 +39,8 @@ testpaths = ["tests"]
 # Tests import this checkout's code, also from a worktree that shares the main checkout's .venv (whose editable
 # install points at the main checkout).
 pythonpath = ["src"]
+# pytest-xdist shares a run among worker processes. tests/conftest.py sets how many: none for a small run.
+addopts = "-n auto"
 
 [tool.ruff]
 line-length = 120

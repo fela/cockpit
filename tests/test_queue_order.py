@@ -1,6 +1,6 @@
 """SPEC RANK-18 : the sweeper's score alone places steps in the user's queue. Priority, finish
-steps, answers and an agent's return give a step no place of their own; the user's take, snooze and a timer that ran
-in the place still hold."""
+steps, answers and an agent's return give a step no place of their own; the user's take, a snooze while it sleeps and a timer
+that ran in the place still hold."""
 
 from __future__ import annotations
 

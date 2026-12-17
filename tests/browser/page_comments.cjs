@@ -120,7 +120,7 @@ async function main() {
       await page.locator(".pc-draft textarea").fill("Say which month it compares with");
       // The page's own script proposes a part and presses Escape while the user writes: the comment stays.
       await frame.evaluate(() => {
-        parent.postMessage({ cockpitPage: { type: "part", anchor: { kind: "part", path: "h1", text: "Exports report" }, box: { top: 0, bottom: 9, left: 0, right: 9 } } }, "*");
+        parent.postMessage({ cockpitPage: { type: "part", anchor: { kind: "part", path: "h1", text: "Exports report", headings: [] }, box: { top: 0, bottom: 9, left: 0, right: 9 } } }, "*");
         parent.postMessage({ cockpitPage: { type: "key", key: "Escape" } }, "*");
       });
       await sleep(300);

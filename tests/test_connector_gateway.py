@@ -9,6 +9,7 @@ import os
 import sqlite3
 import stat
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -1041,8 +1042,26 @@ def test_existing_client_migration_keeps_hash_and_read_access_across_concurrent_
         conn.execute("CREATE TABLE clients (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, "
                      "created REAL NOT NULL, revoked REAL)")
         conn.execute("INSERT INTO clients VALUES ('legacy', 'Existing client', ?, 1, NULL)", (hashed,))
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        stores = list(pool.map(lambda _: Store(folder), range(4)))
+    stores: list[Store] = []
+    errors: list[BaseException] = []
+
+    def start() -> None:
+        try:
+            stores.append(Store(folder))
+        except BaseException as error:
+            errors.append(error)
+
+    # Daemon threads with a time limit, so a deadlock fails the test instead of hanging the run.
+    threads = [threading.Thread(target=start, daemon=True) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + 60
+    for thread in threads:
+        thread.join(timeout=max(0, deadline - time.monotonic()))
+    assert not any(thread.is_alive() for thread in threads)
+    if errors:
+        raise errors[0]
+    assert len(stores) == 4
     for store in stores:
         assert store.authenticate("Bearer " + token) == "legacy"
         assert store.access("legacy") == "read"
@@ -1803,3 +1822,20 @@ def test_current_slack_profile_and_emoji_reads_are_available_without_write_autho
     result = call(gateway, "slack__" + tool).json()["result"]
     assert not result["isError"]
     assert upstream.calls == [{"name": tool, "arguments": {"id": "A-12"}}]
+
+
+@pytest.mark.parametrize("uri", [
+    "http://localhost:8766/callback", "http://127.0.0.1:8766/callback", "http://[::1]:8766/callback",
+])
+def test_a_loopback_callback_is_a_redirect_uri(uri: str) -> None:
+    assert gateway_oauth.redirect_uri(uri) == uri
+
+
+@pytest.mark.parametrize("uri", [
+    "https://localhost:8766/callback", "http://example.test:8766/callback", "http://localhost/callback",
+    "http://localhost:8766/other", "http://localhost:8766/callback?next=x", "http://localhost:8766/callback#x",
+    "http://user@localhost:8766/callback", "http://localhost.example.test:8766/callback",
+])
+def test_a_redirect_uri_that_could_send_the_code_off_this_machine_or_astray_is_refused(uri: str) -> None:
+    with pytest.raises(GatewayError, match="http://localhost:PORT/callback"):
+        gateway_oauth.redirect_uri(uri)
