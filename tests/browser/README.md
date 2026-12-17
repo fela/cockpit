@@ -1280,7 +1280,7 @@ node tests/browser/cards.cjs
 
 ## Quick reply edit button
 
-`answer_draft.cjs` checks the "+" edit button attached to each quick-reply answer on a step card against `serve_preview.py` (SPEC NEXT-69) at 320 px, 390 px, 641 px, 1001 px and 1280 px in light and dark themes, plus Vim mode. It verifies that ordinary and closing quick replies render `.answer-split` with `.answer-draft` while `Task done` and move/action answers stay plain; that `1`–`9` shortcuts skip `+`; that clicking `+` inserts, appends, focuses at the end without sending, and reveals `Task done + send` on closing replies; that clicking the main closing and ordinary buttons still sends or closes directly with Undo restoring the card; and that every action control stays within the card without overlap or horizontal overflow.
+`answer_draft.cjs` checks the "+" edit button attached to each quick-reply answer on a step card against `serve_preview.py` (SPEC NEXT-71) at 320 px, 390 px, 641 px, 1001 px and 1280 px in light and dark themes, plus Vim mode. It verifies that ordinary and closing quick replies render `.answer-split` with `.answer-draft` while `Task done` and move/action answers stay plain; that `1`–`9` shortcuts skip `+`; that clicking `+` inserts, appends, focuses at the end without sending, and reveals `Task done + send` on closing replies; that clicking the main closing and ordinary buttons still sends or closes directly with Undo restoring the card; that the closing answer keeps the task open while the reply box holds edited words (CONTROL-31); and that every action control stays within the card without overlap or horizontal overflow.
 
 ```
 node tests/browser/answer_draft.cjs

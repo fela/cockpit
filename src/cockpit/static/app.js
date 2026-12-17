@@ -5771,6 +5771,19 @@ function taskDone(step, replyKey, pressed) {
   return finishItem(step, "complete", null, note, takeStaged(replyKey), "", { key: replyKey, text: note }, pressed);
 }
 
+// A closing answer completes the task with its own words (CONTROL-31), unless words wait in the step's reply box,
+// such as an answer put there with its "+" and edited (NEXT-71): the closed card would take them with it unsent, so
+// the press says to send them first, with Task done + send where the card shows it.
+function pressClosingAnswer(step, text, pressed) {
+  if ((ui.drafts.get(`msg:step:${step.id}`) || "").trim()) {
+    const taskDoneShows = Boolean(pressed.closest(".answers").querySelector(".task-done"));
+    toast(!step.target ? "Not done: clear the box first"
+      : taskDoneShows ? "Not done: use Task done + send, or clear the box" : "Not done: send your message first, or clear the box", true);
+    return Promise.resolve(false);
+  }
+  return finishItem(step, "complete", text, "", [], "", null, pressed);
+}
+
 // The step's first closing answer that Cockpit did not write as an action, or undefined. On the item's last step it
 // stands in for Task done while the reply box is empty (CONTROL-31).
 function closingAnswer(step) {
@@ -5783,7 +5796,7 @@ function taskDoneWords(replyKey, hasSession) {
   return hasSession && (ui.drafts.get(replyKey) || "").trim() ? "Task done + send" : "Task done";
 }
 
-// Puts a quick reply's text into the step's reply box so the user can add to or edit it before sending (NEXT-69).
+// Puts a quick reply's text into the step's reply box so the user can add to or edit it before sending (NEXT-71).
 function addAnswerToReply(step, text) {
   const key = `msg:step:${step.id}`;
   const before = (ui.drafts.get(key) || "").trimEnd();
@@ -5803,7 +5816,7 @@ function addAnswerToReply(step, text) {
 // answer (CONTROL-15) wears the completion colour and its mark: it sends the reply and completes the task, as Task
 // done does. An answer Cockpit wrote with an `action` (a move step's, SESSION-18) does that action on the page itself
 // and goes to no session. Each reply answer carries an attached "+" button that copies its words into the reply box
-// to edit (NEXT-69); action answers leave it off. A closing answer works on a step with no session too: it completes
+// to edit (NEXT-71); action answers leave it off. A closing answer works on a step with no session too: it completes
 // the task, and there is nobody to tell. Any other answer on a step with no session starts a new session with the
 // step and the answer, as Send does, and carries the session bot to say so. `taskDone`: the Task done key, last
 // among the answers, or null.
@@ -5818,7 +5831,7 @@ function answerButtons(step, target, taskDone) {
           ? answerAction(step, action)
           : closes
             // The whole split key goes down with the close, its "+" with it.
-            ? finishItem(step, "complete", text, "", [], "", null, event.currentTarget.closest(".answer-split") || event.currentTarget)
+            ? pressClosingAnswer(step, text, event.currentTarget.closest(".answer-split") || event.currentTarget)
             : handOffStep(step, text, step.target ? { session_id: step.target.session_id } : newSessionWhere(step), [], target,
               flightStart(step, event.currentTarget), null, null)),
       }, closes && icon("done"), !action && !closes && !step.target && sessionBot(), h("span", { class: "answer-words", text }));

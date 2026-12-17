@@ -1,12 +1,13 @@
 // Each quick-reply answer carries an attached "+" button that puts its text into the step's reply box to edit
-// before sending (SPEC NEXT-69). Checks at desktop light, desktop dark, phone dark and narrow widths, against
+// before sending (SPEC NEXT-71). Checks at desktop light, desktop dark, phone dark and narrow widths, against
 // serve_preview.py:
 // - ordinary and closing quick replies get an attached "+" (.answer-draft inside .answer-split); Task done and
 //   move/action answers (action: "move" / "dismiss") do not;
 // - number shortcuts (data-choice 1-9, when enabled) stay on the main answer and Done keys only, never on "+";
 // - clicking "+" fills and focuses the reply box with the caret at the end without sending, lets the user edit,
 //   appends after an existing draft with a blank line, and reveals "Task done + send" on a closing answer;
-// - clicking the main closing answer button closes the task and Undo restores it;
+// - clicking the main closing answer button closes the task and Undo restores it; with words in the reply box (put
+//   there with "+" and edited) it keeps the task open and leaves the words in place (CONTROL-31);
 // - clicking the main quick reply button still sends immediately as a one-click answer;
 // - with Vim editing enabled, clicking "+" inserts into the CodeMirror editor at the end and focuses it;
 // - every control in .actions fits inside the card without overlap or horizontal overflow across widths, and no page
@@ -22,7 +23,6 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder, fullState } = require("./work.cjs");
 
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -30,7 +30,7 @@ const PYTHON = path.join(ROOT, ".venv", "bin", "python");
 const SESSION_B = "22222222-2222-4222-8222-222222222222";
 const TOKEN = { authorization: `Bearer ${"t".repeat(40)}`, "x-cockpit-as": "answer-draft-test" };
 
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -142,9 +142,10 @@ async function main() {
       check(`${at}: every action control stays inside the card`, ...await inside(card));
       await page.screenshot({ path: path.join(work, "answer-draft-desktop-dark.png") });
 
+      // The page starts the step's timer on the user's input (startOpened); that start is not an answer being sent.
       const sends = [];
       page.on("request", (req) => {
-        if (req.method() === "POST" && /\/api\/(steps|items)\//.test(req.url()) && !req.url().endsWith("/hold")) {
+        if (req.method() === "POST" && /\/api\/(steps|items)\//.test(req.url()) && !/\/(hold|timer\/start)$/.test(req.url())) {
           sends.push({ url: req.url(), data: req.postDataJSON() });
         }
       });
@@ -271,7 +272,7 @@ async function main() {
 
       const closes = [];
       page.on("request", (req) => {
-        if (req.method() === "POST" && req.url().includes("/complete")) closes.push(req.url());
+        if (req.method() === "POST" && req.url().endsWith(`/api/items/${stepC.itemId}/finish`)) closes.push(req.url());
       });
 
       await card.locator(".answers .answer-split.closes .answer-draft").click();
@@ -293,6 +294,15 @@ async function main() {
         JSON.stringify({ closes, after }));
 
       await page.keyboard.type(" — all green");
+      await card.locator(".answers .answer-split.closes .button.answer").click();
+      await sleep(500);
+      const kept = await card.evaluate((el, id) => el.isConnected
+        && el.querySelector(`textarea[data-key="msg:step:${id}"]`)?.value, stepC.stepId);
+      const notice = await page.locator("#toast").textContent();
+      check(`${at}: the closing answer keeps the task open while the box holds edited words`,
+        closes.length === 0 && kept === "I've tested it; close — all green" && /Task done \+ send/.test(notice),
+        JSON.stringify({ closes, kept, notice }));
+
       const handed = page.waitForRequest((req) => req.method() === "POST" && req.url().endsWith(`/api/steps/${stepC.stepId}/hand-off`));
       await card.locator(".composer .button.send").click();
       const handoffReq = await handed;

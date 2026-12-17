@@ -1536,7 +1536,7 @@ p.step-run-text { font-family: inherit; font-size: inherit; }
 .step-keys { display: flex; align-items: center; gap: 4px; flex: none; margin-right: auto; }
 .answers .button { min-width: 0; max-width: 100%; height: auto; min-height: var(--bar-key); padding: 8px 12px; white-space: normal; text-align: left; line-height: 20px; border-radius: var(--radius-sm); }
 .answer-words { min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
-/* Each quick reply carries an attached "+" button that puts its text into the reply box to edit (NEXT-69).
+/* Each quick reply carries an attached "+" button that puts its text into the reply box to edit (NEXT-71).
    The pair shares one outer frame and radius, with a hairline between the reply and the "+". */
 .answer-split {
   display: inline-flex;
