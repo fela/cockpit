@@ -5771,6 +5771,22 @@ function taskDone(step, replyKey, pressed) {
   return finishItem(step, "complete", null, note, takeStaged(replyKey), "", { key: replyKey, text: note }, pressed);
 }
 
+// A closing answer completes the task with its own words (CONTROL-31), unless words wait in the step's reply box,
+// such as an answer put there with its "+" and edited (NEXT-71): the closed card would take them with it unsent, so
+// the press says to send them first, with Task done + send where the card shows it. Files staged without words keep
+// the task open as Task done does.
+function pressClosingAnswer(step, text, pressed) {
+  const reply = `msg:step:${step.id}`;
+  if (!(ui.drafts.get(reply) || "").trim() && stagedFiles(reply).length) return taskDone(step, reply, pressed);
+  if ((ui.drafts.get(reply) || "").trim()) {
+    const taskDoneShows = Boolean(pressed.closest(".answers").querySelector(".task-done"));
+    toast(!step.target ? "Not done: clear the box first"
+      : taskDoneShows ? "Not done: use Task done + send, or clear the box" : "Not done: send your message first, or clear the box", true);
+    return Promise.resolve(false);
+  }
+  return finishItem(step, "complete", text, "", [], "", null, pressed);
+}
+
 // The step's first closing answer that Cockpit did not write as an action, or undefined. On the item's last step it
 // stands in for Task done while the reply box is empty (CONTROL-31).
 function closingAnswer(step) {
@@ -5783,27 +5799,56 @@ function taskDoneWords(replyKey, hasSession) {
   return hasSession && (ui.drafts.get(replyKey) || "").trim() ? "Task done + send" : "Task done";
 }
 
+// Puts a quick reply's text into the step's reply box so the user can add to or edit it before sending (NEXT-71).
+function addAnswerToReply(step, text) {
+  const key = `msg:step:${step.id}`;
+  const before = (ui.drafts.get(key) || "").trimEnd();
+  ui.drafts.set(key, before ? `${before}\n\n${text}` : text);
+  saveDrafts();
+  render(false);
+  const area = shownFields(`textarea[data-key="${CSS.escape(key)}"]`)[0];
+  if (!area) return;
+  area.closest(".composer")?.scrollIntoView({ block: "nearest" });
+  focusDraft(area);
+  if (window.CockpitEditor) window.CockpitEditor.end(area);
+  else area.setSelectionRange(area.value.length, area.value.length);
+}
+
 // One-click answers (NEXT-21): each hands the step to its session with that reply. An answer shows its whole words,
 // over two lines at most, with no hover: the card moving away and the notice with Undo show what it did. A closing
 // answer (CONTROL-15) wears the completion colour and its mark: it sends the reply and completes the task, as Task
 // done does. An answer Cockpit wrote with an `action` (a move step's, SESSION-18) does that action on the page itself
-// and goes to no session. A closing answer works on a step with no session too: it completes the task, and there is
-// nobody to tell. Any other answer on a step with no session starts a new session with the step and the answer, as
-// Send does, and carries the session bot to say so. `taskDone`: the Task done key, last among the answers, or null.
+// and goes to no session. Each reply answer carries an attached "+" button that copies its words into the reply box
+// to edit (NEXT-71); action answers leave it off. A closing answer works on a step with no session too: it completes
+// the task, and there is nobody to tell. Any other answer on a step with no session starts a new session with the
+// step and the answer, as Send does, and carries the session bot to say so. `taskDone`: the Task done key, last
+// among the answers, or null.
 function answerButtons(step, target, taskDone) {
   return h("div", { class: "answers", role: "group", "aria-label": "Answers" },
-    step.answers.map(({ text, closes, action }) => h("button", {
-      class: `button answer${closes ? " closes" : ""}`, type: "button",
-      "aria-label": closes ? `${text} (completes the task)` : action || step.target ? text : `${text} (starts a new session)`,
-      title: action || closes || step.target ? null : `${text}\nStarts a new session`,
-      onclick: (event) => (action
-        ? answerAction(step, action)
-        : closes
-          ? finishItem(step, "complete", text, "", [], "", null, event.currentTarget)
-          : handOffStep(step, text, step.target ? { session_id: step.target.session_id } : newSessionWhere(step), [], target,
-            flightStart(step, event.currentTarget), null, null)),
-    }, closes && icon("done"), !action && !closes && !step.target && sessionBot(), h("span", { class: "answer-words", text }))),
-  taskDone || null);
+    step.answers.map(({ text, closes, action }) => {
+      const button = h("button", {
+        class: `button answer${closes ? " closes" : ""}`, type: "button",
+        "aria-label": closes ? `${text} (completes the task)` : action || step.target ? text : `${text} (starts a new session)`,
+        title: action || closes || step.target ? null : `${text}\nStarts a new session`,
+        onclick: (event) => (action
+          ? answerAction(step, action)
+          : closes
+            // The whole split key goes down with the close, its "+" with it.
+            ? pressClosingAnswer(step, text, event.currentTarget.closest(".answer-split") || event.currentTarget)
+            : handOffStep(step, text, step.target ? { session_id: step.target.session_id } : newSessionWhere(step), [], target,
+              flightStart(step, event.currentTarget), null, null)),
+      }, closes && icon("done"), !action && !closes && !step.target && sessionBot(), h("span", { class: "answer-words", text }));
+      if (action) return button;
+      return h("span", { class: `answer-split${closes ? " closes" : ""}` },
+        button,
+        h("button", {
+          class: "answer-draft", type: "button", "data-use": "answer-draft",
+          "aria-label": `Add "${text}" to reply to edit`,
+          title: "Add to reply to edit",
+          onclick: () => addAnswerToReply(step, text),
+        }, icon("plus")));
+    }),
+    taskDone || null);
 }
 
 // A move Cockpit recommends (SESSION-18): the session stays where it is until the user answers "Yes, move it",
@@ -13931,7 +13976,7 @@ function nextStepAction(key) {
   }
   // With Task done hidden beside a closing answer (CONTROL-31), E presses that answer.
   const closer = finishing && !(ui.drafts.get(reply) || "").trim() && closingAnswer(step);
-  if (closer) finishItem(step, "complete", closer.text, "", [], "", null, document.querySelector(`[data-step="${step.id}"] .answers .button.closes:not(.task-done)`));
+  if (closer) pressClosingAnswer(step, closer.text, document.querySelector(`[data-step="${step.id}"] .answers :is(.answer-split, .button).closes:not(.task-done)`));
   else if (finishing) taskDone(step, reply, document.querySelector(`[data-step="${step.id}"] .task-done`));
   else if (key === "e") act(step, "done");
   else if (key === "x") act(step, "dismiss");

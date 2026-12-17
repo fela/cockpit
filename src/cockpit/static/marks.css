@@ -77,7 +77,7 @@ a:is(.src-github, .src-linear)::before {
 .next-card.left > .step-context > :not(.context-marks, .context-tags), .next-card.left > .step-context > :is(.context-marks, .context-tags) > * { opacity: .55; }
 /* Keys and chips sized by their words round their width up to a whole pixel. At no weight, so a key
    with a set width (an icon-only key) keeps it. */
-:where(:is(.actions, .step-keys, .answers) > .button, :is(.actions, .step-keys) > details > summary.button, .context-marks > .reorder, .chips > .chip, .context-tags > .chip, .row-line2 .chip, .row-side .chip) {
+:where(:is(.actions, .step-keys, .answers) > .button, .answers > .answer-split, :is(.actions, .step-keys) > details > summary.button, .context-marks > .reorder, .chips > .chip, .context-tags > .chip, .row-line2 .chip, .row-side .chip) {
   width: calc-size(fit-content, round(up, size, 1px));
 }
 :is(.actions, .step-keys) > .button:not(.icon-only), .context-marks > .reorder { justify-content: flex-start; }
