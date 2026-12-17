@@ -1,7 +1,9 @@
-// One-press choices (SPEC UI-97): the keys on Next up's card carry 1 to 9 and the digit presses its key. On a Gemini
-// permission card, Allow once and Deny show 1 and 2 as keycaps, and 2 sends Deny. On a step's card every answer and
-// Done is numbered in order, a digit typed in the reply goes into the reply, and a digit pressed while the reply holds
-// words presses nothing. A touch screen shows no keycaps. Serves this checkout with serve_preview.py and adds the
+// One-press choices (SPEC UI-97): with Number keys on in the logo menu, the keys on Next up's card carry 1 to 9 and the
+// digit presses its key. Off by default: no key carries a digit and a digit presses nothing, until the switch turns it
+// on. On a Gemini permission card, Allow once and Deny show 1 and 2 as keycaps, and 2 sends Deny. On a step's card every
+// answer and Done is numbered in order, a digit whose key is below the screen's foot presses nothing, a digit typed in
+// the reply goes into the reply, and a digit pressed while the reply holds words presses nothing. A touch screen shows
+// no keycaps. Serves this checkout with serve_preview.py and adds the
 // Gemini request to each /api/state and /api/listed answer, so no agent runs; the answer is caught before the server.
 // Prints one line per check, saves number-keys-<case>.png in the work folder, and exits 1 when one failed.
 // Usage, from the checkout: node tests/browser/number_keys.cjs
@@ -13,11 +15,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder, fullState } = require("./work.cjs");
 
-const PLAYWRIGHT = process.env.PLAYWRIGHT_MODULE || "playwright";
 const CHROMIUM = process.env.BROWSER_EXECUTABLE || undefined;
 const ROOT = path.resolve(__dirname, "..", "..");
 const PYTHON = path.join(ROOT, ".venv", "bin", "python");
-const { chromium } = require(PLAYWRIGHT);
+const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const ID = "gemini1";
@@ -42,10 +43,11 @@ const numbered = (page) => page.evaluate(() => [...document.querySelectorAll("#n
   .map((key) => ({ digit: key.dataset.choice, words: key.textContent.trim() || key.getAttribute("aria-label"),
     cap: getComputedStyle(key, "::before").content })));
 
-async function open(browser, info, { gemini, scheme = "light", touch = false }) {
+async function open(browser, info, { gemini, numbers = true, scheme = "light", touch = false }) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, colorScheme: scheme,
     ...(touch ? { hasTouch: true, isMobile: true } : {}) });
   await context.setExtraHTTPHeaders({ cookie: `${info.name}=${info.value}` });
+  if (numbers) await context.addInitScript(() => localStorage.setItem("cockpit.number-keys", "true"));
   // Without the Gemini request, each queued step offers two answers, so the step's card has several keys.
   await context.route("**/api/state", async (route) => {
     const full = await fullState(route).catch(() => null);
@@ -78,6 +80,33 @@ async function main() {
     browser = await chromium.launch({ executablePath: CHROMIUM });
     const info = await harnessUp(work, server);
 
+    {
+      const at = "off by default";
+      const { context, page, errors } = await open(browser, info, { gemini: false, numbers: false });
+      const posts = [];
+      page.on("request", (each) => { if (each.method() === "POST" && /\/api\/(steps|items)\//.test(each.url()) && !/\/(hold|timer\/start)$/.test(each.url())) posts.push(each.url()); });
+      await page.waitForSelector("#next [data-step] .answers .button", { timeout: 60e3 });
+      await sleep(400);
+      check((await numbered(page)).length === 0, `${at}: no key carries a digit`);
+      await page.locator("#next .ask, #next h1").first().click();
+      await page.keyboard.press("1");
+      await sleep(500);
+      check(posts.length === 0, `${at}: 1 presses nothing ${JSON.stringify(posts)}`);
+      await page.locator(".brand-menu > summary").click();
+      const toggle = page.getByRole("switch", { name: "Number keys", exact: true });
+      check(await toggle.getAttribute("aria-checked") === "false", `${at}: the logo menu's Number keys switch is off`);
+      await page.screenshot({ path: path.join(work, "number-keys-menu-off.png") });
+      await toggle.click();
+      check(await toggle.getAttribute("aria-checked") === "true", `${at}: the switch turns on`);
+      await page.screenshot({ path: path.join(work, "number-keys-menu-on.png") });
+      await page.locator(".brand-menu > summary").click();
+      await sleep(200);
+      const keys = await numbered(page);
+      check(keys[0]?.digit === "1" && keys[0]?.words === ANSWERS[0], `${at}: once on, the keys carry their digits ${JSON.stringify(keys)}`);
+      check(errors.length === 0, `${at}: no page errors ${JSON.stringify(errors)}`);
+      await context.close();
+    }
+
     for (const scheme of ["light", "dark"]) {
       const at = `gemini card ${scheme}`;
       const { context, page, errors } = await open(browser, info, { gemini: true, scheme });
@@ -107,7 +136,7 @@ async function main() {
       const at = "step card";
       const { context, page, errors } = await open(browser, info, { gemini: false });
       const posts = [];
-      page.on("request", (each) => { if (each.method() === "POST" && /\/api\/(steps|items)\//.test(each.url()) && !each.url().endsWith("/hold")) posts.push(each.url()); });
+      page.on("request", (each) => { if (each.method() === "POST" && /\/api\/(steps|items)\//.test(each.url()) && !/\/(hold|timer\/start)$/.test(each.url())) posts.push(each.url()); });
       await page.waitForSelector("#next [data-step] [data-choice]", { timeout: 60e3 });
       await sleep(400);
       const keys = await numbered(page);
@@ -119,6 +148,16 @@ async function main() {
       check(keys.every((key, at) => key.digit === String(at + 1)), `${at}: the digits run 1, 2, 3 in order ${JSON.stringify(keys.map((key) => key.words))}`);
       check(keys[0]?.words === ANSWERS[0] && keys[1]?.words === ANSWERS[1], `${at}: the answers come first, in order`);
       await page.screenshot({ path: path.join(work, "number-keys-step.png") });
+      // A window that ends just above the second answer's foot leaves the card in sight and that key cut off.
+      const foot = await page.evaluate(() => document.querySelector('#next [data-choice="2"]').getBoundingClientRect().bottom);
+      await page.setViewportSize({ width: 1280, height: Math.floor(foot) - 4 });
+      await page.locator("#next .ask, #next h1").first().click();
+      await page.keyboard.press("2");
+      await sleep(400);
+      const below = await page.evaluate(() => document.getElementById("toast")?.textContent || "");
+      check(posts.length === 0 && below.includes("off screen"), `${at}: 2 below the screen's foot presses nothing (${JSON.stringify(below)} ${JSON.stringify(posts)})`);
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await sleep(300);
       const step = await page.evaluate(() => ui.next.id);
       const reply = page.locator(`[data-key="msg:step:${step}"]`).first();
       await reply.click();
