@@ -1,7 +1,7 @@
 // Run with node tests/browser/number_keys_blocked.cjs. Uses the keyboard fixture's isolated database; never touches
 // live work or real agents. One-press choices (SPEC UI-97) on a blocked call's card: with Number keys on, a digit
 // presses nothing while the card's note holds words the user typed, so the digit on Remove the note cannot clear them,
-// and presses its key once the note is empty again.
+// and presses its key once the note is empty again. A rule typed and then folded away pauses the digits too.
 "use strict";
 
 const assert = require("node:assert/strict");
@@ -88,8 +88,26 @@ function explained(id) {
   await card.locator(".blocked-summary, h1, .ask").first().click().catch(() => page.mouse.click(5, 5));
   await page.keyboard.press(digit);
   await card.getByRole("textbox", { name: "Note for the session" }).waitFor({ state: "detached" });
-  assert.deepEqual(errors, []);
   console.log("PASS with the note empty, the digit presses Remove the note");
+
+  // A rule typed and then folded away is still unsent on the card.
+  if (!(await card.locator(".rule-fold").count())) await card.getByRole("button", { name: /Add rule/ }).click();
+  if (await card.locator(".write-own").count()) await card.locator(".write-own").click();
+  const rule = card.locator('[aria-label="Your sentence"], [aria-label="Tool rule"]').first();
+  await rule.fill("Half a rule");
+  await card.locator(".rule-fold").click();
+  await rule.waitFor({ state: "detached" });
+  await page.evaluate(() => { const shown = document.getElementById("toast"); if (shown) shown.textContent = ""; });
+  const posts = [];
+  page.on("request", (each) => { if (each.method() === "POST" && /\/api\/permissions\//.test(each.url())) posts.push(each.url()); });
+  await card.locator(".blocked-summary, h1, .ask").first().click().catch(() => page.mouse.click(5, 5));
+  await page.keyboard.press("1");
+  await delay(400);
+  assert.match(await page.locator("#toast").textContent(), /Keys paused/);
+  assert.deepEqual(posts, []);
+  assert.equal(await card.locator(".rule-fold").count(), 0, "the folded editor stays folded");
+  console.log("PASS a digit presses nothing while a folded rule editor holds a typed rule");
+  assert.deepEqual(errors, []);
   console.log(`Screenshots in ${work}`);
 })().catch((error) => {
   console.error(error);

@@ -62,6 +62,8 @@
     numbersState.textContent = numbersOn() ? "On" : "Off";
   };
   numbers.addEventListener("click", () => {
+    // On the Cockpit page app.js switches them and says so when the browser keeps no settings.
+    if (window.setNumberKeys) return setNumberKeys(!numbersOn());
     try { localStorage.setItem(NUMBER_KEYS_KEY, String(!numbersOn())); } catch { /* blocked storage: nothing to keep */ }
     document.dispatchEvent(new Event("cockpit:number-keys"));
   });

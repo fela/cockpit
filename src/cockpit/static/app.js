@@ -13817,8 +13817,8 @@ function opens(el, key) {
 // One-press choices (UI-97), a preference of this browser that is off until the user turns it on in the logo menu
 // (prefs.js): the keys that answer the card on Next up (a step's answers, Run, Allow and Done, a blocked call's or an
 // agent's request's choices, a warning's fix) carry 1 to 9 in page order, and that digit presses the key. A digit can
-// close a task, so it waits as E does: while the card is off screen or covered, while its key is off screen, and
-// while the card holds words the user typed and has not sent (CONTROL-17).
+// close a task, so it waits as E does: while the card is off screen or covered, while its key is off screen or
+// covered, and while the card holds words or files the user added and has not sent (CONTROL-17).
 const NUMBER_KEYS_KEY = "cockpit.number-keys";
 const CHOICE_KEYS = ":is(.answers, .actions, .step-keys, .step-run, .signin-open) .button, .blocked-card > .button";
 
@@ -13826,7 +13826,8 @@ function choiceKeys() {
   const card = [...document.querySelectorAll("#next > :is(.next-card, .warn-blocked)")].find((each) => !each.closest(".motion-ghost"));
   if (!card) return [];
   return [...card.querySelectorAll(CHOICE_KEYS)]
-    .filter((key) => !key.closest(".motion-ghost") && key.checkVisibility({ visibilityProperty: true }))
+    .filter((key) => !key.closest(".motion-ghost") && key.getClientRects().length
+      && getComputedStyle(key).visibility === "visible")
     .slice(0, 9);
 }
 
@@ -13868,14 +13869,17 @@ function pressChoiceKey(digit) {
     toast("Keys paused: click the page", true);
     return true;
   }
-  // A key below the screen's foot, such as Run under a long command, is pressed only once the user can see it.
+  // A key out of sight, such as Run under a long command or a key under the reply box or the phone's bar, is pressed
+  // only once the user can see it: its centre is on screen and nothing covers it (elementFromPoint is null off screen).
   const shown = key.getBoundingClientRect();
-  if (shown.top < header.getBoundingClientRect().bottom || shown.bottom > window.innerHeight) {
+  const [x, y] = [shown.left + shown.width / 2, shown.top + shown.height / 2];
+  if (y < header.getBoundingClientRect().bottom || !key.contains(document.elementFromPoint(x, y))) {
     toast(`Key ${digit} is off screen: scroll to it first`, false);
     return true;
   }
   if (unsentOnCard(key)) {
-    toast("Keys paused: unsent text on this card", true, null, "Send or clear what you typed on this card first.");
+    toast("Keys paused: unsent words or files on this card", true, null,
+      "Send or clear what you added on this card first.");
     return true;
   }
   if (!key.disabled) key.click();
@@ -13888,7 +13892,11 @@ function unsentOnCard(key) {
   const card = key.closest("#next > *");
   const keys = [...card.querySelectorAll("[data-key]")].map((field) => field.dataset.key);
   if (key.closest("[data-step]") && ui.next) keys.push(`msg:step:${ui.next.id}`, `close:${ui.next.id}`);
-  return keys.some((draft) => (ui.drafts.get(draft) || "").trim());
+  // A rule the user wrote or picked is unsent too, also once its editor is folded out of sight.
+  const request = key.closest("[data-request]")?.dataset.request;
+  if (request) keys.push(...[...ui.drafts.keys()].filter((draft) => draft.startsWith(`perm:req:${request}:`)));
+  return keys.some((draft) => (ui.drafts.get(draft) || secretAnswers.get(draft) || "").trim()
+    || stagedFiles(draft).length);
 }
 
 // The preference changes in the logo menu on this page, or in another tab through the storage event.

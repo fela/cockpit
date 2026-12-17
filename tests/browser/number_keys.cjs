@@ -1,8 +1,9 @@
 // One-press choices (SPEC UI-97): with Number keys on in the logo menu, the keys on Next up's card carry 1 to 9 and the
 // digit presses its key. Off by default: no key carries a digit and a digit presses nothing, until the switch turns it
 // on. On a Gemini permission card, Allow once and Deny show 1 and 2 as keycaps, and 2 sends Deny. On a step's card every
-// answer and Done is numbered in order, a digit whose key is below the screen's foot presses nothing, a digit typed in
-// the reply goes into the reply, and a digit pressed while the reply holds words presses nothing. A touch screen shows
+// answer and Done is numbered in order, a digit whose key is below the screen's foot or under a covering box presses
+// nothing, a digit typed in the reply goes into the reply, and a digit pressed while the reply holds words or a staged
+// file presses nothing. A touch screen shows
 // no keycaps. Serves this checkout with serve_preview.py and adds the
 // Gemini request to each /api/state and /api/listed answer, so no agent runs; the answer is caught before the server.
 // Prints one line per check, saves number-keys-<case>.png in the work folder, and exits 1 when one failed.
@@ -173,6 +174,36 @@ async function main() {
       // With the reply empty again, 2 hands the step to its session with the second answer.
       await reply.click();
       await page.keyboard.press("Backspace");
+      await page.locator("#next .ask, #next h1").first().click();
+      const toastNow = async () => page.evaluate(() => {
+        const shown = document.getElementById("toast")?.textContent || "";
+        if (document.getElementById("toast")) document.getElementById("toast").textContent = "";
+        return shown;
+      });
+      // A key in the window yet under something else, such as the sticky reply box, waits as one off screen does.
+      await toastNow();
+      await page.evaluate(() => {
+        const box = document.querySelector('#next [data-choice="2"]').getBoundingClientRect();
+        const cover = document.createElement("div");
+        cover.id = "test-cover";
+        cover.style.cssText = `position:fixed;left:${box.left}px;top:${box.top}px;width:${box.width}px;height:${box.height}px;z-index:50`;
+        document.body.append(cover);
+      });
+      await page.keyboard.press("2");
+      await sleep(400);
+      const covered = await toastNow();
+      check(posts.length === 0 && covered.includes("off screen"), `${at}: 2 under a covering box presses nothing (${JSON.stringify(covered)} ${JSON.stringify(posts)})`);
+      await page.evaluate(() => document.getElementById("test-cover").remove());
+      // A file staged on the reply without words is unsent too.
+      await page.locator("#next .composer input[type=\"file\"]").first().setInputFiles({ name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("staged") });
+      await page.locator("#next .thumb-remove").first().waitFor();
+      await page.locator("#next .ask, #next h1").first().click();
+      await page.keyboard.press("2");
+      await sleep(400);
+      const staged = await toastNow();
+      check(posts.length === 0 && staged.includes("Keys paused"), `${at}: with a file staged, 2 presses nothing (${JSON.stringify(staged)} ${JSON.stringify(posts)})`);
+      await page.locator("#next .thumb-remove").first().click();
+      await page.locator("#next .thumb-remove").first().waitFor({ state: "detached" });
       await page.locator("#next .ask, #next h1").first().click();
       const sent = page.waitForRequest((each) => each.method() === "POST" && (each.postData() || "").includes(ANSWERS[1]), { timeout: 10e3 })
         .then(() => true, () => false);
