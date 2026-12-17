@@ -4,7 +4,7 @@ One long-lived session, named "Cockpit sweep", decides what has priority.
 Cockpit wakes it when the board changed after the last sweep started: a step
 put, closed, withdrawn or moved, the user's feedback, a change to the user's goals,
 item edits, an item the user added, a message that failed, or an agent asking for a
-sweep. The sweeper's own writes do not count.
+sweep. The sweeper's own writes do not count, and neither do the actions Codex's auto review approved.
 A burst of changes goes out as one wake-up once it has been quiet for a
 minute, and a wake-up waits a few minutes after the previous sweep so sweeps
 do not run back to back.
@@ -430,6 +430,8 @@ def unseen_changes(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     the session past or turns into a step (MSG-5). The user sees neither on their own, so these count whoever wrote
     them: the sweeper's own messages can fail after its sweep ended, and Cockpit's own on an item, such as a Run's
     result. Cockpit's messages on no item are left out: a failed sweep launch waits its gap in wake_due.
+
+    An action Codex's auto review approved just runs, so that verdict is left out; every other verdict counts.
     """
     sweep = db.kv_get(conn, "last_sweep")
     marks = ", ".join("?" for _ in QUIET_KINDS)
@@ -437,6 +439,7 @@ def unseen_changes(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     return db.rows(
         conn.execute(
             f"SELECT * FROM events WHERE id > ? AND ((actor != ? AND (kind NOT IN ({marks})"
+            " AND NOT (kind = 'codex.reviewed' AND json_extract(data, '$.status') IS 'approved')"
             f" OR (kind = 'item.image_added' AND item_id IN ({untriaged}))))"
             " OR (kind = 'message.failed' AND (actor != 'cockpit' OR item_id IS NOT NULL))"
             " OR (kind = 'permission.requested' AND json_extract(data, '$.kind') = 'denied')) ORDER BY id",
