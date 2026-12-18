@@ -594,6 +594,17 @@ def state_words(message: str) -> str:
     return words if isinstance(words, str) and words else message
 
 
+def shown_models(provider: str, limits: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The model limits an account shows: those `limits` holds, and for a Claude week at 0% without a Fable reading,
+    Fable at 0% as of the week's reading. Claude names Fable's own limit only on a Fable request, while Fable's use
+    counts toward the week, so an unused week has an unused Fable allowance. This is for display alone: kept limits
+    and capacity checks hold only what the provider said."""
+    models, week = limits["models"], limits["windows"].get("seven_day")
+    if provider == "claude" and FABLE not in models and week is not None and week["used_percentage"] == 0:
+        return models | {FABLE: week | {"used_percentage": 0.0}}
+    return models
+
+
 def account(credential: dict[str, Any], limits: dict[str, Any], now: float, limits_error: str) -> dict[str, Any]:
     """One hub account for the page: who it is, its state with the hub's own words for it (`said`), the requests the
     hub sent through it (`succeeded`, `failed`, `traffic`), the models it holds back on a working account (`held`,
@@ -610,8 +621,9 @@ def account(credential: dict[str, Any], limits: dict[str, Any], now: float, limi
     for key in usage.WINDOWS:
         reading = limits["windows"].get(key)
         windows.append(usage.window(key, reading, now, email) | {"captured_at": reading and reading["captured_at"]})
+    shown = limits | {"models": shown_models(provider, limits)}
     model_weeks = [usage.model_week({"model": model, "reported": reading}, now, email) | {"captured_at": reading["captured_at"]}
-                   for model, reading in limits["models"].items()]
+                   for model, reading in shown["models"].items()]
     claims = credential.get("id_token")
     plan = limits["plan"] or (claims.get("plan_type") if isinstance(claims, dict) else "")
     times = [each["captured_at"] for each in (*limits["windows"].values(), *limits["models"].values())]
@@ -622,7 +634,7 @@ def account(credential: dict[str, Any], limits: dict[str, Any], now: float, limi
         "state": state, "state_until": until, "held": held_models(credential), "said": state_words(str(credential.get("status_message") or "")),
         "windows": windows, "week": next(each for each in windows if each["key"] == "seven_day"),
         "limits_at": max(times, default=None), "limits_error": limits_error,
-        "model_weeks": model_weeks, "opus_week": opus_week(limits, now, email) if provider == "claude" else None,
+        "model_weeks": model_weeks, "opus_week": opus_week(shown, now, email) if provider == "claude" else None,
         "succeeded": int(credential.get("success") or 0), "failed": int(credential.get("failed") or 0),
         "traffic": traffic(credential.get("recent_requests") or [], datetime.fromtimestamp(now, UTC)),
         "token_expires_at": credential.get("access_token_expires_at"),

@@ -8,6 +8,7 @@ import os
 import sqlite3
 import stat
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -178,7 +179,7 @@ def test_enable_and_disable_revoke_the_clients_an_interrupted_enable_left(comman
 
 def test_enables_run_at_the_same_time_leave_one_client_the_saved_one(db_path: Path) -> None:
     store = Store(db_path.parent / "connectors")
-    gate = threading.Barrier(8)
+    gate = threading.Barrier(8, timeout=60)
     errors: list[BaseException] = []
 
     def run() -> None:
@@ -188,11 +189,14 @@ def test_enables_run_at_the_same_time_leave_one_client_the_saved_one(db_path: Pa
         except BaseException as exc:
             errors.append(exc)
 
-    threads = [threading.Thread(target=run) for _ in range(8)]
+    # Daemon threads with a time limit, so a deadlock fails the test instead of hanging the run.
+    threads = [threading.Thread(target=run, daemon=True) for _ in range(8)]
     for thread in threads:
         thread.start()
+    deadline = time.monotonic() + 60
     for thread in threads:
-        thread.join()
+        thread.join(timeout=max(0, deadline - time.monotonic()))
+    assert not any(thread.is_alive() for thread in threads)
     assert not errors
     assert active(store) == [saved(store)["id"]]
     assert store.authenticate(f"Bearer {saved(store)['token']}") == saved(store)["id"]

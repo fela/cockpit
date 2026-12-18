@@ -462,7 +462,10 @@ async function main() {
       const returned = await timerUntil((timer) => timer && timer.step_id === id && timer.started_at !== secondStart.started_at);
       check(`${width}: then Return runs the timer on from now`, returned && returned.step_id === id && returned.started_at !== secondStart.started_at,
         JSON.stringify(returned));
-      check(`${width}: the stop reached Cockpit before the answer`, sent.at(-1) === "answer" && sent.slice(0, -1).every((name) => name === "away"),
+      // A tab may still start the step on its card (startOpened) after the answer; Cockpit takes a start of the
+      // running step as nothing new.
+      const answered = sent.indexOf("answer");
+      check(`${width}: the stop reached Cockpit before the answer`, answered > 0 && sent.slice(0, answered).every((name) => name === "away"),
         JSON.stringify(sent));
       // The test's clock moved 3:10 in the page only, so the server's timer ran just the real seconds that passed.
       const returnedSeconds = (await itemSeconds(key)) - beforeReturn;

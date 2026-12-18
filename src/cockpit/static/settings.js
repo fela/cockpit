@@ -114,12 +114,81 @@ function form(data) {
   ];
 }
 
+// The phone widget's feed (SPEC API-10). Copy prompt makes the secret link on the first press and copies a prompt
+// holding it for the Claude app; Turn off ends the link for good, and the next copy makes a new one. The prompt is
+// fetched inside the press, as a promise the clipboard waits on, so Safari still counts it as the user's copy. With
+// sharing off, Cockpit refuses a new link, so the row offers only Turn off, for a link made before.
+function widgetRow(on, sharing) {
+  const said = h("p", { class: "note settings-said", role: "status" });
+  const copy = h("button", { class: "button", type: "button", text: "Copy prompt" });
+  copy.hidden = !sharing;
+  const off = h("button", { class: "button ghost", type: "button", text: "Turn off" });
+  const show = (isOn, text, failed) => {
+    off.hidden = !isOn;
+    said.textContent = text;
+    said.classList.toggle("fail", failed);
+  };
+  // After a press that failed, Cockpit may still have made or ended the link (an answer lost on the way), so the row
+  // shows what Cockpit holds. Unsure, it keeps Turn off, which ends a link that may work.
+  const showHeld = async (text) => {
+    try {
+      show((await api("GET", "/api/settings")).widget, text, true);
+    } catch (error) {
+      logError("reading whether the widget link is on", error);
+      show(true, `${text}. Cockpit did not say whether the link is on: ${error.message}`, true);
+    }
+  };
+  // One press at a time, so a late copy cannot make a new link after Turn off.
+  const busy = (yes) => { copy.disabled = yes; off.disabled = yes; };
+  copy.addEventListener("click", async () => {
+    busy(true);
+    const made = api("POST", "/api/widget-link");
+    try {
+      const text = made.then(({ prompt }) => new Blob([prompt], { type: "text/plain" }));
+      if (window.ClipboardItem && navigator.clipboard?.write) {
+        await Promise.all([navigator.clipboard.write([new ClipboardItem({ "text/plain": text })]), text]);
+      } else {
+        await navigator.clipboard.writeText(await (await text).text());
+      }
+      show(true, "Copied. Paste it into a new chat in the Claude app on your phone.", false);
+    } catch (error) {
+      logError("copying the widget prompt", error);
+      // The clipboard can refuse before Cockpit answers, so the link's answer is awaited first.
+      await made.catch(() => {});
+      await showHeld(`Not copied: ${error.message}`);
+    } finally {
+      busy(false);
+    }
+  });
+  off.addEventListener("click", async () => {
+    busy(true);
+    try {
+      await api("DELETE", "/api/widget-link");
+      show(false, "Turned off. The widget's link no longer works.", false);
+    } catch (error) {
+      logError("turning off the widget link", error);
+      await showHeld(`Not turned off: ${error.message}`);
+      if (off.hidden) show(false, "Turned off. The widget's link no longer works.", false);
+    } finally {
+      busy(false);
+    }
+  });
+  show(on, "", false);
+  const widget = row("Phone widget",
+    "Your queue on your phone's Home Screen, through a Claude app widget. Anyone with its link sees your waiting tasks"
+      + " and asks, and the title of every card above your queue, reminders too.",
+    copy, off);
+  widget.append(said);
+  return widget;
+}
+
 async function load() {
   const holder = document.getElementById("settings");
   try {
     const data = await api("GET", "/api/settings");
     Loading.settle(holder);
-    holder.replaceChildren(...form(data).filter(Boolean));
+    const widget = (data.sharing || data.widget) && widgetRow(data.widget, data.sharing);
+    holder.replaceChildren(...[...form(data), widget].filter(Boolean));
     document.getElementById("banner").replaceChildren();
   } catch (error) {
     logError("loading the settings", error);

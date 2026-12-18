@@ -73,7 +73,7 @@ FD_SESSION = (
     re.compile(r"/tmp/claude-\d+/[^/]+/(" + UUID + ")/"),
     re.compile(re.escape(config.CLAUDE_HOME.name) + r"/projects/[^/]+/(" + UUID + r")\.jsonl"),
 )
-ENV_SESSION = re.compile(rb"(?:^|\0)CLAUDE_CODE_SESSION_ID=(" + UUID.encode() + rb")")
+ENV_SESSION = re.compile(rb"(?:^|\0)CLAUDE_CODE_SESSION_ID=(" + UUID.encode() + rb")(?=\0|\Z)")
 # The instance (SPEC SCOPE-7) a program works for, in its environment: none names the unnamed one.
 ENV_INSTANCE = re.compile(rb"(?:^|\0)COCKPIT_INSTANCE=([^\0]*)")
 # Codex's own program, as the word of its command line that names it: its `codex` command or `codex.js` script, or a

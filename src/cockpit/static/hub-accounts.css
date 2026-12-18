@@ -39,27 +39,32 @@
 .hub-account-end { grid-column: -2; grid-row: 1; display: flex; align-items: center; justify-content: flex-end; gap: 6px; min-height: 28px; }
 .hub-account > .hub-fact { grid-column: 1 / -1; margin-top: 4px; }
 
-@container hub-accounts (max-width: 860px) {
-  .hub-accounts { grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; }
+/* Below this width the columns' smallest sizes no longer fit: a row with a key and all four limits needs 794 pixels. */
+@container hub-accounts (width < 800px) {
+  .hub-accounts { grid-template-columns: minmax(0, 1fr) auto auto; column-gap: 12px; }
   .hub-account-columns { display: none; }
-  .hub-account, :root .hub-account { row-gap: 8px; padding: 12px 0; }
+  .hub-account, :root .hub-account { row-gap: 6px; padding: 10px 0 12px; }
   .hub-account .hub-account-head { grid-column: 1; }
   .hub-account-end { display: contents; }
-  .hub-account-end > .hub-more { grid-column: 2; grid-row: 1; align-self: start; justify-self: end; }
-  .hub-account-end > .hub-keys { grid-column: 2; grid-row: 3; align-self: start; }
+  .hub-account-end > .hub-more { grid-column: 3; grid-row: 1; align-self: start; justify-self: end; }
+  .hub-account-end > .hub-keys { grid-column: 1 / -1; grid-row: 3; justify-content: flex-end; }
   .hub-limits { grid-column: 1 / -1; grid-row: 2; display: grid; row-gap: 4px; }
-  .hub-limit { grid-row: auto; grid-template-columns: 108px minmax(0, 1fr) 46px; padding-top: 0; }
+  .hub-limit { grid-row: auto; grid-template-columns: 108px minmax(0, 1fr) 40px; padding-top: 0; }
   .hub-limit-name { display: inline; }
   .hub-limit-line { grid-column: 2 / -1; }
   .hub-limit-empty { display: none; }
   .hub-limits-at { grid-column: 1 / -1; grid-row: 2; }
-  .hub-account > .hub-traffic { grid-column: 1; grid-row: 3; }
+  /* The requests stand beside the name, their columns under each other from row to row; a failed count leads them. */
+  .hub-account > .hub-traffic { grid-column: 2; grid-row: 1; grid-template-columns: auto 112px; }
+  .hub-account > .hub-traffic > .hub-traffic-failed { order: -1; }
+  .hub-account > .hub-fact { grid-row: 4; }
 }
 
 @media (max-width: 640px) {
   .hub-account :is(button, summary), .hub-add > summary, .hub-add .menu-list button { min-height: 44px; }
   .hub-account .hub-more > summary { min-width: 44px; }
-  .hub-account-end > .hub-keys { grid-column: 1 / -1; grid-row: 4; justify-content: flex-end; }
-  .hub-account > .hub-traffic { grid-column: 1 / -1; }
-  .hub-account > .hub-fact { grid-row: 5; }
+  .hub-accounts { column-gap: 6px; }
+  /* The count stands under the chart here, so it takes no room from the account's name. */
+  .hub-account > .hub-traffic { grid-template-columns: minmax(56px, auto); row-gap: 2px; align-self: center; }
+  .hub-account > .hub-traffic > .hub-traffic-failed { order: 0; justify-self: end; }
 }

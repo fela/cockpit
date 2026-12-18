@@ -7,6 +7,10 @@
 //   says Saved;
 // - No digest turns the digest's hour off, and Cockpit holds no digest day;
 // - a refused save puts back what Cockpit holds and says why;
+// - Copy prompt on the Phone widget row copies a prompt holding the feed's link, which answers the queue as JSON at
+//   the public address; Turn off then shows, and ends the link;
+// - after a refused copy, or a Copy prompt or Turn off whose answer was lost, the row shows whether Cockpit holds a link;
+// - with sharing off, the row offers only Turn off, for a link made before, and is gone with no link;
 // - no page errors and no Content Security Policy errors.
 //
 // Starts serve_preview.py (this checkout's Cockpit on a synthetic database; README.md says what it needs) and drives
@@ -93,7 +97,7 @@ async function main() {
     await briefing.selectOption("9");
     await sleep(200);
     await briefing.selectOption("10");
-    const said = page.locator(".settings-said");
+    const said = page.locator(".settings-said").first();
     await page.waitForFunction(() => document.querySelector(".settings-said")?.textContent === "Saved", null, { timeout: 10e3 });
     const held = (await user("GET", "/api/settings")).schedule;
     check("two quick changes end on the second, on the page and in Cockpit", await briefing.inputValue() === "10"
@@ -119,11 +123,81 @@ async function main() {
     await page.reload();
     await briefing.waitFor();
     await page.screenshot({ path: path.join(SHOTS, "settings-desktop-light.png") });
+
+    // The phone widget's feed: Copy prompt makes the link and copies the prompt; Turn off ends it.
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: info.origin });
+    const turnOff = page.getByRole("button", { name: "Turn off" });
+    check("Turn off is hidden while there is no link", !(await turnOff.isVisible()), "visible");
+    await page.getByRole("button", { name: "Copy prompt" }).click();
+    await page.waitForFunction(() => /^Copied/.test(document.querySelector(".settings-row:last-child .settings-said")?.textContent || ""), null, { timeout: 10e3 });
+    const prompt = await page.evaluate(() => navigator.clipboard.readText());
+    const link = (prompt.match(/https?:\/\/\S+\/p\/[A-Za-z0-9_-]{43}/) || [""])[0];
+    const feed = link ? await fetch(link).then((response) => response.json(), () => null) : null;
+    check("Copy prompt copies a prompt whose link answers the queue", link.startsWith(info.public_origin)
+      && feed !== null && Array.isArray(feed.queue) && typeof feed.waiting_on_you === "number", `${prompt.slice(0, 200)} ${JSON.stringify(feed)}`);
+    check("Turn off shows once the link exists", await turnOff.isVisible(), "hidden");
+    await page.screenshot({ path: path.join(SHOTS, "settings-widget-copied.png") });
+    await turnOff.click();
+    await page.waitForFunction(() => /^Turned off/.test(document.querySelector(".settings-row:last-child .settings-said")?.textContent || ""), null, { timeout: 10e3 });
+    const ended = link ? (await fetch(link)).status : 0;
+    check("Turn off ends the link", ended === 404 && !(await turnOff.isVisible()), `status ${ended}`);
+    // A clipboard that refuses at once still leaves Turn off for the link the press made.
+    await page.evaluate(() => {
+      const refuse = () => Promise.reject(new Error("the clipboard was refused"));
+      navigator.clipboard.write = refuse;
+      navigator.clipboard.writeText = refuse;
+    });
+    await page.getByRole("button", { name: "Copy prompt" }).click();
+    await page.waitForFunction(() => /^Not copied/.test(document.querySelector(".settings-row:last-child .settings-said")?.textContent || ""), null, { timeout: 10e3 });
+    const kept = await user("GET", "/api/settings");
+    check("a refused copy still shows Turn off for the link it made",
+      kept.widget === true && await turnOff.isVisible() && await turnOff.isEnabled(), JSON.stringify(kept));
+    // An answer lost on the way: Cockpit ended or made the link, and the row shows what Cockpit holds.
+    const loseAnswer = (method) => page.route("**/api/widget-link", async (route) => {
+      if (route.request().method() !== method) return route.continue();
+      await route.fetch();
+      await route.abort();
+    });
+    await loseAnswer("DELETE");
+    await turnOff.click();
+    await page.waitForFunction(() => /^Turned off/.test(document.querySelector(".settings-row:last-child .settings-said")?.textContent || ""), null, { timeout: 10e3 });
+    const endedUnheard = await user("GET", "/api/settings");
+    check("a turn off whose answer was lost says it turned off and hides Turn off",
+      endedUnheard.widget === false && !(await turnOff.isVisible()), JSON.stringify(endedUnheard));
+    await page.unroute("**/api/widget-link");
+    await page.reload();
+    await page.getByRole("button", { name: "Copy prompt" }).waitFor();
+    await loseAnswer("POST");
+    await page.getByRole("button", { name: "Copy prompt" }).click();
+    await page.waitForFunction(() => /^Not copied/.test(document.querySelector(".settings-row:last-child .settings-said")?.textContent || ""), null, { timeout: 10e3 });
+    const madeUnheard = await user("GET", "/api/settings");
+    check("a copy whose answer was lost shows Turn off for the link it made",
+      madeUnheard.widget === true && await turnOff.isVisible(), JSON.stringify(madeUnheard));
+    await page.unroute("**/api/widget-link");
+    // With sharing off, Cockpit refuses a new link, so the row offers only Turn off, and only for a link made before.
+    await page.route("**/api/settings", async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      const answer = await route.fetch();
+      await route.fulfill({ response: answer, json: { ...(await answer.json()), sharing: false } });
+    });
+    await page.reload();
+    await turnOff.waitFor();
+    check("with sharing off, a link made before shows Turn off and no Copy prompt",
+      !(await page.getByRole("button", { name: "Copy prompt" }).isVisible()), "Copy prompt visible");
+    await user("DELETE", "/api/widget-link");
+    await page.reload();
+    await briefing.waitFor();
+    check("with sharing off and no link, the Phone widget row is gone",
+      await page.getByText("Phone widget").count() === 0, "row shown");
+    await page.unroute("**/api/settings");
     await page.close();
 
     const phone = await open(390, 844);
     await phone.goto(`${info.origin}/settings`);
     await phone.locator('select[aria-label="Morning briefing hour"]').waitFor();
+    await user("POST", "/api/widget-link");
+    await phone.reload();
+    await phone.getByRole("button", { name: "Turn off" }).waitFor();
     const wide = await phone.evaluate(() => document.documentElement.scrollWidth);
     check("the page fits a phone's width", wide <= 390, `${wide}px`);
     await phone.screenshot({ path: path.join(SHOTS, "settings-phone.png") });

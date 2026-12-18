@@ -355,8 +355,25 @@ def test_codex_counting_goes_on_from_scratch_when_its_save_does_not_resume(tmp_p
     with caplog.at_level(logging.INFO), pytest.raises(Stop):
         spend.refresh_codex_forever(index, tmp_path / "codex-use.pickle")
     assert "failed; counting it all again" in caplog.text
-    assert "Codex use counted in" in caplog.text
     assert len(index.accounts[0]._files) == 2
+
+
+@pytest.mark.parametrize(("slow_seconds", "logged"), [(0, True), (60, False)])
+def test_a_codex_count_is_logged_only_when_it_is_slow(tmp_path: Path, monkeypatch, caplog, slow_seconds, logged) -> None:
+    index = codex.CodexIndex((codex_home(tmp_path),))
+
+    class Stop(BaseException):
+        pass
+
+    def stop(seconds):
+        raise Stop
+
+    monkeypatch.setattr(spend, "SLOW_COUNT_SECONDS", slow_seconds)
+    monkeypatch.setattr(spend.time, "sleep", stop)
+    with caplog.at_level(logging.INFO), pytest.raises(Stop):
+        spend.refresh_codex_forever(index, tmp_path / "codex-use.pickle")
+    assert len(index.accounts[0]._files) == 2
+    assert ("Codex use counted in" in caplog.text) is logged
 
 
 def test_a_resumed_codex_folder_without_an_account_keeps_a_meter_read_before_the_end_of_its_newest_file(tmp_path: Path) -> None:

@@ -31,13 +31,9 @@ body:not(.viewing-settings) .sidebar-list li.flashcard.sel .sidebar-lead .fc-mar
 .fcA .sheet::before { content: ""; position: absolute; left: 0; right: 0; top: 20px; border-top: 1.5px solid var(--accent-line); }
 .fcA .fc-front { font-size: 30px; line-height: 39px; font-weight: 500; letter-spacing: -.01em; text-align: center; margin: 18px 0 8px; text-wrap: balance; }
 .fcA .fold { margin: 30px -48px 26px; border-top: 1px dashed var(--line-strong); }
-/* The new card's tag sits on the card's top line, masking it, and is the Looks good toggle (flashcards.js `newTag`). */
-.fc-newtag { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border: 0; border-radius: var(--radius-sm); background: var(--surface); color: var(--accent-text); font: 600 var(--fs-meta)/24px var(--sans); white-space: nowrap; cursor: pointer; transition: background-color .1s, box-shadow .1s; }
-.fc-newtag::after { content: ""; position: absolute; inset: -4px 0; }
-.fc-newtag .icon { width: 15px; height: 15px; flex: none; }
-.fc-newtag kbd { color: var(--text-3); }
-.fc-newtag:hover { background: color-mix(in oklab, var(--accent-bg), var(--surface) 40%); }
-.fc-newtag.on, .fc-newtag.on:hover { background: var(--accent-bg); box-shadow: 0 0 0 1px var(--accent-line); }
+/* A card's first showing is marked by a tag on the card's top line, masking it (flashcards.js `newTag`): orange with
+   white text in both themes, the user's pick, so it reads at a glance; white on it is 4.6:1. */
+.fc-newtag { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); display: inline-flex; align-items: center; height: 24px; padding: 0 12px; border-radius: var(--radius-sm); background: oklch(0.58 0.17 45); color: oklch(1 0 0); font: 650 var(--fs-meta)/24px var(--sans); letter-spacing: .01em; white-space: nowrap; cursor: default; }
 
 .fc-show { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; min-height: 44px; border: 0; border-radius: var(--radius); background: var(--accent); color: var(--on-accent); box-shadow: 0 0 0 1px var(--key-accent-edge); font: 600 var(--fs-body)/20px var(--sans); cursor: pointer; }
 .fc-rate { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
@@ -70,6 +66,8 @@ body:not(.viewing-settings) .sidebar-list li.flashcard.sel .sidebar-lead .fc-mar
 .fc-settings button, .fc-ask .hint button { display: inline-flex; align-items: center; gap: 4px; border: 0; background: none; color: var(--text-2); font: 500 var(--fs-meta)/24px var(--sans); padding: 0 8px; border-radius: var(--radius-sm); cursor: pointer; }
 .fc-settings button:hover:not(:disabled), .fc-ask .hint button:hover { background: var(--hover); }
 .fc-settings button:disabled { color: var(--text-4); cursor: default; }
+.fc-ask .hint .send { color: var(--text); }
+.fc-ask .hint .icon { width: 14px; height: 14px; flex: none; }
 /* The card's ⋯ ends its meta line as a step's ends its head; the list reads in body type, not the line's small grey. */
 .fc-menu > .menu-list { font: var(--fs-body)/1.5 var(--sans); color: var(--text); }
 .fc .menu-key { font: inherit; padding: 0 4px; background: none; }
@@ -81,11 +79,8 @@ body:not(.viewing-settings) .sidebar-list li.flashcard.sel .sidebar-lead .fc-mar
   .fcA .fc-front { font-size: 25px; line-height: 33px; margin: 10px 0 4px; }
   .fcA .fold { margin: 22px -20px 20px; }
   .fc-newtag { top: 2px; }
-  .fc-newtag::after { inset: -10px 0; }
-  /* Starts below the tag's widened tap area (::after), so the tag's hit box does not cover the note. */
-  .fc-newtag + .snooze-unread { margin-top: 8px; }
   .fc-acts { gap: 0; }
-  .fc-acts button { min-height: 44px; padding: 0 10px; gap: 6px; }
+  .fc-acts button, .fc-ask .hint button { min-height: 44px; padding: 0 10px; gap: 6px; }
   .fc-acts button .icon { display: none; }
   .fc-acts button:last-child { margin-right: -10px; }
   .fc-ask textarea, .fc-answer textarea { font-size: 16px; }

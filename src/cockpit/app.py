@@ -74,6 +74,7 @@ from cockpit import (
     emergency,
     flashes,
     gateway_store,
+    gc_pauses,
     gemini_usage,
     handovers,
     history,
@@ -109,6 +110,7 @@ from cockpit import (
     top_cards,
     usage,
     views,
+    widget,
     zones,
 )
 from cockpit import parts as installed_parts
@@ -163,6 +165,11 @@ PUBLIC_PAGE_PATH = re.compile(r"/p/[A-Za-z0-9_-]{43}")
 # A visitor to a page shared with specific people (SPEC API-7) signs in with Google on the public host, through these.
 PUBLIC_SIGN_IN_PATH = re.compile(r"/p/[A-Za-z0-9_-]{43}/sign-in")
 PUBLIC_SIGN_OUT_PATH = "/p/sign-out"
+# Where a page shared with specific people saves its visitor's answers (SPEC API-9).
+PUBLIC_ANSWERS_PATH = re.compile(r"/p/[A-Za-z0-9_-]{43}/answers")
+# A save's body: the answers, at most store.PAGE_ANSWER_MAX characters once stored, and the save key around them. The
+# browser sends them as UTF-8, at most as long as the stored form, which escapes every character outside ASCII.
+PUBLIC_ANSWERS_BODY_MAX = store.PAGE_ANSWER_MAX + 1024
 # Everything after /p/, query too: a link holds the page's token, and Google's answer to a visitor's sign-in a code.
 PUBLIC_PAGE_LINK = re.compile(r"/p/\S*")
 # touched_at and pinged_at may run this far ahead of the server's clock.
@@ -847,6 +854,12 @@ class WarningMessage(Body):
 # PAGE_COMMENT_CONTEXT characters on each side, so the same words elsewhere on the page do not take the mark, or a
 # part picked by its CSS path, with the text it showed.
 PAGE_COMMENT_CONTEXT = 64
+# The headings the words or part stand under, outermost first, at most one per level h1 to h6, so the session
+# reading the comment knows which section it is on. A tab opened before Cockpit recorded headings sends none, and
+# Cockpit never reloads a tab by itself, so its comments still save, without their section.
+PageCommentHeadings = Annotated[
+    list[Annotated[str, StringConstraints(min_length=1, max_length=200)]], Field(max_length=6)
+]
 
 
 class TextAnchor(Body):
@@ -854,12 +867,14 @@ class TextAnchor(Body):
     quote: Annotated[str, StringConstraints(min_length=1, max_length=2000)]
     prefix: Annotated[str, StringConstraints(max_length=PAGE_COMMENT_CONTEXT)]
     suffix: Annotated[str, StringConstraints(max_length=PAGE_COMMENT_CONTEXT)]
+    headings: PageCommentHeadings = []
 
 
 class PartAnchor(Body):
     kind: Literal["part"]
     path: Annotated[str, StringConstraints(min_length=1, max_length=1000)]
     text: Annotated[str, StringConstraints(max_length=2000)]
+    headings: PageCommentHeadings = []
 
 
 class PageCommentAdd(Body):
@@ -1287,6 +1302,15 @@ class InboxSettingsIn(Body):
     sources: str
 
 
+class ModelPickerIn(Body):
+    nullable = frozenset({"default"})
+    # Each `provider/model`; `default` is one of them or null.
+    favorites: Annotated[list[str], Field(max_length=100)]
+    default: str | None
+    # When the page made this change, in its clock's milliseconds: the newest change wins (store.set_model_picker).
+    at: int
+
+
 def _refuse_constant(name: str) -> None:
     raise ValueError(f"{name} is not JSON")
 
@@ -1373,6 +1397,11 @@ class PublishIn(Body):
     revision: int
 
 
+class SharingSeen(Body):
+    access: Literal["me", "people", "anyone"]
+    people: Annotated[list[Annotated[str, StringConstraints(max_length=254)]], Field(max_length=50)]
+
+
 class SharingIn(Body):
     # Who can open the page at its link (SPEC API-8).
     access: Literal["me", "people", "anyone"]
@@ -1380,6 +1409,9 @@ class SharingIn(Body):
     revision: int | None = None
     # When given, the whole list of people (SPEC API-7) in place of the old one.
     people: Annotated[list[Annotated[str, StringConstraints(max_length=254)]], Field(max_length=50)] | None = None
+    # Who could open the page as the user saw it, which the user's changes carry: one made from an older copy is
+    # refused rather than putting back someone just removed.
+    seen: SharingSeen | None = None
 
 
 def _error(status: int, detail: str) -> JSONResponse:
@@ -1499,6 +1531,55 @@ async def _file_body(request: Request) -> AsyncGenerator[Path]:
         yield upload
     finally:
         upload.unlink(missing_ok=True)
+
+
+async def _answers_body(request: Request) -> bytes:
+    """The request body, read no further than one byte past the limit of a save's body."""
+    content = bytearray()
+    async for chunk in request.stream():
+        content += chunk[: PUBLIC_ANSWERS_BODY_MAX + 1 - len(content)]
+        if len(content) > PUBLIC_ANSWERS_BODY_MAX:
+            break
+    return bytes(content)
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def script_json(value: Any) -> str:
+    """`value` as JSON that can sit inside a <script> element: nothing in it closes the element or starts a comment,
+    and U+2028 and U+2029 come escaped."""
+    return json.dumps(value).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
+def script_parsed_json(value: Any) -> str:
+    """A script expression that makes `value` with `JSON.parse`, which reads a `__proto__` key as JSON does, where an
+    object literal would set the prototype."""
+    return f"JSON.parse({script_json(json.dumps(value))})"
+
+
+def owner_answers_script(answers: list[dict[str, Any]]) -> str:
+    """Added to a page Cockpit shows the user (SPEC API-9): every visitor's saved answers, as data for its script."""
+    return (f"<script>window.cockpit = Object.assign(window.cockpit || {{}}, "
+            f"{{answers: {script_parsed_json(answers)}}});</script>")
+
+
+def visitor_answers_script(url: str, email: str, key: str, saved: Any) -> str:
+    """Added to a page shared with specific people for a visitor it admits (SPEC API-9): their address, what they last
+    saved, and `save`, which keeps a new value in its place. The page sends no cookies, so the save key goes along."""
+    return (
+        f"<script>(() => {{ const url = {script_json(url)}, key = {script_json(key)}; "
+        f"window.cockpit = Object.assign(window.cockpit || {{}}, {{visitor: {script_json(email)}, "
+        f"saved: {script_parsed_json(saved)}, "
+        "async save(data) { const body = JSON.stringify({key, data}); let response; "
+        "try { response = await fetch(url, {method: 'POST', headers: {'Content-Type': 'text/plain'}, "
+        "credentials: 'omit', body}); } "
+        "catch { throw Object.assign(new Error('Saving failed: no answer'), {status: 0}); } "
+        "if (!response.ok) throw Object.assign(new Error(`Saving failed (${response.status})`), "
+        "{status: response.status}); "
+        "return response.json(); } }); })();</script>"
+    )
 
 
 async def _image_body(request: Request) -> bytes:
@@ -1641,7 +1722,7 @@ def create_app(
         return None
 
     # Added before the guard, so it runs inside it and sees who signed in.
-    unrecorded_paths: list[re.Pattern[str]] = []
+    unrecorded_paths = [re.compile(r"/api/widget-link")]
     app.add_middleware(actions.Once, db_path=settings.db_path, unrecorded_paths=unrecorded_paths)
     # POST routes that check a key of their own, with who sends there; the parts add theirs (parts.Context).
     own_key_posts = {ACTIVITY_MINUTES_PATH: "mac", ACTIVITY_CLAIM_PATH: "mac", ACTIVITY_DISCONNECT_PATH: "mac"}
@@ -1663,16 +1744,23 @@ def create_app(
             request.state.me = None
             request.state.actor = None
             reading = request.method in {"GET", "HEAD"}
+            saving = request.method == "POST" and PUBLIC_ANSWERS_PATH.fullmatch(path) is not None
             if (
                 (reading and PUBLIC_PAGE_PATH.fullmatch(path) is not None)
                 or (request.method == "GET" and PUBLIC_SIGN_IN_PATH.fullmatch(path) is not None)
                 or (request.method == "GET" and path == auth.VISITOR_CALLBACK_PATH)
                 or (request.method == "POST" and path == PUBLIC_SIGN_OUT_PATH
                     and request.headers.get("origin") == settings.public_origin)
+                or saving
             ):
                 response = await call_next(request)
             else:
                 response = PlainTextResponse("Not found", status_code=404, headers={"Cache-Control": "no-store"})
+            # A page saves from its sandbox, an origin of its own whose requests say "Origin: null" and carry no
+            # cookies; the save key in the body is the credential, so any origin may read the answer.
+            if saving:
+                response.headers["Access-Control-Allow-Origin"] = "*"
+                response.headers["Cache-Control"] = "no-store"
             for header, value in SECURITY_HEADERS.items():
                 response.headers.setdefault(header, value)
             return response
@@ -2127,7 +2215,18 @@ def create_app(
     @app.get("/skills/{name}/references/{file:path}")
     @app.get("/writing")
     def spec_page(request: Request) -> HTMLResponse:
-        return scoped_page(request, framed_page("spec.html"))
+        response = framed_page("spec.html")
+        if request.url.path in ("/skills", "/writing"):
+            # The two lists arrive in their one-column layout without the More menu, so the placeholder stays put
+            # when spec.js arrives and sets the same (SPEC UI-48).
+            page = response.body.decode("utf-8")
+            for old, new in (('<main class="spec-layout">', '<main class="spec-layout skill-index">'),
+                             ('<details id="spec-more"', '<details id="spec-more" hidden')):
+                assert page.count(old) == 1, old
+                page = page.replace(old, new)
+            response.body = page.encode("utf-8")
+            response.headers["Content-Length"] = str(len(response.body))
+        return scoped_page(request, response)
 
     @app.get("/briefing")
     def briefing_page(request: Request) -> HTMLResponse:
@@ -2334,6 +2433,7 @@ def create_app(
     @app.get("/api/state")
     def state(request: Request, conn: Conn) -> Response:
         began = previous = time.perf_counter()
+        collected_before = gc_pauses.paused_ms()
         timings = []
 
         def checkpoint(name: str) -> None:
@@ -2389,6 +2489,8 @@ def create_app(
         extra["session_options"] = {
             provider: {
                 "models": [{"name": name, "label": label, "speeds": config.session_speeds(provider, name),
+                            "efforts": config.session_efforts(provider, name),
+                            "released": config.MODEL_RELEASED.get(name),
                             "capacity": capacity.get(name, model_capacity.unknown())}
                            for name, label in db.session_models(conn, provider)],
                 "efforts": config.SESSION_OPTIONS[provider]["efforts"],
@@ -2396,6 +2498,9 @@ def create_app(
             }
             for provider in settings.providers
         }
+        # What the model picker suggests and keeps on top (SPEC SESSION-22).
+        extra["model_picks"] = store.model_pick_scores(conn, now)
+        extra["model_picker"] = store.model_picker(conn)
         extra["session_accounts"] = [
             {"name": account.name, "letter": account.letter} for account in accounts.in_use(settings.claude_accounts, [])
         ]
@@ -2531,8 +2636,13 @@ def create_app(
         for target in unlisted:
             settle(target)
         checkpoint("session-settings")
+        # Each part's own time, by its module, so a slow build names the part behind a slow "parts" phase.
+        part_timings = []
         for part in built:
+            started = time.perf_counter()
             fields = part.state(now, request.state.me == "user")
+            taken_ms = round((time.perf_counter() - started) * 1000)
+            part_timings.append((part.state.__module__.removeprefix("cockpit."), taken_ms))
             taken = sorted(fields.keys() & result.keys())
             if taken:
                 raise ValueError(f"a part's state fields are already in the state: {', '.join(taken)}")
@@ -2551,7 +2661,10 @@ def create_app(
         checkpoint("encode")
         elapsed = round((time.perf_counter() - began) * 1000)
         if elapsed >= build_times.SLOW_MS:
-            log.warning("slow state build: %s ms; phases %s", elapsed, timings)
+            log.warning(
+                "slow state build: %s ms; phases %s; parts %s; full garbage collection %d ms", elapsed, timings,
+                part_timings, gc_pauses.paused_ms() - collected_before,
+            )
         state_builds.add(elapsed, timings)
         return response
 
@@ -2722,7 +2835,11 @@ def create_app(
         if body.access != "me" or body.people is not None:
             user_only(request)
             sharing_allowed()
-        page = store.set_page_sharing(conn, page_id, body.access, body.revision, body.people, request.state.actor)
+            if body.seen is None:
+                raise store.Invalid("say who could open the page as you saw it, in seen")
+        seen = (body.seen.access, body.seen.people) if body.seen else None
+        page = store.set_page_sharing(conn, page_id, body.access, body.revision, body.people, seen,
+                                      request.state.actor)
         return page_out(page, link=request.state.me == "user")
 
     # Before the Share menu, the page made itself public here; it stays for anything that still asks this way.
@@ -2730,13 +2847,13 @@ def create_app(
     def publish_item_page(page_id: int, body: PublishIn, request: Request, conn: Conn) -> dict[str, Any]:
         user_only(request)
         sharing_allowed()
-        return page_out(store.set_page_sharing(conn, page_id, "anyone", body.revision, None, request.state.actor),
+        return page_out(store.set_page_sharing(conn, page_id, "anyone", body.revision, None, None, request.state.actor),
                         link=True)
 
     # Stopping is the safe direction, so an agent can do it too (`cockpit page unpublish`).
     @app.delete("/api/item-pages/{page_id}/public")
     def unpublish_item_page(page_id: int, request: Request, conn: Conn) -> dict[str, Any]:
-        page = store.set_page_sharing(conn, page_id, "me", None, None, request.state.actor)
+        page = store.set_page_sharing(conn, page_id, "me", None, None, None, request.state.actor)
         return page_out(page, link=request.state.me == "user")
 
     # New link ends the old link for good. Only the user asks, since the answer holds the new link.
@@ -2749,6 +2866,7 @@ def create_app(
         return bool(public_host) and request.headers.get("host", "").lower() == public_host
 
     visitor_key = auth.visitor_key(key)
+    answers_key = auth.answers_key(key)
     # Lax, so the cookie comes along when Google sends the visitor back and when they open a link from an email. A page's
     # own requests carry none: the page runs sandboxed in an origin of its own.
     visitor_cookie_attributes = "Path=/; Secure; HttpOnly; SameSite=Lax"
@@ -2777,6 +2895,10 @@ def create_app(
     # about the item it sits on. A page shared with specific people first asks the visitor to sign in with Google.
     @app.api_route("/p/{token}", methods=["GET", "HEAD"])
     def show_public_page(token: str, request: Request, conn: Conn) -> Response:
+        if on_public_host(request) and widget.matches(conn, token):
+            return JSONResponse(widget.feed(conn, datetime.now(UTC), settings.origin), headers={
+                "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", "Access-Control-Allow-Origin": "*",
+            })
         page = store.shared_page(conn, token) if on_public_host(request) else None
         if page is None:
             return gone()
@@ -2797,9 +2919,61 @@ def create_app(
                     f"<a class=go href='{sign_in}'>Use another account</a>"
                     f"<form method=post action='{PUBLIC_SIGN_OUT_PATH}'><button>Sign out</button></form>"
                 ), 403)
+            url = f"{settings.public_origin}/p/{token}/answers"
+            canonical = auth.canonical_email(email)
+            save_key = auth.answers_save_key(answers_key, page["id"], canonical,
+                                             int(time.time()) + auth.ANSWERS_KEY_MAX_AGE)
+            return HTMLResponse(
+                page["html"] + visitor_answers_script(url, email, save_key,
+                                                      store.page_answer(conn, page["id"], canonical)),
+                # A sandboxed page's origin is opaque, so 'self' would match nothing: the save's own address, in full.
+                headers={"Content-Security-Policy": f"{PUBLIC_PAGE_CSP}; connect-src {url}", "Cache-Control": "no-store",
+                         "X-Robots-Tag": "noindex, nofollow"},
+            )
         return HTMLResponse(page["html"], headers={
             "Content-Security-Policy": PUBLIC_PAGE_CSP, "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow",
         })
+
+    def answers_visitor(conn: sqlite3.Connection, token: str, save_key: str) -> tuple[int, str] | Response:
+        """The page and the visitor's canonical address a save names, or the answer that refuses the save."""
+        page = store.shared_page_access(conn, token)
+        if page is None or page["access"] != "people":
+            return gone()
+        email = auth.answers_save_key_email(save_key, answers_key, page["id"], time.time())
+        if email is None:
+            return _error(401, "the save key is not valid for this page, or has expired; open the page again")
+        if not admits(page["people"], email):
+            return _error(403, "this page isn't shared with this account any more")
+        return page["id"], email
+
+    # A page shared with specific people saves its visitor's answers (SPEC API-9). The body is text/plain JSON, so the
+    # browser sends it without asking first; the save key in it names the page and the visitor. The page's sharing and
+    # list are checked again here, so a save stops working the moment the visitor is taken off the list. The checks run
+    # first outside the write lock, so a forged key never holds it, and again inside it, just before the write.
+    @app.post("/p/{token}/answers")
+    def save_page_answer(
+        token: str, request: Request, content: Annotated[bytes, Depends(_answers_body)], conn: Conn
+    ) -> Response:
+        if not on_public_host(request):
+            return gone()
+        if len(content) > PUBLIC_ANSWERS_BODY_MAX:
+            return _error(413, f"a save's body holds at most {PUBLIC_ANSWERS_BODY_MAX} bytes")
+        try:
+            body = json.loads(content.decode(), parse_constant=_no_constant)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return _error(400, "a save's body is JSON")
+        if not (isinstance(body, dict) and body.keys() == {"key", "data"} and isinstance(body["key"], str)):
+            return _error(400, 'a save\'s body is {"key": ..., "data": ...}')
+        visitor = answers_visitor(conn, token, body["key"])
+        if isinstance(visitor, Response):
+            return visitor
+        text = store.page_answer_text(body["data"])
+        with db.transaction(conn):
+            visitor = answers_visitor(conn, token, body["key"])
+            if isinstance(visitor, Response):
+                return visitor
+            saved_at = store.save_page_answer(conn, *visitor, text)
+        return JSONResponse({"saved_at": saved_at})
 
     @app.get("/p/{token}/sign-in")
     def visitor_sign_in(token: str, request: Request, conn: Conn) -> Response:
@@ -2863,7 +3037,13 @@ def create_app(
     @app.get("/pages/{page_id}")
     def show_item_page(page_id: int, conn: Conn) -> HTMLResponse:
         page = store.item_page(conn, page_id)
-        return HTMLResponse(page["html"], headers={"Content-Security-Policy": PAGE_CSP, "Cache-Control": "no-cache"})
+        return HTMLResponse(page["html"] + owner_answers_script(store.page_answers(conn, page_id)),
+                            headers={"Content-Security-Policy": PAGE_CSP, "Cache-Control": "no-cache"})
+
+    # The page's HTML as it was stored, with nothing Cockpit adds when it shows the page, for an agent to edit.
+    @app.get("/api/item-pages/{page_id}/html")
+    def item_page_html(page_id: int, conn: Conn) -> PlainTextResponse:
+        return PlainTextResponse(store.item_page(conn, page_id)["html"], headers={"Cache-Control": "no-cache"})
 
     # `comments=1`: the page takes comments (SPEC NEXT-38).
     @app.get("/pages/{page_id}/figure")
@@ -2871,7 +3051,8 @@ def create_app(
         page = store.item_page(conn, page_id)
         return scoped_page(request, HTMLResponse(
             (with_pick_guard(page["html"]) if comments else page["html"])
-            + FIGURE_SIZE_SCRIPT + FIGURE_LINK_SCRIPT + PAGE_CHOICES_SCRIPT + (PAGE_FRAME_SCRIPT if comments else ""),
+            + FIGURE_SIZE_SCRIPT + FIGURE_LINK_SCRIPT + PAGE_CHOICES_SCRIPT
+            + owner_answers_script(store.page_answers(conn, page_id)) + (PAGE_FRAME_SCRIPT if comments else ""),
             headers={"Content-Security-Policy": FIGURE_CSP, "Cache-Control": "no-cache"},
         ))
 
@@ -2883,6 +3064,12 @@ def create_app(
     @app.put("/api/item-pages/{page_id}/choices", dependencies=[Depends(user_only)])
     def set_page_choice(page_id: int, body: PageChoiceSet, conn: Conn) -> dict[str, Any]:
         return {"choices": store.set_page_choice(conn, page_id, body.name, body.chosen, body.label, body.step_id)}
+
+    # What a page shared with specific people saved for its visitors (SPEC API-9). Visitors wrote it: data to read. In
+    # ASCII, since a visitor's text can hold half of a surrogate pair, which UTF-8 can't encode.
+    @app.get("/api/item-pages/{page_id}/answers")
+    def list_page_answers(page_id: int, conn: Conn) -> Response:
+        return Response(json.dumps({"answers": store.page_answers(conn, page_id)}), media_type="application/json")
 
     @app.get("/api/item-pages/{page_id}/comments")
     def list_page_comments(page_id: int, conn: Conn) -> dict[str, Any]:
@@ -3851,7 +4038,21 @@ def create_app(
         setup = config.setup()
         return {
             "schedule": briefing.schedule(conn, setup), "digest": briefing.digest_on(setup), "zone": setup.timezone.key,
+            "widget": widget.is_on(conn), "sharing": not local and bool(settings.public_origin),
         }
+
+    # The phone widget's feed link (SPEC API-10). Only the user makes it, since the answer holds the link; stopping is
+    # the safe direction, so a session may turn it off too.
+    @app.post("/api/widget-link", dependencies=[Depends(settings_only), Depends(user_only)])
+    def make_widget_link(conn: Conn) -> dict[str, str]:
+        sharing_allowed()
+        url = f"{settings.public_origin}/p/{widget.token(conn)}"
+        return {"url": url, "prompt": widget.prompt(url)}
+
+    @app.delete("/api/widget-link")
+    def turn_off_widget_link(conn: Conn) -> dict[str, bool]:
+        widget.turn_off(conn)
+        return {"widget": False}
 
     @app.put("/api/settings", dependencies=[Depends(settings_only), Depends(user_only)])
     def put_settings(body: SettingsIn, conn: Conn) -> dict[str, Any]:
@@ -3936,6 +4137,11 @@ def create_app(
     @app.get("/api/inbox-settings/text")
     def inbox_settings_text(conn: Conn) -> dict[str, str]:
         return {"text": inbox_settings.as_text(conn, user_name())}
+
+    # The models the user starred in the model picker, and the default among them (SPEC SESSION-22).
+    @app.put("/api/model-picker", dependencies=[Depends(user_only)])
+    def put_model_picker(body: ModelPickerIn, conn: Conn) -> dict[str, Any]:
+        return store.set_model_picker(conn, body.favorites, body.default, body.at)
 
     @app.put("/api/inbox-settings", dependencies=[Depends(user_only)])
     def put_inbox_settings(body: InboxSettingsIn, conn: Conn) -> dict[str, Any]:

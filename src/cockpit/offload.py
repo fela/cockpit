@@ -439,6 +439,9 @@ def _connect(host: str) -> None:
                      "-o", f"ConnectTimeout={CONNECT_SECONDS}", "-f", "-N", host],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors, timeout=CONNECT_SECONDS * 2, check=False,
                     start_new_session=True,
+                    # Every session's runs share it, so it names none: Cockpit stops what a finished session left
+                    # running by the session id in its environment (leftovers.py).
+                    env={name: value for name, value in os.environ.items() if name != "CLAUDE_CODE_SESSION_ID"},
                 )  # fmt: skip
             except subprocess.TimeoutExpired as exc:
                 raise OffloadError(f"ssh to {host} did not connect within {CONNECT_SECONDS * 2} s") from exc

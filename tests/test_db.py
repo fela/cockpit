@@ -1417,10 +1417,10 @@ def test_a_write_that_takes_access_away_waits_for_the_disk(tmp_path: Path) -> No
         db.migrate(conn)
         item = store.upsert_item(conn, {"key": "note:durable", "title": "Durable"}, "user")
         page = store.add_item_page(conn, item["id"], "Report", "<p>hi</p>", "user")
-        store.set_page_sharing(conn, page["id"], "anyone", page["revision"], None, "user")
+        store.set_page_sharing(conn, page["id"], "anyone", page["revision"], None, None, "user")
         statements: list[str] = []
         conn.set_trace_callback(statements.append)
-        store.set_page_sharing(conn, page["id"], "me", None, None, "user")
+        store.set_page_sharing(conn, page["id"], "me", None, None, None, "user")
         conn.set_trace_callback(None)
         # 2 is FULL: the commit that stops the link waits for the disk; later commits go back to NORMAL (1).
         assert statements[1] == "PRAGMA synchronous = FULL"

@@ -72,6 +72,9 @@ async function main() {
       const weak = await put(`weak-${width}`, 5);
       const weaker = await put(`weaker-${width}`, 4);
       // The user worked on the weakest queue step and paused it, so it keeps its place on a take (NEXT-16, NEXT-36).
+      // Cockpit keeps the step the user touched last, to the second, and in a tie a press such as the snoozes above
+      // wins over a timer's stop, so the timer starts in a later second.
+      await sleep(1100);
       await user("POST", `/api/steps/${strong[3].id}/timer/start`);
       await user("POST", `/api/steps/${strong[3].id}/timer/pause`);
 

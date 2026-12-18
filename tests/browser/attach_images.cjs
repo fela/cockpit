@@ -16,9 +16,11 @@
 //   picked, with a notice, at desktop and phone width;
 // - on a fourth item's last step, Task done with a file staged and no words keeps the task and the file, with a
 //   notice, at desktop and phone width;
+// - on a fifth item's step, a closing answer pressed with words typed and a file staged keeps the task, the words and
+//   the file, with a notice, at desktop and phone width;
 // - no sideways scroll and no page errors.
 // Saves screenshots of the open menu and of the box with its images, per width, of the box with the zip, and of the
-// two notices at each width, in the work dir.
+// three notices at each width, in the work dir.
 //
 // Starts serve_preview.py (this checkout's Cockpit on a synthetic database; README.md says what it needs) and drives a
 // headless Chromium. Prints one line per check and exits 1 when one failed.
@@ -365,6 +367,45 @@ async function main() {
         && state.queue.some((one) => one.id === last.id),
         JSON.stringify({ finishes, said, chips: await page.locator(`[data-staged="${key}"] .file-chip`).count() }));
       check("Task done with a file: no page errors", errors.length === 0, errors.join("; "));
+      await context.close();
+    }
+    // A closing answer pressed with words typed and a file staged: the closed card would take both unsent, so the task
+    // stays open with them and the notice points to Task done + send.
+    {
+      const closeKey = `note:attach-files-closer-${Date.now()}`;
+      await call("PUT", "/api/items", AGENT, { key: closeKey, title: "Tasks crash log", sessions: [SESSION_B] });
+      const { step: last } = await call("POST", "/api/steps", AGENT, { item_key: closeKey, need: "decide:log",
+        ask: "Did you file the crash log?", score: 100, session_id: SESSION_B,
+        answers: [{ text: "Filed it myself; close", closes: true }, "Not yet"] });
+      const context = await browser.newContext({ viewport: { width: 1280, height: 1000 } });
+      await context.setExtraHTTPHeaders({ cookie });
+      const page = await context.newPage();
+      page.setDefaultTimeout(90000);
+      const errors = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      const finishes = [];
+      page.on("request", (request) => { if (/\/api\/items\/\d+\/finish$/.test(request.url())) finishes.push(request.url()); });
+      await page.goto(`${info.origin}/`);
+      await page.locator("#sidebar li[data-item]").first().waitFor({ state: "attached" });
+      await page.evaluate((id) => showInSidebar(id), last.item_id);
+      const row = page.locator(`#next .next-card[data-step="${last.id}"]`).first();
+      await row.waitFor();
+      const key = `msg:step:${last.id}`;
+      await row.locator(`textarea[data-key="${key}"]`).fill("Here is the log");
+      await row.locator(".composer").first().locator('input[type="file"]').setInputFiles([{ name: "crash.log", mimeType: "text/plain", buffer: Buffer.from("trace") }]);
+      await page.locator(`[data-staged="${key}"] .file-chip`).first().waitFor();
+      const said = await noticeShots(page, work, "notice-closing-answer", "Not done",
+        () => page.locator(`#next .next-card[data-step="${last.id}"] .answers button.answer.closes:not(.task-done)`).first().click());
+      await sleep(500);
+      const state = await getState();
+      const card = page.locator(`#next .next-card[data-step="${last.id}"]`).first();
+      check("a closing answer with words and a file typed keeps the task, both, and says so", finishes.length === 0
+        && said.every((text) => text === "Not done: use Task done + send, or clear the box")
+        && await card.locator(`textarea[data-key="${key}"]`).inputValue().catch(() => "") === "Here is the log"
+        && await page.locator(`[data-staged="${key}"] .file-chip`).count() === 1
+        && state.queue.some((one) => one.id === last.id),
+        JSON.stringify({ finishes, said, chips: await page.locator(`[data-staged="${key}"] .file-chip`).count() }));
+      check("closing answer with words: no page errors", errors.length === 0, errors.join("; "));
       await context.close();
     }
     console.error(`screenshots in ${work}`);

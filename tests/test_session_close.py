@@ -310,6 +310,27 @@ def test_the_wake_loop_stops_it_and_records_why(world: World, tmp_path: Path, ca
     assert "left idle session" in caplog.text and "no longer idle" in caplog.text
 
 
+def test_an_idle_stop_waits_for_background_work_up_to_a_limit(world: World, tmp_path: Path, caplog) -> None:
+    # Claude can call the turn over while its job file still lists a background command the session waits on.
+    low = delivery.IDLE_STOP_AFTER_LOW_MEMORY
+    waits = idle(tmp_path, updated_at="2026-01-06T07:00:00Z", in_flight=["local_bash", "local_bash", "monitor"])
+    assert waits.turn_over
+    assert idle_stop(world, waits, delivery.IDLE_STOP_AFTER) is None
+    assert idle_stop(world, waits, low) is None
+    assert stops_due(world, [waits]) == []
+    # Work listed past the limit counts as stuck: the session stops, and the reason and the log say what it ended.
+    stuck = replace(waits, updated_at="2026-01-06T05:00:00Z")
+    reason = "idle for 7 hours with a background command or Monitor, a Monitor still listed: the 6-hour limit for background work"
+    assert idle_stop(world, stuck, low) == reason
+    caplog.set_level(logging.WARNING, logger="cockpit.delivery")
+    stops(world, stuck)
+    world.deliverer.close_idle(SESSION_A, datetime.now(UTC), delivery.IDLE_STOP_AFTER)
+    assert [args for args, _ in world.runner.calls] == [["claude", "stop", SESSION_A[:8]]]
+    [event] = events(world)
+    assert "the 6-hour limit for background work" in event["data"]["reason"]
+    assert "stopped session" in caplog.text and "background work it still lists" in caplog.text
+
+
 @pytest.mark.skipif(not Path("/proc/self/exe").exists(), reason="reads a process's release from Linux's /proc")
 def test_the_release_a_process_runs() -> None:
     assert sessions.running_version(os.getpid()) == Path(os.readlink("/proc/self/exe")).name

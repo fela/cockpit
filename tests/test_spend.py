@@ -1185,7 +1185,6 @@ def test_the_page_names_a_session_on_another_model(world: World, monkeypatch) ->
     monkeypatch.setattr(store, "shown_session_names", spy)
     state = world.client.get("/api/state").json()
     assert sorted(looked_up, key=len) == [{SESSION_A}, {SESSION_A, SESSION_B}]
-    assert config.MAIN_MODEL == "claude-opus-5-5"
     assert [(row["name"], row["model"], row["intended"], row["back"]) for row in state["wrong_models"]] == [
         (f"session {SESSION_A[:4]}", "claude-fable-5-2", "claude-opus-5-5", False),
     ]

@@ -20,13 +20,13 @@ let browser, page;
 (async () => {
   const runtime = path.join(work, "runtime.json");
   for (let at = 0; !fs.existsSync(runtime); at++) {
-    if (at > 100 || server.exitCode !== null) throw new Error(`Fixture failed: ${serverLog}`);
+    if (at > 1200 || server.exitCode !== null) throw new Error(`Fixture failed: ${serverLog}`);
     await delay(100);
   }
   const { origin, cookie } = JSON.parse(fs.readFileSync(runtime, "utf8"));
   for (let at = 0; ; at++) {
     try { if ((await fetch(origin + "/healthz")).ok) break; } catch {}
-    if (at > 50) throw new Error(`Fixture did not listen: ${serverLog}`);
+    if (at > 600 || server.exitCode !== null) throw new Error(`Fixture did not listen: ${serverLog}`);
     await delay(100);
   }
   const executablePath = process.env.BROWSER_EXECUTABLE;

@@ -403,12 +403,13 @@ class AccountIndex:
         if self.email:
             return
         found = []
-        for path in self.sessions_dir.glob("**/rollout-*.jsonl"):
+        for name in self._session_files():
             try:
-                found.append((path.stat().st_mtime, path))
+                found.append((os.stat(name).st_mtime, name))
             except OSError:
                 continue
-        for _, path in sorted(found, reverse=True)[:LATEST_FILES]:
+        for _, name in sorted(found, reverse=True)[:LATEST_FILES]:
+            path = Path(name)
             try:
                 with path.open("rb") as handle:
                     size = handle.seek(0, 2)
@@ -441,18 +442,32 @@ class AccountIndex:
             if on_hub != self.on_hub:
                 self.on_hub, self._shares = on_hub, None
         oldest = (now - timedelta(days=HORIZON_DAYS)).timestamp()
-        for path in self.sessions_dir.glob("**/rollout-*.jsonl"):
+        # Only this thread changes the files once loaded. A Path keeps its text once worked out, so this table costs
+        # little after the first refresh.
+        known_files = {str(path): known for path, known in self._files.items()}
+        for name in self._session_files():
             try:
-                stat = path.stat()
+                stat = os.stat(name)
             except OSError:
                 continue
-            known = self._files.get(path)
+            known = known_files.get(name)
             if stat.st_mtime < oldest or (known is not None and stat.st_size == known.offset):
                 continue
+            path = Path(name)
             try:
                 self._read(path, known or Session(session_id=path.stem[-36:]), stat.st_size)
             except OSError as exc:
                 log.error("reading %s for Codex use failed: %s", path, exc)
+
+    def _session_files(self) -> list[str]:
+        # The count runs every minute in the server's process, over thousands of files. Walking the folder for plain
+        # names costs a third of Path.glob("**/rollout-*.jsonl"), and a Path is made only for a file to read.
+        return [
+            os.path.join(folder, name)
+            for folder, _, names in os.walk(self.sessions_dir)
+            for name in names
+            if name.startswith("rollout-") and name.endswith(".jsonl")
+        ]
 
     def _note_address(self, address: str) -> None:
         """The account the folder holds now. A folder signed in to another account starts without the old account's
@@ -466,23 +481,27 @@ class AccountIndex:
         if size < known.offset:
             log.error("%s shrank from %d to %d bytes; Codex use keeps what it read", path, known.offset, size)
             known.offset = size
-        with path.open("rb") as handle:
-            handle.seek(known.offset)
-            for raw in handle:
-                # A line still being written is read on the next refresh.
-                if not raw.endswith(b"\n"):
-                    break
-                if known.offset == 0 or TOKEN_COUNT in raw[:200] or COMPACTED in raw[:200]:
-                    try:
-                        with self._lock:
-                            self._line(path, known, json.loads(raw))
-                    except (ValueError, KeyError, TypeError, AttributeError) as exc:
-                        log.warning("%s at byte %d is not one Codex entry, skipped: %r", path, known.offset, exc)
-                known.offset += len(raw)
+        try:
+            with path.open("rb") as handle:
+                handle.seek(known.offset)
+                for raw in handle:
+                    # A line still being written is read on the next refresh.
+                    if not raw.endswith(b"\n"):
+                        break
+                    if known.offset == 0 or TOKEN_COUNT in raw[:200] or COMPACTED in raw[:200]:
+                        try:
+                            with self._lock:
+                                self._line(path, known, json.loads(raw))
+                        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                            log.warning("%s at byte %d is not one Codex entry, skipped: %r", path, known.offset, exc)
+                    known.offset += len(raw)
+        finally:
+            # A read cut short has still changed a session read before, which the cache table must show.
+            with self._lock:
+                self._version += 1
         with self._lock:
             self._files[path] = known
             self._shares = None
-            self._version += 1
 
     def _line(self, path: Path, known: Session, entry: dict[str, Any]) -> None:
         payload, stamp = entry["payload"], str(entry["timestamp"])
@@ -798,12 +817,13 @@ class CodexIndex:
     def __init__(self, homes: tuple[Path, ...]) -> None:
         self.accounts = [AccountIndex(home) for home in homes]
         self.ready_at: str | None = None
-        self._caches: dict[str, dict[str, Any]] | None = {}
+        # The table and the version of the session files it was built from.
+        self._caches: tuple[int | None, dict[str, dict[str, Any]]] | None = (None, {})
 
     def refresh(self, now: datetime) -> None:
         # Cleared first, so after a failed refresh each page poll builds the table itself and fails loudly or shows
         # the accounts' current state, not a stale table.
-        self._caches = None
+        built, self._caches = self._caches, None
         for account in self.accounts:
             account.refresh(now)
         on_hub = [account.home.name for account in self.accounts if account.on_hub]
@@ -812,8 +832,10 @@ class CodexIndex:
                       "counts it %d times", ", ".join(on_hub), len(on_hub))
         self.ready_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         # Worked out here and not per page poll: with many session files, building it is slow.
-        # Built after ready_at, so a session whose state cannot be compared leaves the usage counted.
-        self._caches = self._build_caches()
+        # Built after ready_at, so a session whose state cannot be compared leaves the usage counted. Built again
+        # only when a session file was read: the table depends on nothing else.
+        version = self.version()
+        self._caches = built if built is not None and built[0] == version else (version, self._build_caches())
 
     def version(self) -> int:
         return sum(account._version for account in self.accounts)
@@ -876,7 +898,7 @@ class CodexIndex:
         caches = self._caches
         if caches is None:
             return self._build_caches()
-        return caches
+        return caches[1]
 
     def _build_caches(self) -> dict[str, dict[str, Any]]:
         latest: dict[str, tuple[datetime, int]] = {}

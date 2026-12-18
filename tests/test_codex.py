@@ -252,10 +252,42 @@ def test_page_polls_read_the_caches_the_latest_refresh_worked_out(tmp_path: Path
     index = indexed(tmp_path)
     first = index.caches()
     assert index.caches() is first
+    index.refresh(NOW)
+    assert index.caches() is first
     rollout(tmp_path, SESSION, [called(at(2), 100_000, 15_000)])
     assert index.caches() is first
     index.refresh(NOW)
     assert index.caches()[SESSION]["tokens"] == 15_000
+
+
+def test_a_read_cut_short_still_shows_what_it_read_in_the_cache_table(tmp_path: Path, monkeypatch) -> None:
+    rollout(tmp_path, SESSION, [meta(3, "exec"), called(at(3), 85_000, 85_000)])
+    index = indexed(tmp_path)
+    assert index.caches()[SESSION]["tokens"] == 85_000
+    account = index.accounts[0]
+    read_line = account._line
+
+    def failing(path, known, entry):
+        read_line(path, known, entry)
+        raise OSError("the disk went away")
+
+    monkeypatch.setattr(account, "_line", failing)
+    rollout(tmp_path, SESSION, [compacted(2), called(at(1), 100_000, 15_000)])
+    index.refresh(NOW)
+    assert SESSION not in index.caches()
+
+
+def test_a_refresh_reads_every_rollout_file_however_deep_and_nothing_else(tmp_path: Path) -> None:
+    rollout(tmp_path, SESSION, [meta(3, "exec"), called(at(3), 85_000, 85_000)])
+    deeper = tmp_path / "sessions" / "2026" / "01" / "12" / "nested" / f"rollout-2026-01-12T11-00-00-{CHILD}.jsonl"
+    deeper.parent.mkdir()
+    deeper.write_text(json.dumps({**meta(2, "exec"), "payload": {**meta(2, "exec")["payload"], "id": CHILD}}) + "\n")
+    (tmp_path / "sessions" / "2026" / "01" / "12" / "notes.jsonl").write_text("{}\n")
+    (tmp_path / "sessions" / "2026" / "01" / "12" / "rollout-draft.txt").write_text("{}\n")
+    index = indexed(tmp_path)
+    assert sorted(path.name for path in index.accounts[0]._files) == sorted(
+        [f"rollout-2026-01-12T10-00-00-{SESSION}.jsonl", deeper.name]
+    )
 
 
 def test_a_failed_cache_build_leaves_no_stale_table_for_the_page(tmp_path: Path) -> None:

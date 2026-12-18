@@ -262,9 +262,11 @@ def test_presses_keep_their_order_task_and_step(world: World) -> None:
     step = agent_client(world).post(
         "/api/steps", json={"item_id": item["id"], "need": "decide", "ask": "Which one?"}, headers=world.agent()
     ).json()["step"]
+    pressed = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=1)
     presses = [
-        {"at": "2026-11-11T10:00:00.120Z", "control": "card answer", "item_id": None, "step_id": step["id"]},
-        {"at": "2026-11-11T10:00:05Z", "control": "header button", "item_id": None, "step_id": None},
+        {"at": f"{pressed:%Y-%m-%dT%H:%M:%S}.120Z", "control": "card answer", "item_id": None, "step_id": step["id"]},
+        {"at": f"{pressed + timedelta(seconds=5):%Y-%m-%dT%H:%M:%S}Z", "control": "header button", "item_id": None,
+         "step_id": None},
     ]
     body = {"batch": "b1", "page": "/", "uses": [{"control": "card answer", "kind": "press", "count": 1}],
             "presses": presses}

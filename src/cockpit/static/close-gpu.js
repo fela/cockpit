@@ -188,6 +188,31 @@ window.GpuCloses = (() => {
       const line = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.3;
       value.split("\n").forEach((text, i) => x.fillText(text, left, top + i * line + (line - parseFloat(cs.fontSize)) / 2 + asc * 0.95));
     };
+    // A tick box (Close these tasks' list, CONTROL-23) holds no words: its value is "on". It is drawn as Chromium
+    // draws it: ticked, a box in its accent colour with a white tick; unticked, an outlined box; disabled, half seen.
+    const tickBox = (el, cs, b) => {
+      const dark = cs.colorScheme === "dark";
+      x.save();
+      if (el.disabled) x.globalAlpha *= 0.5;
+      x.beginPath();
+      x.roundRect(b.left + 0.5, b.top + 0.5, b.width - 1, b.height - 1, 2);
+      if (el.checked) {
+        x.fillStyle = cs.accentColor;
+        x.fill();
+        x.beginPath();
+        x.moveTo(b.left + b.width * 0.22, b.top + b.height * 0.52);
+        x.lineTo(b.left + b.width * 0.42, b.top + b.height * 0.72);
+        x.lineTo(b.left + b.width * 0.78, b.top + b.height * 0.3);
+        Object.assign(x, { strokeStyle: "#fff", lineWidth: b.width * 0.13, lineCap: "round", lineJoin: "round" });
+        x.stroke();
+      } else {
+        x.fillStyle = dark ? "#3b3b3b" : "#fff";
+        x.fill();
+        Object.assign(x, { strokeStyle: dark ? "#858585" : "#767676", lineWidth: 1 });
+        x.stroke();
+      }
+      x.restore();
+    };
     const shape = (s) => {
       const n = (k) => s[k].baseVal.value;
       const p = new Path2D();
@@ -244,7 +269,8 @@ window.GpuCloses = (() => {
       }
       const clips = cs.overflowX !== "visible" || cs.overflowY !== "visible";
       if (clips) { x.save(); box(b, 0, rad); x.clip(); }
-      if (seen && (el.localName === "textarea" || el.localName === "input")) field(el, cs, b);
+      if (seen && el.localName === "input" && el.type === "checkbox") tickBox(el, cs, b);
+      else if (seen && (el.localName === "textarea" || el.localName === "input")) field(el, cs, b);
       // A closed Details shows only its summary; the browser still measures the rest where it would stand.
       const shown = el.localName === "details" && !el.open ? [...el.children].filter((c) => c.localName === "summary") : el.childNodes;
       for (const n of shown) {

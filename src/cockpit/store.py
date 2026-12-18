@@ -7,6 +7,7 @@ import logging
 import re
 import secrets
 import sqlite3
+import sys
 import uuid
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
@@ -1189,6 +1190,17 @@ def unlinked_warnings(conn: sqlite3.Connection) -> list[str]:
     ]
 
 
+def newer_database_warnings(conn: sqlite3.Connection) -> list[str]:
+    """A warning when a newer Cockpit has changed the database past the versions this code knows (db.migrate)."""
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version <= len(db.MIGRATIONS):
+        return []
+    return [
+        f"Database version {version} is newer than this Cockpit supports ({len(db.MIGRATIONS)})."
+        " If the page has problems, use the newer Cockpit."
+    ]
+
+
 def clip_title(text: str) -> str:
     """The title Add gives a to-do: the text's first line, clipped to TITLE_CHARS."""
     first_line = text.split("\n", 1)[0].strip()
@@ -1847,11 +1859,13 @@ def _clean_people(people: list[str]) -> list[str]:
 
 
 def set_page_sharing(conn: sqlite3.Connection, page_id: int, access: str, revision: int | None,
-                     people: list[str] | None, actor: str) -> dict[str, Any]:
+                     people: list[str] | None, seen: tuple[str, list[str]] | None, actor: str) -> dict[str, Any]:
     """Choose who can open a page at its link (SPEC API-5, API-7, API-8): only the user ('me'), the people on its list
     once they sign in with Google ('people'), or anyone with the link ('anyone'). Sharing needs the version the user is
     looking at. The link's secret token outlives a return to 'me', so sharing again brings back links already sent;
     the list outlives other choices, so choosing 'people' again brings it back. `people`, when given, replaces the list.
+    `seen`, when given, is the access and list the change started from: a change from an older copy is refused, so it
+    can't let back in someone just removed, unless it is already in effect, as when a page sends it again.
     Only the user shares; an agent may only stop sharing."""
     if access not in PAGE_ACCESS:
         raise Invalid(f"access is one of {', '.join(PAGE_ACCESS)}")
@@ -1862,6 +1876,9 @@ def set_page_sharing(conn: sqlite3.Connection, page_id: int, access: str, revisi
         if access != "me" and page["revision"] != revision:
             raise Conflict(f"page {page_id} changed since it was opened; read the new version before sharing it")
         listed = page["people"] if people is None else _clean_people(people)
+        now_open = (page["access"], set(page["people"]))
+        if seen is not None and (seen[0], set(seen[1])) != now_open and (access, set(listed)) != now_open:
+            raise Conflict("who can open it changed meanwhile, in another tab or here. Look again and redo the change")
         if access == "people" and not listed:
             raise Invalid("add someone's email address to share the page with specific people")
         if listed != page["people"]:
@@ -1900,8 +1917,70 @@ def shared_page(conn: sqlite3.Connection, token: str) -> dict[str, Any] | None:
     ).fetchone()
     if found is None:
         return None
-    return {"html": page_blobs.restored(conn, found["id"], found["html"]), "access": found["access"],
+    return {"id": found["id"], "html": page_blobs.restored(conn, found["id"], found["html"]), "access": found["access"],
             "people": _page_people(conn, [found["id"]])[found["id"]]}
+
+
+def shared_page_access(conn: sqlite3.Connection, token: str) -> dict[str, Any] | None:
+    """The id, access and list of the shared page with this token, without its HTML; None as for `shared_page`."""
+    found = conn.execute(
+        "SELECT id, access FROM item_pages WHERE public_token = ? AND access != 'me'", (token,)
+    ).fetchone()
+    if found is None:
+        return None
+    return {"id": found["id"], "access": found["access"], "people": _page_people(conn, [found["id"]])[found["id"]]}
+
+
+# What a page shared with specific people saves for each visitor (SPEC API-9): one JSON value per visitor, the latest
+# save replacing the one before. Visitors wrote it, so it is data handed back to the page and the user, never an
+# instruction to a session.
+PAGE_ANSWER_MAX = 65536
+# How many arrays and objects saved answers may nest, so every reader can hand them back.
+PAGE_ANSWER_DEPTH = 32
+
+
+def page_answers(conn: sqlite3.Connection, page_id: int) -> list[dict[str, Any]]:
+    """Each visitor's saved answers on a page, by canonical address, the earliest save first."""
+    _page_info(conn, page_id)
+    return db.rows(conn.execute(
+        "SELECT email, data, saved_at FROM page_answers WHERE page_id = ? ORDER BY saved_at, email", (page_id,)
+    ).fetchall())
+
+
+def page_answer(conn: sqlite3.Connection, page_id: int, email: str) -> Any:
+    """What this visitor (a canonical address) last saved on a page, or None when they saved nothing."""
+    found = conn.execute("SELECT data FROM page_answers WHERE page_id = ? AND email = ?", (page_id, email)).fetchone()
+    return None if found is None else json.loads(found["data"])
+
+
+def page_answer_text(data: Any) -> str:
+    """`data`, a visitor's answers, as the JSON text `save_page_answer` keeps, with everything outside ASCII escaped."""
+    pending = [(data, 1)]
+    while pending:
+        value, depth = pending.pop()
+        if isinstance(value, dict | list):
+            if depth > PAGE_ANSWER_DEPTH:
+                raise Invalid(f"saved answers nest at most {PAGE_ANSWER_DEPTH} arrays and objects deep")
+            pending.extend((child, depth + 1) for child in (value.values() if isinstance(value, dict) else value))
+        # Python keeps a whole number past a double's range exact; a page's script reads the largest double or Infinity.
+        elif isinstance(value, int | float) and not -sys.float_info.max <= value <= sys.float_info.max:
+            raise Invalid("saved answers hold only numbers in the range of a double")
+    text = json.dumps(data, allow_nan=False)
+    if len(text) > PAGE_ANSWER_MAX:
+        raise TooLarge(f"saved answers hold at most {PAGE_ANSWER_MAX} characters of JSON")
+    return text
+
+
+def save_page_answer(conn: sqlite3.Connection, page_id: int, email: str, text: str) -> str:
+    """Keep `text`, from `page_answer_text`, as this visitor's (a canonical address) answers on a page in place of what
+    they saved before. Returns when it was saved."""
+    saved_at = db.now_iso()
+    conn.execute(
+        "INSERT INTO page_answers (page_id, email, data, saved_at) VALUES (?, ?, ?, ?)"
+        " ON CONFLICT (page_id, email) DO UPDATE SET data = excluded.data, saved_at = excluded.saved_at",
+        (page_id, email, text, saved_at),
+    )
+    return saved_at
 
 
 PAGE_COMMENT_CHARS = 4000
@@ -1932,7 +2011,7 @@ def unsent_step_comments(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def add_page_comment(
-    conn: sqlite3.Connection, page_id: int, revision: int, step_id: int | None, anchor: dict[str, str], text: str
+    conn: sqlite3.Connection, page_id: int, revision: int, step_id: int | None, anchor: dict[str, Any], text: str
 ) -> dict[str, Any]:
     """The user comments on words or a part of a page's `revision`, the one their screen shows (SPEC NEXT-38). With
     `step_id` the comment waits to go with the answer to that step, which must still take it."""
@@ -1998,15 +2077,16 @@ def _one_line(text: str) -> str:
 
 def _comment_lines(conn: sqlite3.Connection, comments: list[dict[str, Any]]) -> str:
     """Page comments as text a session reads: per page its title, id and version, then each comment on its words
-    or part, numbered."""
+    or part and the headings they stand under, numbered."""
     pages: dict[int, list[dict[str, Any]]] = {}
     for comment in comments:
         pages.setdefault(comment["page_id"], []).append(comment)
     blocks = []
     for page_id, on_page in pages.items():
         page = _page_info(conn, page_id)
+        title = _one_line(page["title"])
         lines = [
-            f'On the page "{_one_line(page["title"])}" (page {page_id}, version {page["revision"]};'
+            f'On the page "{title}" (page {page_id}, version {page["revision"]};'
             f" `cockpit page get {page_id} --out FILE` saves it):"
         ]
         for number, comment in enumerate(on_page, 1):
@@ -2016,6 +2096,11 @@ def _comment_lines(conn: sqlite3.Connection, comments: list[dict[str, Any]]) -> 
             else:
                 shown = _clip(_one_line(anchor["text"]), 200)
                 on = f"the part `{_one_line(anchor['path'])}`" + (f' showing "{shown}"' if shown else "")
+            # Comments saved before the page's headings were recorded with them have none.
+            headings = [_one_line(heading) for heading in anchor.get("headings", [])]
+            under = [heading for heading in headings if heading and heading != title]
+            if under:
+                on += f', under "{" › ".join(under)}"'
             older = f" (left on version {comment['revision']})" if comment["revision"] != page["revision"] else ""
             lines.append(f"{number}. On {on}{older}: {comment['text']}")
         blocks.append("\n".join(lines))
@@ -2921,9 +3006,14 @@ def at_dialogs(sessions: list[Session]) -> list[Session]:
     ]
 
 
+def queue(conn: sqlite3.Connection, now: datetime) -> list[dict[str, Any]]:
+    """The user's queue, in the order the page shows it."""
+    return _ranked_open(conn, _items_with_open_steps(conn), now)["queue"]
+
+
 def queue_top(conn: sqlite3.Connection, now: datetime, count: int) -> list[dict[str, Any]]:
     """The first `count` steps of the user's queue, in the order the page shows them."""
-    return _ranked_open(conn, _items_with_open_steps(conn), now)["queue"][:count]
+    return queue(conn, now)[:count]
 
 
 def sweep_board(conn: sqlite3.Connection, now: datetime) -> dict[str, Any]:
@@ -2951,7 +3041,7 @@ def sweep_board(conn: sqlite3.Connection, now: datetime) -> dict[str, Any]:
     stale = _iso(now - timedelta(minutes=30))
     sweep = db.kv_get(conn, "last_sweep")
     running = sweep_running(conn, now) is not None
-    warnings = unlinked_warnings(conn)
+    warnings = newer_database_warnings(conn) + unlinked_warnings(conn)
     if sweep is not None and not sweep["finished_at"] and not running:
         warnings += stopped_sweep_warnings(conn, sweep, now)
     return {
@@ -3257,8 +3347,9 @@ def stop_forgotten_timer(conn: sqlite3.Connection, now: datetime) -> None:
     """Activity reached Cockpit at `now` (a page's input or its running timer on screen) while a timer ran after more
     than an hour without any (SPEC TRACK-5): the page should have stopped it at the last activity and did not, so
     Cockpit stops it then, as the page's stop does (`stop_away`). The page then runs the timer on from the next
-    input, as for any return after more than an hour, with Return's toast and Undo. Logs an error, since a page
-    missed the stretch. Call it before the report notes its activity."""
+    input, as for any return after more than an hour, with Return's toast and Undo. Logs a warning: the usual cause is a
+    device asleep or a tab the browser froze, where no page script runs, so this stop is the designed backstop.
+    Call it before the report notes its activity."""
     with db.transaction(conn):
         span = conn.execute("SELECT id, step_id, started_at FROM time_spans WHERE ended_at IS NULL").fetchone()
         if span is None:
@@ -3270,8 +3361,8 @@ def stop_forgotten_timer(conn: sqlite3.Connection, now: datetime) -> None:
         conn.execute("UPDATE time_spans SET ended_at = ?, ended_by = 'away' WHERE id = ?", (last, span["id"]))
         if _untimeable(conn, get_step(conn, span["step_id"])) is None:
             db.kv_set(conn, "away", {"id": uuid.uuid4().hex, "span_id": span["id"], "step_id": span["step_id"], "since": last})
-        log.error("step %s's timer ran without activity from %s until %s and no page stopped it; it now ends at %s",
-                  span["step_id"], last, _iso(now), last)
+        log.warning("step %s's timer ran without activity from %s until %s and no page stopped it; it now ends at %s",
+                    span["step_id"], last, _iso(now), last)
     release_held(conn)
 
 
@@ -3803,9 +3894,10 @@ def _stronger_first(conn: sqlite3.Connection, now: datetime, top: dict[str, Any]
 
 def _movable(step: dict[str, Any], held: set[int], now: datetime) -> bool:
     """A queued step another step may take the place of: not one whose timer ran in its place or the user opened
-    there or that holds unsent words (`held`, from `_kept_in_place`), not one the user took or snoozed (also once the snooze woke it), and
-    not one useful only until a time that still runs (SPEC NEXT-60)."""
-    return step["id"] not in held and not rank.taken(step) and not step["snoozed_until"] and not rank.expiring(step, now)
+    there or that holds unsent words (`held`, from `_kept_in_place`), not one the user took, and not one useful only
+    until a time that still runs (SPEC NEXT-60). A snooze keeps a place only while it sleeps: once it woke, a
+    stronger step takes the place like any other's (SPEC RANK-19)."""
+    return step["id"] not in held and not rank.taken(step) and not rank.expiring(step, now)
 
 
 def _swap(conn: sqlite3.Connection, pairs: list[tuple[dict[str, Any], dict[str, Any]]], now: datetime) -> None:
@@ -3973,7 +4065,7 @@ def step_action(
     ready next. `withdraw` takes an open step out of the queue until an agent
     puts it again; `yield` swaps a queued step with the strongest ready-next step,
     which must outrank it (409 otherwise); the yielded step keeps its text;
-    a step the user snoozed, took or opened in its place, one whose time runs (`expires_at`) and one holding the
+    a step the user took or opened in its place, one whose time runs (`expires_at`) and one holding the
     user's unsent words keep their places (409). `return`
     gives a step the user handed to an agent back to ready next (the agent returns
     it, or the user takes it back); closing or withdrawing it ends the hand-off too.
@@ -4078,8 +4170,6 @@ def step_action(
             queued = _ranked_open(conn, _items_with_open_steps(conn), now_moment)["queue"]
             if step_id not in {other["id"] for other in queued}:
                 raise Conflict(f"step {step_id} has no place in {user_name()}'s queue")
-            if step["snoozed_until"]:
-                raise Conflict(f"step {step_id} has {user_name()}'s snooze; it keeps its place")
             if rank.taken(step):
                 raise Conflict(f"{user_name()} took step {step_id} to the top of their queue; it keeps its place")
             if rank.expiring(step, now_moment):
@@ -5352,7 +5442,7 @@ def still_offered(conn: sqlite3.Connection, provider: str | None,
     offered = config.SESSION_OPTIONS[runs]
     allowed = {
         "model": [name for name, _ in db.session_models(conn, runs)],
-        "effort": offered["efforts"],
+        "effort": config.session_efforts(runs, chosen.get("model") or offered["models"][0][0]),
         "account": [each.name for each in accounts.in_use(config.ACCOUNTS, [])] if runs == "claude" else [],
         "speed": [each["name"] for each in config.session_speeds(runs, chosen.get("model") or offered["models"][0][0])],
     }
@@ -5374,8 +5464,8 @@ def start_options(conn: sqlite3.Connection, provider: str | None,
     model, effort, account, speed = (chosen.get(key) for key in START_OPTION_KEYS)
     if model is not None and model not in [name for name, _ in db.session_models(conn, runs)]:
         raise Invalid(f"{runs} offers no model {model}")
-    if effort is not None and effort not in offered["efforts"]:
-        raise Invalid(f"{runs} offers no effort {effort}")
+    if effort is not None and effort not in config.session_efforts(runs, model or offered["models"][0][0]):
+        raise Invalid(f"{runs} model {model or offered['models'][0][0]} offers no effort {effort}")
     if account is not None:
         if runs != "claude":
             raise Invalid("only a Claude session picks its account")
@@ -5481,6 +5571,63 @@ def create_message(
     if session_id is not None:
         _revive_archives(conn, session_id)
     return get_message(conn, cursor.lastrowid)  # ty: ignore[invalid-argument-type]
+
+
+# How the model picker weighs the user's past picks (SPEC SESSION-22): a pick counts one point, halving every five
+# days, so picks older than two months no longer count.
+PICK_HALF_LIFE_DAYS = 5
+PICK_WINDOW_DAYS = 60
+MODEL_PICKER_KEY = "model_picker"
+
+
+def model_pick_scores(conn: sqlite3.Connection, now: datetime) -> dict[str, float]:
+    """Each model's weight from the sessions the user started on it and the replies that moved a session to it, keyed
+    `provider/model`. A new session left at the defaults counts for the default model of the default provider."""
+    setup = config.setup()
+    scores: dict[str, float] = {}
+    since = (now - timedelta(days=PICK_WINDOW_DAYS)).isoformat()
+    # The WHERE clause matches messages_model_choice's word for word, as a partial index needs.
+    for provider, model, created_at in conn.execute(
+        "SELECT provider, json_extract(new_options, '$.model'), created_at FROM messages"
+        " INDEXED BY messages_model_choice WHERE state = 'sent'"
+        " AND (via = 'new' OR json_extract(new_options, '$.model') IS NOT NULL) AND session_id IS NOT NULL"
+        " AND author = 'user' AND created_at >= ?",
+        (since,),
+    ):
+        runs = provider or setup.default_provider
+        if runs not in setup.providers:
+            continue
+        key = f"{runs}/{model or config.SESSION_OPTIONS[runs]['models'][0][0]}"
+        age_days = (now - datetime.fromisoformat(created_at)).total_seconds() / 86400
+        scores[key] = scores.get(key, 0.0) + 0.5 ** (age_days / PICK_HALF_LIFE_DAYS)
+    return scores
+
+
+def model_picker(conn: sqlite3.Connection) -> dict[str, Any]:
+    """The user's starred models, each `provider/model`, and the one new sessions start on (SPEC SESSION-22)."""
+    return db.kv_get(conn, MODEL_PICKER_KEY) or {"favorites": [], "default": None, "at": 0}
+
+
+def set_model_picker(conn: sqlite3.Connection, favorites: list[str], default: str | None, at: int) -> dict[str, Any]:
+    """Keep the stars the page sent, unless it already has a change made later (`at`, the page's clock in ms): pages
+    resend unconfirmed changes, so an older one can arrive after a newer one. Only a newly starred model must be one
+    Cockpit offers: a starred model it stopped offering stays starred until the user takes the star off."""
+    with db.transaction(conn):
+        stored = model_picker(conn)
+        if at <= stored["at"]:
+            return stored
+        setup = config.setup()
+        for each in set(favorites) - set(stored["favorites"]):
+            provider, _, model = each.partition("/")
+            if provider not in setup.providers or model not in [name for name, _ in db.session_models(conn, provider)]:
+                raise Invalid(f"no model {each} to star")
+        if len(set(favorites)) != len(favorites):
+            raise Invalid("a model is starred twice")
+        if default is not None and default not in favorites:
+            raise Invalid("the default model must be starred")
+        kept = {"favorites": favorites, "default": default, "at": at}
+        db.kv_set(conn, MODEL_PICKER_KEY, kept)
+        return kept
 
 
 def chosen_models(conn: sqlite3.Connection, session_ids: list[str]) -> dict[str, spend.ModelChoices]:
@@ -7212,7 +7359,7 @@ def page_state(
     }
     sweep = db.kv_get(conn, "last_sweep")
     running = sweep_running(conn, now) is not None
-    state_warnings = list(warnings) + unlinked_warnings(conn)
+    state_warnings = list(warnings) + newer_database_warnings(conn) + unlinked_warnings(conn)
     closed_recently = _closed_recently(conn, now, refs)
     closed = closed_by_user(conn, now)
     if sweep is not None and not sweep["finished_at"] and not running:

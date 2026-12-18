@@ -7,7 +7,9 @@
 // - once the start-up deadline passes, the store stops with one logged error, and the waiting edit and read go to
 //   Cockpit;
 // - a storage that opens after the deadline is closed again, and nothing is read from it;
-// - a storage that opens in time starts as before, with what it held, and logs nothing when the deadline time comes.
+// - a storage that opens in time starts as before, with what it held, and logs nothing when the deadline time comes;
+// - Sign out after a failed start deletes this sign-in's storage on the device, and goes on with one logged error
+//   when the browser leaves that deletion unanswered too, keeping the owner mark so a later start deletes it.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs"), path = require("node:path"), vm = require("node:vm");
@@ -19,12 +21,12 @@ const settledWithin = (promise, ms) => Promise.race([promise.then((value) => ({ 
 // A page whose storage answers only when the test says so. Timers of a second or more wait for `pass()`.
 function page() {
   const until = Math.floor(Date.now() / 1000) + 3600;
-  const storage = new Map(), errors = [], long = [], opens = [];
+  const storage = new Map(), errors = [], long = [], opens = [], deletes = [];
   const context = vm.createContext({
     document: { documentElement: { dataset: { offlineUser: owner, offlineUntil: String(until) } }, readyState: "complete", querySelector: () => null, addEventListener() {}, dispatchEvent() {} },
     navigator: { onLine: true }, location: { origin: "https://cockpit.test", href: "https://cockpit.test/" },
     localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: (key) => storage.delete(key) },
-    indexedDB: { open() { const request = {}; opens.push(request); return request; } },
+    indexedDB: { open() { const request = {}; opens.push(request); return request; }, deleteDatabase(name) { const request = { name }; deletes.push(request); return request; } },
     BroadcastChannel: class { postMessage() {} },
     fetch: () => new Promise(() => {}), addEventListener() {}, dispatchEvent() {},
     setTimeout: (run, ms, ...rest) => {
@@ -46,7 +48,7 @@ function page() {
     prepare: (path) => { if (path.startsWith("/api/example/")) throw new Error("this check sends no edit to a storage"); return null; },
   });
   const pass = () => { for (const timer of long.splice(0)) if (!timer.cleared) timer.run(); };
-  return { store: context.CockpitOffline, errors, opens, long, pass };
+  return { store: context.CockpitOffline, errors, opens, deletes, long, pass, storage };
 }
 
 // A storage holding `reads`, counting how often it is closed.
@@ -101,5 +103,24 @@ function database(reads) {
     assert.equal(held.closed, 0);
     assert.deepEqual(errors, []);
   }
-  console.log("pass: with the storage's open unanswered a step's action goes to Cockpit at once; past the deadline the store stops with one error and the waiting edit and read go to Cockpit; a late storage is closed unread; a storage in time starts as before");
+  for (const answered of [true, false]) {
+    const { store, errors, deletes, pass, storage } = page();
+    await tick();
+    pass();
+    await settledWithin(store.ready, 500);
+    assert.equal(store.status().stopped, true);
+    assert.equal(storage.get("cockpit.offline-owner"), store.scope);
+    const signOut = store.forget();
+    await tick();
+    assert.deepEqual(deletes.map((request) => request.name), [`cockpit-offline-v1-${store.scope}`], "Sign out after a failed start left this sign-in's storage on the device");
+    if (answered) deletes[0].onsuccess();
+    else pass();
+    assert.notEqual(await settledWithin(signOut, 500), null, "Sign out waited for a deletion the browser left unanswered");
+    assert.equal(storage.get("cockpit.offline-owner"), answered ? undefined : store.scope);
+    assert.equal(errors.length, answered ? 1 : 2, `errors: ${errors}`);
+    if (!answered) assert.match(errors[1], /did not delete this device's storage within 3 seconds/);
+    await store.forget();
+    assert.equal(deletes.length, 1, "a second forget deleted the storage again");
+  }
+  console.log("pass: with the storage's open unanswered a step's action goes to Cockpit at once; past the deadline the store stops with one error and the waiting edit and read go to Cockpit; a late storage is closed unread; a storage in time starts as before; Sign out after a failed start deletes the device's copy, without waiting on an unanswered deletion");
 })().catch((error) => { console.error(error); process.exitCode = 1; }).finally(() => process.exit());

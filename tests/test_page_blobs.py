@@ -6,6 +6,7 @@ import base64
 import hashlib
 import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -76,7 +77,7 @@ def test_a_page_s_big_images_go_to_files_and_every_read_gets_the_same_bytes_back
     assert len(stored) < 2000
     assert (world.db_path.parent / "page-blobs" / sha(BIG)).read_text() == BIG
 
-    assert world.client.get(f"/pages/{page['id']}").text == html
+    assert world.client.get(f"/api/item-pages/{page['id']}/html").text == html
     # The figure view wraps the page, so it carries the images rather than the page verbatim.
     figure = world.client.get(f"/pages/{page['id']}/figure").text
     assert BIG in figure and OTHER in figure and page_blobs.MARK not in figure
@@ -88,7 +89,7 @@ def test_a_page_s_big_images_go_to_files_and_every_read_gets_the_same_bytes_back
                                       headers=world.agent("app-pr"))
     assert updated.status_code == 200, updated.text
     assert updated.json()["size"] == len(new.encode())
-    assert world.client.get(f"/pages/{page['id']}").text == new
+    assert world.client.get(f"/api/item-pages/{page['id']}/html").text == new
     assert stored_row(world, page["id"])[1] == sorted([sha(OTHER), sha(payload("chart", 12_000))])
 
     # Anyone with the public link gets the same bytes.
@@ -100,7 +101,7 @@ def test_a_page_s_big_images_go_to_files_and_every_read_gets_the_same_bytes_back
 
     # The same image on a second page is one file.
     second = add_page(world, item["id"], "app-pr", "Again", page_html(OTHER)).json()
-    assert world.client.get(f"/pages/{second['id']}").text == page_html(OTHER)
+    assert world.client.get(f"/api/item-pages/{second['id']}/html").text == page_html(OTHER)
     assert blob_files(world) == {sha(BIG), sha(OTHER), sha(payload("chart", 12_000))}
 
     # Removing a page drops its list of files with it.
@@ -118,7 +119,7 @@ def test_the_user_s_long_added_text_keeps_its_big_inline_data_as_a_file(world: W
     [page] = add_item(world, text)["pages"]
     stored, digests = stored_row(world, page["id"])
     assert digests == [sha(BIG)] and BIG not in stored
-    assert world.client.get(f"/pages/{page['id']}").text == store._text_page(text)
+    assert world.client.get(f"/api/item-pages/{page['id']}/html").text == store._text_page(text)
 
 
 def test_a_page_without_big_inline_data_or_one_with_the_marker_is_stored_as_written(world: World) -> None:
@@ -126,13 +127,13 @@ def test_a_page_without_big_inline_data_or_one_with_the_marker_is_stored_as_writ
     plain = page_html(SMALL) + "<p>" + "words " * 2000 + "</p>"
     page = add_page(world, item["id"], "app-pr", "Plain", plain).json()
     assert stored_row(world, page["id"]) == (plain, [])
-    assert world.client.get(f"/pages/{page['id']}").text == plain
+    assert world.client.get(f"/api/item-pages/{page['id']}/html").text == plain
 
     # A page that already says the marker keeps every byte in the database, its images too.
     marked = page_html(BIG) + f"<p>{page_blobs.MARK}{sha(BIG)}</p>"
     page = add_page(world, item["id"], "app-pr", "Marked", marked).json()
     assert stored_row(world, page["id"]) == (marked, [])
-    assert world.client.get(f"/pages/{page['id']}").text == marked
+    assert world.client.get(f"/api/item-pages/{page['id']}/html").text == marked
     assert blob_files(world) == set()
 
 
@@ -189,7 +190,7 @@ def test_the_move_takes_existing_pages_images_out_one_page_at_a_time_and_can_run
     assert page_states(world) == before  # the move is no edit: same revision, time and size
     for page_id, html in pages.items():
         assert read_page(world, page_id) == html
-        assert world.client.get(f"/pages/{page_id}").text == html
+        assert world.client.get(f"/api/item-pages/{page_id}/html").text == html
     assert blob_files(world) == {sha(BIG), sha(OTHER), sha(payload("third", 5000))}
 
     again = page_blobs.move_existing(world.db_path)
@@ -299,7 +300,7 @@ def test_an_image_file_goes_once_neither_the_database_nor_a_kept_backup_uses_it(
     kept.unlink()
     assert page_blobs.remove_unused(world.db_path, sorted(backups.glob("cockpit-*.db"))) == 1
     assert blob_files(world) == {sha(OTHER), fresh.name}
-    assert world.client.get(f"/pages/{page['id']}").text == page_html(OTHER)
+    assert world.client.get(f"/api/item-pages/{page['id']}/html").text == page_html(OTHER)
     # Opening a backup to read it leaves no files beside it.
     assert sorted(path.name for path in backups.iterdir()) == ["cockpit-2026-11-30.db"]
 
@@ -321,7 +322,7 @@ def test_an_image_a_page_write_reuses_while_unused_files_go_survives(world: Worl
     monkeypatch.setattr(page_blobs, "prepared", clean_up_meanwhile)
     again = add_page(world, item["id"], "app-pr", "Again", page_html(BIG)).json()
     monkeypatch.setattr(page_blobs, "prepared", prepared)
-    assert world.client.get(f"/pages/{again['id']}").text == page_html(BIG)
+    assert world.client.get(f"/api/item-pages/{again['id']}/html").text == page_html(BIG)
     assert sha(BIG) in blob_files(world)
 
 
@@ -339,7 +340,87 @@ def test_an_image_file_a_page_write_just_wrote_survives_the_clean_up(world: Worl
     added = add_page(world, item["id"], "app-pr", "Report", page_html(BIG))
     monkeypatch.setattr(page_blobs, "_fsync_folder", fsync_folder)
     assert added.status_code == 200, added.text
-    assert world.client.get(f"/pages/{added.json()['id']}").text == page_html(BIG)
+    assert world.client.get(f"/api/item-pages/{added.json()['id']}/html").text == page_html(BIG)
+
+
+def test_a_reused_image_file_the_clean_up_found_old_just_before_the_write_reused_it_survives(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = put_item(world)
+    page = add_page(world, item["id"], "app-pr", "Report", page_html(BIG)).json()
+    agent_client(world).put(f"/api/item-pages/{page['id']}", json={"title": "Now", "html": page_html(OTHER)},
+                            headers=world.agent("app-pr"))
+    age_blob_files(world)
+    reused = world.db_path.parent / "page-blobs" / sha(BIG)
+    save, unlink = page_blobs._save, Path.unlink
+    aged_read, refreshed = threading.Event(), threading.Event()
+
+    def unlink_after_the_refresh(path: Path, missing_ok: bool = False) -> None:
+        if path == reused:
+            aged_read.set()
+            assert refreshed.wait(10)
+        unlink(path, missing_ok)
+
+    clean_up = threading.Thread(target=page_blobs.remove_unused, args=(world.db_path, []))
+
+    def save_while_the_clean_up_removes(where: Path, payloads: dict[str, str]) -> int:
+        if clean_up.ident is not None:
+            return save(where, payloads)
+        clean_up.start()
+        assert aged_read.wait(10)
+        written = save(where, payloads)
+        refreshed.set()
+        clean_up.join(10)
+        return written
+
+    # The clean-up reads the old file's age, the write refreshes it, then the clean-up removes it before the
+    # write reads its files back.
+    monkeypatch.setattr(Path, "unlink", unlink_after_the_refresh)
+    monkeypatch.setattr(page_blobs, "_save", save_while_the_clean_up_removes)
+    again = add_page(world, item["id"], "app-pr", "Again", page_html(BIG))
+    monkeypatch.setattr(page_blobs, "_save", save)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert not clean_up.is_alive()
+    assert again.status_code == 200, again.text
+    assert world.client.get(f"/api/item-pages/{again.json()['id']}/html").text == page_html(BIG)
+
+
+def test_the_clean_up_puts_the_database_s_log_on_disk_before_it_removes_a_file(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = put_item(world)
+    page = add_page(world, item["id"], "app-pr", "Report", page_html(BIG)).json()
+    # A commit that a power cut could still undo drops the page's last use of BIG.
+    agent_client(world).put(f"/api/item-pages/{page['id']}", json={"title": "Now", "html": page_html(OTHER)},
+                            headers=world.agent("app-pr"))
+    age_blob_files(world)
+    events: list[str] = []
+    opened: dict[int, str] = {}
+    open_, fsync, unlink = os.open, os.fsync, Path.unlink
+
+    def recorded_open(path: str | Path, flags: int, mode: int = 0o777) -> int:
+        handle = open_(path, flags, mode)
+        opened[handle] = str(path)
+        return handle
+
+    def recorded_fsync(handle: int) -> None:
+        events.append(f"fsync {opened[handle]}")
+        fsync(handle)
+
+    def recorded_unlink(path: Path, missing_ok: bool = False) -> None:
+        events.append(f"unlink {path}")
+        unlink(path, missing_ok)
+
+    monkeypatch.setattr(os, "open", recorded_open)
+    monkeypatch.setattr(os, "fsync", recorded_fsync)
+    monkeypatch.setattr(Path, "unlink", recorded_unlink)
+    assert page_blobs.remove_unused(world.db_path, []) == 1
+    monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "open", open_)
+    removed = events.index(f"unlink {world.db_path.parent / 'page-blobs' / sha(BIG)}")
+    assert f"fsync {world.db_path}-wal" in events[:removed]
+    assert f"fsync {world.db_path.parent}" in events[:removed]
 
 
 def test_the_daily_backup_removes_the_image_files_nothing_uses(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

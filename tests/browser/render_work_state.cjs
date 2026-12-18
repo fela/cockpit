@@ -33,6 +33,7 @@ async function usageChecks() {
     logError: (_label, error) => { throw error; }, Motion: { redraw: (work) => work() }, renderBanner: noop,
   });
   w.run(part("app.js", "let usageGeneration =", "function usagePill("));
+  w.run(part("app.js", "function withPickerFields(state)", "async function refresh(saved = null)"));
   w.run(part("app.js", "async function refresh(saved = null)", "// Resolves to whether the work went through."));
   w.run(part("app.js", "function drawnPrint(state)", "// `keepFocused`"));
   w.context.safeRender = () => { calls.render++; w.run("renderUsage(ui.state)"); };
@@ -45,12 +46,13 @@ async function usageChecks() {
   state = { ...state, local_now: "Thu 12:01" };
   await w.run("refresh()");
   assert.deepEqual(calls, { usage: 3, render: 2 }, "the server's new minute left the board as it was");
-  // Nothing draws the user's input count or the oldest step's wait (SPEC UI-94).
+  // Nothing draws the user's input count, the oldest step's wait (SPEC UI-94) or the model picker's decaying scores.
   const drawnBefore = w.run("drawnPrint(ui.state)");
-  state = { ...state, input: { last: "2026-01-01T00:00:00Z", count: 4 }, oldest_waiting_minutes: 7 };
+  state = { ...state, input: { last: "2026-01-01T00:00:00Z", count: 4 }, oldest_waiting_minutes: 7, model_picks: { "claude/opus": 0.93 } };
   await w.run("refresh()");
   assert.deepEqual(calls, { usage: 3, render: 2 }, "a part nothing shows redrew the board");
   assert.equal(ui.state.input.count, 4, "the idle check reads an old input count");
+  assert.equal(ui.state.model_picks["claude/opus"], 0.93, "the model picker reads old scores");
   assert.equal(w.run("drawnPrint(ui.state)"), drawnBefore, "a part nothing shows counts as not drawn yet");
   w.context.safeRender = () => { ui.pendingRender = true; };
   state = { ...state, queue: [1], usage: { accounts: [2] } };

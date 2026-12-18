@@ -92,6 +92,7 @@ IN_FLIGHT_WORDS = {
     "local_workflow": "a workflow",
     "monitor_mcp": "a Monitor",
     "monitor_ws": "a Monitor",
+    "monitor": "a Monitor",
     "remote_agent": "a remote agent",
     "in_process_teammate": "a teammate",
     "mcp_task": "an MCP task",
@@ -283,6 +284,14 @@ def transcript_paths(session_id: str) -> list[Path]:
     transcripts several times, and on a busy host one search of the folders takes about 8 ms, so the answer comes
     from a listing at most TRANSCRIPTS_SECONDS old."""
     return list(_listing(TRANSCRIPTS_SECONDS).get(session_id, []))
+
+
+def has_conversation(session_id: str) -> bool:
+    """Whether Claude still keeps the session's conversation, so `--resume` can continue it. Searched afresh: Claude
+    Code deletes a conversation 30 days after its last message, yet `claude agents` still lists its session. Each other
+    account's folder too: while its mount of the shared one is missing, its sessions write there."""
+    folders = [PROJECTS_DIR, *(each.folder / "projects" for each in config.ACCOUNTS if not each.default)]
+    return any(any(folder.glob(f"*/{session_id}.jsonl")) for folder in folders)
 
 
 def _newest_transcript(session_id: str, max_age: float) -> tuple[Path, os.stat_result] | None:

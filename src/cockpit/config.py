@@ -116,15 +116,10 @@ SESSION_OPTIONS: dict[str, dict[str, Any]] = {
         "effort": "high",
     },
     "codex": {
-        "models": [("gpt-6.2-sol", "GPT-6.2 Sol"), ("gpt-6.1-terra", "GPT-6.1 Terra"), ("gpt-6-luna", "GPT-6 Luna"),
-                   ("gpt-6.2-astra", "GPT-6.2 Astra")],
-        "efforts": ["low", "medium", "high", "xhigh"],
+        "models": [("gpt-6.3-astra", "GPT-6.3 Astra"), ("gpt-6.2-sol", "GPT-6.2 Sol"), ("gpt-6.1-terra", "GPT-6.1 Terra"),
+                   ("gpt-6-luna", "GPT-6 Luna"), ("gpt-6.2-astra", "GPT-6.2 Astra")],
+        "efforts": ["low", "medium", "high", "xhigh", "max"],
         "effort": "high",
-        "speeds": [
-            {"name": "standard", "label": "Standard", "hint": "default"},
-            {"name": "fast", "label": "Fast", "hint": "2.5× included usage"},
-            {"name": "ultrafast", "label": "Ultrafast", "hint": "8× included usage · Pro $500"},
-        ],
     },
     # The ACP agents (acp_agent.py, SPEC SESSION-30) pick no effort. "default" uses the CLI's own model choice.
     # For Antigravity ("gemini"), db.session_models also adds the models reported for the signed-in Google account.
@@ -139,6 +134,29 @@ SESSION_OPTIONS: dict[str, dict[str, Any]] = {
         "effort": None,
     },
 }
+# The efforts a model takes beyond its provider's list above, as `codex debug models` listed them.
+MODEL_EXTRA_EFFORTS: dict[str, list[str]] = {
+    "gpt-6.3-astra": ["ultra", "persistent"],
+    "gpt-6.2-sol": ["ultra"],
+    "gpt-6.2-astra": ["ultra"],
+    "gpt-6.1-terra": ["ultra"],
+}
+# When each model came out, as published by its maker. The model picker counts a recent release towards recommending it
+# and sorts newest first (SPEC SESSION-22); a model missing here, such as "default", sorts last.
+MODEL_RELEASED: dict[str, str] = {
+    "claude-opus-5-5": "2026-09-22",
+    "claude-sonnet-5-5": "2026-09-28",
+    "claude-haiku-5-5": "2026-10-07",
+    "claude-fable-5-2": "2026-11-09",
+    "gpt-6-luna": "2026-09-22",
+    "gpt-6.1-terra": "2026-10-26",
+    "gpt-6.2-sol": "2026-11-17",
+    "gpt-6.2-astra": "2026-11-17",
+    "gpt-6.3-astra": "2026-12-11",
+    "gemini-4-carbon": "2026-11-10",
+    "gemini-4-hydrogen": "2026-11-12",
+    "gemini-4-neon": "2026-11-18",
+}
 # Every provider a session can run on, and what the page and messages call each. Claude and Codex have integrations
 # of their own; the others are driven over the Agent Client Protocol (ACP_PROVIDERS, acp_agent.py).
 PROVIDERS = ("claude", "codex", "gemini", "grok")
@@ -146,10 +164,24 @@ PROVIDER_NAMES = {"claude": "Claude", "codex": "Codex", "gemini": "Gemini", "gro
 ACP_PROVIDERS = ("gemini", "grok")
 
 
+def session_efforts(provider: str, model: str) -> list[str]:
+    """The reasoning efforts `model` takes, in rising order."""
+    return SESSION_OPTIONS[provider]["efforts"] + MODEL_EXTRA_EFFORTS.get(model, [])
+
+
 def session_speeds(provider: str, model: str) -> list[dict[str, str]]:
     """The speeds supported by this model; Ultrafast also needs an eligible provider account."""
-    return [speed for speed in SESSION_OPTIONS[provider].get("speeds", [])
-            if speed["name"] != "ultrafast" or model in ("gpt-6.2-sol", "gpt-6.2-astra")]
+    if provider != "codex":
+        return []
+    ultrafast = model in ("gpt-6.2-sol", "gpt-6.2-astra")
+    fast_multiplier = "2×" if ultrafast or model == "gpt-6.3-astra" else "2.5×"
+    speeds = [
+        {"name": "standard", "label": "Standard", "hint": "default"},
+        {"name": "fast", "label": "Fast", "hint": f"{fast_multiplier} included usage"},
+    ]
+    if ultrafast:
+        speeds.append({"name": "ultrafast", "label": "Ultrafast", "hint": "6× included usage · Pro $500"})
+    return speeds
 
 
 def validate_speed(provider: str, model: str, speed: str | None) -> None:

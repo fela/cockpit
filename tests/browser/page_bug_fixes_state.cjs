@@ -347,6 +347,18 @@ check("the saved page reads as last known once it has shown for OFFLINE_NOTE_MS,
   assert.equal(w.run("lastKnown()"), null, "a saved page shown again waits OFFLINE_NOTE_MS again");
 });
 
+check("a text cut just after the first half of an emoji drops that half", () => {
+  for (const [file, from, to] of [
+    ["app.js", "function clip(text, length)", "// The parts of a line"],
+    ["feedback.js", "  function clip(text, length)", "  // The page's own toast"],
+    ["page-comments.js", "  const clip = (text, length)", "  const isText ="],
+  ]) {
+    const w = world();
+    w.run(part(file, from, to));
+    assert.equal(w.run(`clip(${JSON.stringify(`${"a".repeat(598)}😀 and more`)}, 600)`), `${"a".repeat(598)}…`, `${file} keeps half an emoji`);
+  }
+});
+
 (async () => {
   const failures = [];
   for (const [name, body] of tests) {

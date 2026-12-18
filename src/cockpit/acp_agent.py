@@ -50,6 +50,11 @@ log = logging.getLogger(__name__)
 PROTOCOL_VERSION = 1
 # How long a request other than a prompt may take before Cockpit gives up on it.
 REQUEST_SECONDS = 60
+# How long a cancelled turn may take to end before Cockpit gives up on it (AcpAgent.interrupt).
+CANCEL_SECONDS = 30
+# How long every session on an Antigravity process must have sent nothing before Cockpit closes the process for
+# ignoring a cancel (AcpAgent._still_working), as T3 Code waits on work it sees progressing.
+STUCK_QUIET_SECONDS = 5 * 60
 # What the session log says of a call in place of its title, which can hold the command and its secrets (the Gemini CLI
 # titles a shell call with its command): the call's ACP status in words.
 STATUS_LABELS = {"pending": "pending", "in_progress": "running", "completed": "done", "failed": "failed"}
@@ -91,6 +96,19 @@ class LateTurn:
 class AcpError(CodexError):
     """An ACP request failed; a timed-out mutation may have reached the agent. A CodexError, so delivery and the
     page treat it as they treat Codex's."""
+
+
+class StillWorking(AcpError):
+    """Antigravity ignored the cancel of a waited message's turn, but one of its sessions still runs a command or
+    waits for the user's answer, or it sent an update lately, so its process stays and the message waits."""
+
+
+class CancelIgnored(AcpError):
+    """The agent did not end a cancelled turn within CANCEL_SECONDS; `connection` is its process."""
+
+    def __init__(self, label: str, connection: Connection) -> None:
+        super().__init__(f"{label} has not confirmed the cancelled turn ended; no new prompt was sent")
+        self.connection = connection
 
 
 def _refusal(name: str, error: Any) -> str:
@@ -187,6 +205,8 @@ class Connection:
         self.auth_methods: list[str] = []
         # Set once the agent's stdout ends: a process that closed it but lives on answers nothing more.
         self.closed = False
+        # When the process last sent a session update, its start counting as one (AcpAgent._still_working).
+        self.last_update = time.monotonic()
 
     def start(self) -> None:
         try:
@@ -608,6 +628,9 @@ class AcpAgent:
         self._reply: dict[str, list[str]] = {}
         self._unsaid: dict[str, list[str]] = {}
         self._calls: dict[tuple[str, str], int] = {}
+        # The rows of the calls each session's running turn started; _calls keeps a call after its turn for its late
+        # updates.
+        self._turn_calls: dict[str, list[int]] = {}
         # Sessions being loaded: the agent replays their history, which acp_log holds already.
         self._loading: set[str] = set()
         # Sessions being stopped: from Stop's interrupt until it lets the session go, no late turn starts, so no
@@ -928,12 +951,21 @@ class AcpAgent:
         if row is None:
             raise AcpError(f"{self.label} session {session_id} is not owned by Cockpit")
         if restart:
-            self.interrupt(session_id)
+            try:
+                self.interrupt(session_id)
+            except CancelIgnored as exc:
+                if self.provider != "gemini":
+                    raise
+                why = self._still_working(exc.connection)
+                if why:
+                    self._save(session_id, detail=why)
+                    raise StillWorking(why) from exc
+                self._close_stuck(session_id, exc.connection)
         connection = self._ensure_loaded(session_id, row)
         at = _now()
         with self._lock:
             if session_id in self._active:
-                raise AcpError(f"{self.label} is still working; wait for the current turn or use Send now")
+                raise AcpError(f"{self.label} is still working; wait for the current turn")
             self._active[session_id] = db.now_iso()
             self._reply[session_id], self._unsaid[session_id] = [], []
             self._prompts[session_id] = prompt_turn = object()
@@ -954,6 +986,7 @@ class AcpAgent:
                     finally:
                         self._active.pop(session_id)
                         self._prompts.pop(session_id)
+                        self._turn_calls.pop(session_id, None)
                         self._ended.notify_all()
             raise
 
@@ -1014,6 +1047,7 @@ class AcpAgent:
         with self._ended:
             self._active.pop(session_id, None)
             self._prompts.pop(session_id, None)
+            self._turn_calls.pop(session_id, None)
             self._reply.pop(session_id, None)
             self._unsaid.pop(session_id, None)
             self._cancelling.discard(session_id)
@@ -1122,8 +1156,8 @@ class AcpAgent:
         if late:
             return
         with self._ended:
-            if not self._ended.wait_for(lambda: session_id not in self._active, timeout=30):
-                raise AcpError(f"{self.label} has not confirmed the cancelled turn ended; no new prompt was sent")
+            if not self._ended.wait_for(lambda: session_id not in self._active, timeout=CANCEL_SECONDS):
+                raise CancelIgnored(self.label, connection)
 
     def stop(self, session_id: str) -> None:
         """Interrupt, then let go of the session. No late reply begins between the two (_stopping), so Cockpit allows
@@ -1145,6 +1179,39 @@ class AcpAgent:
             self._calls = {key: row for key, row in self._calls.items() if key[0] != session_id}
         if late:
             self._turn_ended(session_id, {"result": {"stopReason": "cancelled"}})
+
+    def _still_working(self, connection: Connection) -> str:
+        """Why the process that ignored a cancel stays, or "" when it may close: another session it serves waits on
+        the user's answer to a request, a running turn of a session it serves still runs a shell command, or it sent an
+        update within STUCK_QUIET_SECONDS. A read or edit still marked running after that long has hung, so it holds
+        nothing; so does a call an ended turn left marked running."""
+        with self._lock:
+            if any(each is connection for each in self._pending_on.values()):
+                return (f"{self.label} ignored the cancel while another session on its process waits for your answer;"
+                        " your message waits for it")
+            served = {sid for sid, each in self._loaded.items() if each is connection}
+            rows = [row for sid in served for row in self._turn_calls.get(sid, [])]
+        conn = self._db()
+        try:
+            parts = [json.loads(found["part"]) for found in conn.execute(
+                f"SELECT part FROM acp_log WHERE id IN ({','.join('?' * len(rows))})", rows).fetchall()]
+        finally:
+            conn.close()
+        if any(part.get("tool_name") == "execute" and part.get("title") == STATUS_LABELS["in_progress"] for part in parts):
+            return f"{self.label} ignored the cancel while a command runs; your message waits for it"
+        if time.monotonic() - connection.last_update < STUCK_QUIET_SECONDS:
+            return (f"{self.label} ignored the cancel but sent updates in the last {STUCK_QUIET_SECONDS // 60}"
+                    " minutes; your message waits")
+        return ""
+
+    def _close_stuck(self, session_id: str, connection: Connection) -> None:
+        """Close the Antigravity process that ignored the cancel of a message that waited out the turn, so the message
+        loads the session in a fresh one, as T3 Code restarts Antigravity on Stop. Turns of other sessions on that
+        process fail as when it crashes."""
+        log.warning("%s ignored the cancel of session %s for %g seconds; its process is closed", self.label, session_id,
+                    CANCEL_SECONDS)
+        connection.close()
+        self._disconnected(connection, "")
 
     def log(self, session_id: str) -> dict[str, Any]:
         """The end of the session's conversation in sessions.session_log's shape, for the session view (VIEW-26)."""
@@ -1262,6 +1329,7 @@ class AcpAgent:
                 connection.write({"id": message["id"], "error": {"code": -32601,
                                                                  "message": f"Cockpit does not support {method}"}})
         elif method == "session/update":
+            connection.last_update = time.monotonic()
             self._update(connection, params.get("sessionId"), params.get("update") or {})
 
     def _disconnected(self, connection: Connection, reason: str) -> None:
@@ -1284,6 +1352,7 @@ class AcpAgent:
             for sid in ended:
                 self._active.pop(sid, None)
                 self._prompts.pop(sid, None)
+                self._turn_calls.pop(sid, None)
                 self._reply.pop(sid, None)
                 self._unsaid.pop(sid, None)
                 self._cancelling.discard(sid)
@@ -1454,6 +1523,7 @@ class AcpAgent:
             }, call_id)
             with self._lock:
                 self._calls[(session_id, call_id)] = row
+                self._turn_calls.setdefault(session_id, []).append(row)
         elif kind == "tool_call_update":
             call_id = str(update.get("toolCallId") or "")
             with self._lock:

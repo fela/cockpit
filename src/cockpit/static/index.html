@@ -53,6 +53,7 @@
   <!-- part scripts -->
   <script src="/static/close-gpu.js" defer></script>
   <script src="/static/draft-sync.js" defer></script>
+  <script src="/static/model-picker.js" defer></script>
   <script src="/static/app.js" defer></script>
   <script src="/static/flashes.js" defer></script>
 </head>
@@ -91,19 +92,22 @@
       </div>
     </div>
   </header>
-  <div id="banner" class="banner-area"></div>
   <main class="layout">
-    <nav id="sidebar" class="sidebar" aria-label="Your items"><div class="ghost-box ghost-list" data-ghost role="status" aria-label="Loading your items"><span class="ghost-bar tall w-80"></span><span class="ghost-gap"></span><span class="ghost-bar small w-40"></span><span class="ghost-bar w-80"></span><span class="ghost-bar w-70"></span><span class="ghost-bar w-90"></span><span class="ghost-bar w-60"></span><span class="ghost-gap"></span><span class="ghost-bar small w-30"></span><span class="ghost-bar w-70"></span><span class="ghost-bar w-80"></span><span class="ghost-gap"></span><span class="ghost-bar small w-40"></span><span class="ghost-bar w-60"></span><span class="ghost-bar w-90"></span><span class="ghost-bar w-70"></span></div></nav>
+    <aside class="rail" aria-label="Menu, priorities and your items">
+      <div class="rail-top"></div>
+      <section id="goals" class="panel" aria-label="Priorities"></section>
+      <div class="rail-search"></div>
+      <section id="pinned" class="panel" aria-label="Pinned"></section>
+      <nav id="sidebar" class="sidebar" aria-label="Your items"><div class="ghost-box ghost-list" data-ghost role="status" aria-label="Loading your items"><span class="ghost-bar tall w-80"></span><span class="ghost-gap"></span><span class="ghost-bar small w-40"></span><span class="ghost-bar w-80"></span><span class="ghost-bar w-70"></span><span class="ghost-bar w-90"></span><span class="ghost-bar w-60"></span><span class="ghost-gap"></span><span class="ghost-bar small w-30"></span><span class="ghost-bar w-70"></span><span class="ghost-bar w-80"></span><span class="ghost-gap"></span><span class="ghost-bar small w-40"></span><span class="ghost-bar w-60"></span><span class="ghost-bar w-90"></span><span class="ghost-bar w-70"></span></div></nav>
+    </aside>
     <div class="primary">
+      <div class="phone-bar"></div>
+      <div id="banner" class="banner-area"></div>
       <section id="next" aria-label="Next up"><div class="ghost-box ghost-card" data-ghost role="status" aria-label="Loading your next step"><span class="ghost-column"><span class="ghost-bar small ghost-context"></span><span class="ghost-bar ghost-title w-90"></span><span class="ghost-bar ghost-title w-50"></span><span class="ghost-bar ghost-why w-90"></span><span class="ghost-bar w-60"></span><span class="ghost-history"><span class="ghost-bar small w-30"></span><span class="ghost-bar w-80"></span><span class="ghost-bar w-60"></span></span><span class="ghost-bar w-90"></span><span class="ghost-bar w-80"></span><span class="ghost-bar w-90"></span><span class="ghost-bar w-40"></span></span><span class="ghost-reply"></span><p class="note ghost-note"></p></div></section>
       <section id="session-view" aria-label="Session"></section>
       <section id="settings-view" aria-label="Priorities and inbox"></section>
       <section id="work" aria-label="Work and sessions"></section>
     </div>
-    <aside class="side">
-      <section id="pinned" class="panel" aria-label="Pinned"></section>
-      <section id="goals" class="panel" aria-label="Priorities"></section>
-    </aside>
   </main>
   <div id="pick-bar" class="pick-bar" hidden></div>
   <div id="pick-box" class="pick-box" hidden></div>

@@ -64,6 +64,8 @@ const DRAFTS_KEY = "cockpit.drafts";
 // The target each draft was written to (a composer's choice), kept with the drafts.
 const TARGETS_KEY = "cockpit.draft-targets";
 const STARTS_KEY = "cockpit.draft-starts";
+// A Take back's images and files that another page put back, until a board tab takes them (errors.js).
+const UNSENT_FILES_KEY = "cockpit.unsent-files";
 // The rule each rule draft changes in place (PERM-11), kept with the drafts.
 const REPLACING_KEY = "cockpit.rule-replacing";
 // Answers picked on a card and not sent yet, by question, kept with the drafts.
@@ -611,7 +613,7 @@ function drawStartLines() {
 // One start line draws again, its focused button, or the button of the list focus is in, keeping focus.
 function drawStartLine(holder) {
   const focused = holder.contains(document.activeElement) ? document.activeElement : null;
-  const button = focused && focused.closest(".start-pick")?.querySelector(":scope > .start-button");
+  const button = focused && (focused.closest(".start-pick")?.querySelector(":scope > .start-button") || focused.closest("[data-key]"));
   const again = focused && (button ? `[data-key="${CSS.escape(button.dataset.key)}"]` : ".start-button");
   holder.draw();
   // A control the new picks took away (Account, once the agent is Codex) hands focus to the line's first one; a
@@ -630,9 +632,10 @@ function closeStartPicks(holder) {
   return open.length > 0;
 }
 
-// What the page offers a new session, as drawn: a start line drawn with other choices draws again (render).
+// What the page offers a new session, as drawn: a start line drawn with other choices, or another default model from
+// the model picker's stars, draws again (render).
 function startOffers(state) {
-  return JSON.stringify([state.session_options, state.session_accounts, state.default_provider]);
+  return JSON.stringify([state.session_options, state.session_accounts, state.default_provider, ModelPicker.defaultModel()]);
 }
 
 function saveSent() {
@@ -941,9 +944,13 @@ function saveBoard() {
   const { board, readAt } = boardToSave;
   boardToSave = null;
   boardSavedAt = Date.now();
+  // Next up's history goes with the copy, so the next load draws that card at its full height at once rather than
+  // with a ghost the history then replaces (UI-48).
+  const history = ui.next && ui.histories.get(ui.next.item_id);
+  const copy = history && history.data ? { ...board, next_history: { item_id: ui.next.item_id, data: history.data } } : board;
   // The device copy reports a failed save itself. A hidden tab may read no new board for a long time, so keep this
   // copy for its next save, unless a newer one waits, which a hidden tab tries when it is shown again or closed.
-  window.CockpitOffline?.save("/api/state", board, readAt).catch(() => {
+  window.CockpitOffline?.save("/api/state", copy, readAt).catch(() => {
     if (!boardToSave || boardToSave.readAt < readAt) boardToSave = { board, readAt };
   });
 }
@@ -994,6 +1001,16 @@ function listHelperPages(pages) {
   }
 }
 
+// A snapshot saved offline before the model picker (SESSION-22) lacks its fields; the next live read brings them.
+function withPickerFields(state) {
+  for (const choices of Object.values(state.session_options || {})) {
+    for (const model of choices.models) model.efforts ??= choices.efforts;
+  }
+  state.model_picker ??= { favorites: [], default: null, at: 0 };
+  state.model_picks ??= {};
+  return state;
+}
+
 async function refresh(saved = null) {
   if (ui.offlineCleared) return;
   if (ui.refreshing) { ui.refreshAgain = true; return; }
@@ -1007,7 +1024,7 @@ async function refresh(saved = null) {
     const sentAt = !saved && window.CockpitBoot?.state ? 0 : asked;
     const askedAt = Date.now();
     // A tab in the background is no sign the user is at the page (sweeper.user_seen, SWEEP-11).
-    const state = saved || await readState(withOpened("/api/state", document.hidden ? { background: "1" } : {}));
+    const state = saved ? withPickerFields(saved) : await readState(withOpened("/api/state", document.hidden ? { background: "1" } : {}));
     if (ui.offlineCleared) return;
     // A pending change that adds to what the state holds (time added, TRACK-7) may already be in a state
     // asked before the server confirmed it, and would then count twice: such a state is skipped. The
@@ -1027,10 +1044,11 @@ async function refresh(saved = null) {
     }
     for (const [key, change] of ui.snoozing) if (!saved && change.confirmed !== null && change.confirmed < asked) ui.snoozing.delete(key);
     for (const [key, change] of ui.handing) if (!saved && change.confirmed !== null && change.confirmed < asked) ui.handing.delete(key);
-    // Claude usage changes on most polls; it redraws only its own pill in the header (UI-16). Nothing draws `input`
-    // and `oldest_waiting_minutes`: the idle check reads `input` from the state itself, and the second is for the
-    // sweeper. `local_now` stays in: its change of minute redraws the labels that show a clock time.
-    const { now, usage, input, oldest_waiting_minutes, ...rest } = state;
+    // Claude usage changes on most polls; it redraws only its own pill in the header (UI-16). Nothing draws `input`,
+    // `oldest_waiting_minutes` and `model_picks`: the idle check reads `input` from the state itself, the second is for
+    // the sweeper, and the model picker reads the third when it opens (its scores decay with every poll's clock).
+    // `local_now` stays in: its change of minute redraws the labels that show a clock time.
+    const { now, usage, input, oldest_waiting_minutes, model_picks, ...rest } = state;
     const fingerprint = JSON.stringify(window.cockpitPart?.boardState?.(rest) || rest);
     const changed = fingerprint !== ui.fingerprint;
     const usagePrint = JSON.stringify([usage, window.cockpitPart?.usageKey?.(state)]);
@@ -1243,11 +1261,11 @@ function joinsBelow(step, top, placed) {
 // place for being worked on (store._user_on), with the steps they took to the top and those holding unsent words
 // (store._with_draft). The highest waiting step meets
 // the lowest movable step first; an early look takes only an early look's place. A step whose time runs out keeps
-// its place (NEXT-60).
+// its place (NEXT-60); a woken snooze does not (RANK-19).
 function resorted(after, order, top) {
   if (top === undefined) return after;
-  const movable = after.queue.filter((step) => !taken(step) && !expiring(step) && !step.snoozed_until
-    && !timerRuns(step) && !hasDraft(step.id)).sort((a, b) => a.score - b.score);
+  const movable = after.queue.filter((step) => !taken(step) && !expiring(step) && !timerRuns(step)
+    && !hasDraft(step.id)).sort((a, b) => a.score - b.score);
   const waiting = after.ready_next.filter((step) => joinsBelow(step, top, after.now)).sort(byRank);
   let shown = after;
   for (const early of [false, true]) {
@@ -1416,7 +1434,7 @@ function takePlace(state, step, startedInPlace) {
     // An early look the user has not worked on waits first: the step the take sends back takes its place
     // (store.fill_queue, SPEC NEXT-42).
     const fresh = others.filter((other) => !other.started_in_place && !hasDraft(other.id));
-    const back = fresh.filter((other) => other.early && !taken(other) && !other.snoozed_until).at(-1) || fresh.at(-1) || others.at(-1);
+    const back = fresh.filter((other) => other.early && !taken(other)).at(-1) || fresh.at(-1) || others.at(-1);
     if (!back) break;
     shown = withStep(shown, back, { queued_at: null, started_in_place: false });
   }
@@ -1563,6 +1581,22 @@ function restoreUnsentFiles(key, itemId, answer) {
     ...images.map((id) => ({ id: `img-${++ui.sendCount}`, kind: "image", url: `/item-images/${id}`, file: null, savedId: id, savedOn: itemId })),
     ...files.map((one) => ({ id: `file-${++ui.sendCount}`, kind: "file", name: one.name, size: one.size, file: null, savedId: one.id, savedOn: itemId })),
   ]);
+}
+
+// The images and files of a Take back that a page without the board (Settings, a page in its own tab) or a hidden
+// board tab applied wait in storage (errors.js `putBackFiles`); the first board tab the user looks at puts them back
+// above their box, under a lock so no second tab stages them too. Staged files live in that tab alone, so a hidden tab leaves them waiting.
+// A browser without Web Locks keeps no actions left behind, so none wait.
+function takeUnsentFiles() {
+  if (!navigator.locks || document.hidden) return Promise.resolve();
+  return navigator.locks.request(UNSENT_FILES_KEY, () => {
+    if (document.hidden) return;
+    const waiting = readStored(UNSENT_FILES_KEY, []);
+    if (!waiting.length) return;
+    localStorage.removeItem(UNSENT_FILES_KEY);
+    for (const answer of waiting) restoreUnsentFiles(answer.key, answer.item_id, answer);
+    if (ui.state) safeRender();
+  });
 }
 
 // Reopen, unsnooze and return only undo, so they say nothing. Undo shows at once (see `track`).
@@ -2359,7 +2393,7 @@ function plainText(html) {
 // A session's own one-line summary as plain words: Claude Code keeps the agent's Markdown in it, and the page
 // shows it as text, so the marks go and the words stay ("**Done:** `x`" reads "Done: x").
 function plainSummary(text) {
-  return text.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/^\s*(#+|[-*+]|\d+\.)\s+/gm, "")
+  return text.replace(/\[([^[\]]*)\]\([^)]*\)/g, "$1").replace(/^\s*(#+|[-*+]|\d+\.)\s+/gm, "")
     .replace(/(\*\*|__|`)/g, "").replace(/\s+/g, " ").trim();
 }
 
@@ -4190,7 +4224,7 @@ function waitingChips(item) {
 }
 
 function clip(text, length) {
-  return text.length > length ? `${text.slice(0, length - 1)}…` : text;
+  return text.length > length ? `${text.slice(0, length - 1).replace(/[\uD800-\uDBFF]$/, "")}…` : text;
 }
 
 // The parts of a line with a "·" between each two.
@@ -4690,12 +4724,16 @@ function defaultCheckout(project, state) {
 
 // What a new session from the box under `key` starts with (SPEC SESSION-22): the agent, model, reasoning effort,
 // speed and Claude account the user picked, else `saved` (what an item kept from Add, or null), each null while it is
-// Cockpit's default. A pick the page no longer offers (an agent since turned off, a model taken out, an account
-// gone) counts as the default, so the line shows what Send sends and Send is not refused for it.
+// Cockpit's default. With neither agent nor model picked, the model starred as the default in the model picker starts
+// it. A pick the page no longer offers (an agent since turned off, a model taken out, an account gone) counts as the
+// default, so the line shows what Send sends and Send is not refused for it.
 function startPicks(key, saved) {
-  const picks = ui.starts.get(key) || saved || { provider: null, model: null, effort: null, account: null, speed: null };
   const offered = ui.state && ui.state.session_options;
-  if (!offered) return picks;
+  const stored = ui.starts.get(key) || saved || { provider: null, model: null, effort: null, account: null, speed: null };
+  if (!offered) return stored;
+  const [starredProvider, starredModel] = (ModelPicker.defaultModel() || "").split("/");
+  const starred = !stored.provider && !stored.model && offered[starredProvider]?.models.some((each) => each.name === starredModel);
+  const picks = starred ? { ...stored, provider: starredProvider, model: starredModel } : stored;
   if (picks.provider && !offered[picks.provider]) return { provider: null, model: null, effort: null, account: null, speed: null };
   const provider = picks.provider || ui.state.default_provider || "claude";
   const choices = offered[provider];
@@ -4704,25 +4742,22 @@ function startPicks(key, saved) {
   return {
     provider: picks.provider,
     model: choices.models.some((each) => each.name === picks.model) ? picks.model : null,
-    effort: choices.efforts.includes(picks.effort) ? picks.effort : null,
+    effort: model.efforts.includes(picks.effort) ? picks.effort : null,
     speed: (model.speeds || []).some((each) => each.name === picks.speed) ? picks.speed : null,
     account: provider === "claude" && (ui.state.session_accounts || []).some((each) => each.name === picks.account) ? picks.account : null,
   };
 }
-
-// The efforts in rising order: an effort's place is how many of its icon's five bars are lit (icons.js).
-const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
 // An account's letter, as its button shows it: W for work, P for personal (config.ACCOUNTS).
 function accountLetter(account) {
   return h("span", { class: "account-letter", "aria-hidden": "true", text: account.letter });
 }
 
-// The settings a new session starts with (SPEC SESSION-22): one small button per choice beside the target, each with
-// its icon, which opens that choice's own list. Agent shows while both Claude and Codex are on, Account while a
-// Claude session has two accounts to pick from. Picking another agent puts the rest back to that agent's defaults.
+// The settings a new session starts with (SPEC SESSION-22): one small button per choice beside the target. The model
+// button opens the model picker (model-picker.js), which picks the agent and model, and the effort with them; Speed
+// and Account each open their own list, Account while a Claude session has two accounts to pick from.
 function startOptions(key, saved) {
-  const holder = h("div", { class: "start-options" });
+  const holder = h("div", { class: "start-options", "data-box": key });
   const draw = () => {
     const state = ui.state;
     // The Add box opens before the page has its state; render draws the line once it does.
@@ -4734,27 +4769,45 @@ function startOptions(key, saved) {
     const choices = offered[provider];
     if (!choices) { holder.replaceChildren(); return; }
     const model = choices.models.find((each) => each.name === picks.model) || choices.models[0];
-    const effort = picks.effort || choices.effort;
+    const effort = model.efforts.length > 0 ? picks.effort || choices.effort : null;
     const speeds = model.speeds || [];
     const speed = speeds.find((each) => each.name === picks.speed) || speeds[0];
     const accounts = provider === "claude" ? state.session_accounts || [] : [];
     const account = accounts.find((each) => each.name === picks.account) || null;
-    const agents = Object.keys(offered);
-    const agentName = providerName;
-    const effortIcon = (name) => icon(`effort-${EFFORTS.indexOf(name) + 1}`);
-    const set = (field, value) => {
-      // The agent already picked keeps the other picks; focus goes back to the button either way.
-      if (field !== "provider" || value !== provider) {
-        const next = field === "provider"
-          ? { provider: value, model: null, effort: null, account: null, speed: null }
-          : { ...picks, [field]: value };
-        ui.starts.set(key, next);
-        saveDrafts();
-        draw();
-      }
-      const again = holder.querySelector(`[data-key="${CSS.escape(`${key}:${field}`)}"]`);
-      if (again) again.focus();
+    const store = (next) => {
+      ui.starts.set(key, next);
+      saveDrafts();
+      draw();
     };
+    const set = (field, value) => {
+      store({ ...picks, [field]: value });
+      holder.querySelector(`[data-key="${CSS.escape(`${key}:${field}`)}"]`)?.focus();
+    };
+    // Another model keeps the effort, speed and account picked while it takes them; an effort picked in the picker
+    // goes with its model.
+    const pickModel = (chosen) => {
+      const next = offered[chosen.provider].models.find((each) => each.name === chosen.model);
+      ui.starts.set(key, {
+        provider: chosen.provider,
+        model: chosen.model,
+        effort: chosen.effort || (next.efforts.includes(picks.effort) ? picks.effort : null),
+        speed: (next.speeds || []).some((each) => each.name === picks.speed) ? picks.speed : null,
+        account: chosen.provider === "claude" ? picks.account : null,
+      });
+      saveDrafts();
+      // The page may have drawn this line again while the picker was open, so the line on the page now is the one to draw.
+      drawStartLines();
+      document.querySelector(`[data-key="${CSS.escape(`${key}:model`)}"]`)?.focus();
+    };
+    const modelButton = ModelPicker.trigger({ "data-key": `${key}:model` },
+      { provider, model: ModelPicker.label(provider, model), effort, capacity: model.capacity },
+      (event) => ModelPicker.show({
+        trigger: event.currentTarget,
+        offered,
+        picked: { provider, model: model.name, effort },
+        capacity: (each, name) => offered[each].models.find((one) => one.name === name).capacity,
+        onPick: pickModel,
+      }));
     // One choice's button and its list. `shown`: the button's icon and words; `entries`: [value, icon, words, hint]
     // per line of the list, the value null for the default where the pick is stored as null (Automatic).
     const pick = (field, label, shown, current, entries) => {
@@ -4780,17 +4833,9 @@ function startOptions(key, saved) {
         }, h("span", { class: "menu-label" }, mark, words), h("span", { class: "when" }, hint, value === current && icon("check"))))));
       return el;
     };
-    const isDefault = (yes) => (yes ? "default" : "");
-    const defaultAgent = state.default_provider || "claude";
-    // Agent and Account show only with more than one to pick from; replaceChildren would write a false as text.
+    // Speed and Account show only with more than one to pick from; replaceChildren would write a false as text.
     holder.replaceChildren(...[
-      agents.length > 1 && pick("provider", "Agent", { icon: icon(provider), words: agentName(provider), title: agentName(provider) }, provider,
-        agents.map((name) => [name, icon(name), agentName(name), isDefault(name === defaultAgent)])),
-      pick("model", "Model", { icon: null, words: model.label, title: model.label }, model.name,
-        choices.models.map((each, at) => [each.name, null, each.label, isDefault(at === 0)])),
-      // An ACP agent picks no effort (SESSION-30).
-      choices.efforts.length > 0 && pick("effort", "Effort", { icon: effortIcon(effort), words: effort, title: `${effort} effort` }, effort,
-        choices.efforts.map((each) => [each, effortIcon(each), each, isDefault(each === choices.effort)])),
+      modelButton,
       speeds.length > 1 && pick("speed", "Speed", { icon: null, words: speed.label, title: `${speed.label} · ${speed.hint}` }, speed.name,
         speeds.map((each) => [each.name, null, each.label, each.hint])),
       accounts.length > 1 && pick("account", "Account",
@@ -4834,9 +4879,8 @@ function turnCapacity(state, picks, session) {
 // The agents a session's next turn can move between.
 const HANDOVER_PROVIDERS = ["claude", "codex"];
 
-function turnOptions(key, currentSession, changed) {
+function turnOptions(key, currentSession) {
   const holder = h("div", { class: "start-options turn-options" });
-  const effortLabel = (effort) => effort === "xhigh" ? "Extra high" : effort ? capitalize(effort) : "Default effort";
   const draw = () => {
     const session = currentSession();
     if (!session || session.standing) { holder.replaceChildren(); return; }
@@ -4844,64 +4888,42 @@ function turnOptions(key, currentSession, changed) {
     // A turn moves between Claude and Codex only; a Gemini or Grok session keeps its agent and model (SESSION-30).
     const offered = Object.fromEntries(Object.entries(ui.state.session_options || {})
       .filter(([provider]) => HANDOVER_PROVIDERS.includes(provider)));
-    const choices = offered[picks.provider];
-    if (!choices) { holder.replaceChildren(); return; }
-    const set = (next, field) => {
-      ui.starts.set(key, { ...next, session_id: session.session_id });
-      saveDrafts();
-      draw();
-      changed();
-      holder.querySelector(`[data-turn-pick="${field}"] > summary`)?.focus();
-    };
-    const menu = (field, label, mark, words, contents) => {
-      const menuKey = `turn:${key}:${field}`;
-      const el = h("details", { class: "menu start-pick", "data-turn-pick": field });
-      el.open = ui.open.has(menuKey);
-      rememberOpen(el, (open) => { if (open) ui.open.add(menuKey); else ui.open.delete(menuKey); });
-      const close = () => { ui.open.delete(menuKey); el.open = false; };
-      const list = h("div", { class: "menu-list", role: "menu", "aria-label": label }, contents(close));
-      el.append(h("summary", { class: "start-button", "aria-label": `${label}: ${words}` },
-        mark, h("span", { class: "start-words", text: words }), icon("chevron")), list);
-      el.addEventListener("keydown", (event) => {
-        if (event.key === "Escape" && el.open) {
-          event.preventDefault(); event.stopPropagation(); close(); el.querySelector("summary").focus(); return;
-        }
-        if (!el.open || !["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-        const entries = [...list.querySelectorAll("button")];
-        if (!entries.length) return;
-        event.preventDefault(); event.stopPropagation();
-        const at = entries.indexOf(document.activeElement);
-        const next = event.key === "Home" ? 0 : event.key === "End" ? entries.length - 1
-          : event.key === "ArrowDown" ? (at + 1) % entries.length : (at <= 0 ? entries.length : at) - 1;
-        entries[next].focus();
-      });
-      return el;
-    };
-    const option = (words, selected, capacity, onclick) => h("button", { type: "button", role: "menuitemradio",
-      "aria-checked": String(selected), class: [selected && "picked", capacity && `capacity-${capacity.state}`].filter(Boolean).join(" "), onclick },
-      h("span", { class: "menu-label", text: words }),
-      capacity && h("small", { class: "turn-capacity-state", text: capacity.state === "limited" ? "Unavailable"
-        : capacity.remaining_percent !== null ? `${Math.round(capacity.remaining_percent)}% left` : "Nearly full" }),
-      selected && icon("check"));
-    const modelName = picks.model ? modelLabel(ui.state, picks.model) : "Current model";
-    const models = menu("model", "Model", icon(picks.provider), modelName, (close) => Object.entries(offered).map(([provider, each]) =>
-      h("div", { class: "turn-model-group", role: "group", "aria-label": provider === "codex" ? "Codex" : "Claude" },
-        h("p", { class: "menu-note", text: provider === "codex" ? "Codex" : "Claude" }),
-        each.models.map((model) => option(model.label, provider === picks.provider && model.name === picks.model,
-          turnCapacity(ui.state, { provider, model: model.name }, session), () => {
-          close();
-          const speeds = model.speeds || [];
-          set({ ...picks, provider, model: model.name,
-            effort: each.efforts.includes(picks.effort) ? picks.effort : each.effort,
-            speed: speeds.some((speed) => speed.name === picks.speed) ? picks.speed : speeds[0]?.name || null }, "model");
-        })))));
-    const efforts = menu("effort", "Effort", picks.effort ? icon(`effort-${EFFORTS.indexOf(picks.effort) + 1}`) : null,
-      effortLabel(picks.effort), (close) => choices.efforts.map((effort) => option(effortLabel(effort), effort === picks.effort, null, () => {
-        close(); set({ ...picks, effort }, "effort");
-      })));
-    const capacity = turnCapacity(ui.state, picks, session);
-    models.querySelector("summary").classList.toggle("capacity-warning", Boolean(capacity));
-    holder.replaceChildren(models, efforts);
+    // A session on a model Cockpit no longer offers keeps that model as a choice, also while another is picked, so a
+    // reply can change only the effort. It takes no star: the server stars only models it offers.
+    const ownPicks = turnPicks(null, session);
+    const ownChoices = offered[ownPicks.provider];
+    if (ownChoices && ownPicks.model && !ownChoices.models.some((each) => each.name === ownPicks.model)) {
+      offered[ownPicks.provider] = { ...ownChoices, models: [...ownChoices.models, { name: ownPicks.model,
+        label: modelLabel(ui.state, ownPicks.model), efforts: ownChoices.efforts, speeds: [], released: null, capacity: null, kept: true }] };
+    }
+    if (!offered[picks.provider]) { holder.replaceChildren(); return; }
+    const model = offered[picks.provider].models.find((each) => each.name === picks.model);
+    // The composer says below the box when the model's usage is low (capacityHint), so the button only turns red.
+    const button = ModelPicker.trigger({ "data-turn-pick": "model", "data-key": `${key}:turn-model` },
+      { provider: picks.provider, model: model ? ModelPicker.label(picks.provider, model) : "Current model",
+        effort: picks.effort, capacity: null },
+      () => ModelPicker.show({
+        trigger: button,
+        offered,
+        picked: picks,
+        capacity: (provider, name) => turnCapacity(ui.state, { provider, model: name }, session),
+        onPick: (chosen) => {
+          const next = offered[chosen.provider].models.find((each) => each.name === chosen.model);
+          const speeds = next.speeds || [];
+          ui.starts.set(key, { ...picks, provider: chosen.provider, model: chosen.model, session_id: session.session_id,
+            effort: chosen.effort || (next.efforts.includes(picks.effort) ? picks.effort : offered[chosen.provider].effort),
+            speed: speeds.some((speed) => speed.name === picks.speed) ? picks.speed : speeds[0]?.name || null });
+          saveDrafts();
+          // The page may have drawn this box again while the picker was open, so the box on the page now is the one to
+          // draw; one that left the page has nothing to show.
+          drawStartLines();
+          const shown = document.querySelector(`[data-key="${CSS.escape(`${key}:turn-model`)}"]`);
+          shown?.closest(".composer").refreshTurn();
+          shown?.focus();
+        },
+      }));
+    button.classList.toggle("capacity-warning", Boolean(turnCapacity(ui.state, picks, session)));
+    holder.replaceChildren(button);
   };
   holder.draw = draw;
   draw();
@@ -4963,7 +4985,7 @@ function composer(key, { session, context, project, step, handOff, toSession }) 
     if (!session) ui.starts.delete(key);
   }
   const choice = !fixed && options.some(([value]) => value === stored) ? stored : fallback;
-  const select = h("select", { "data-key": `${key}:to`, "aria-label": "To", onchange: () => { ui.choices.set(key, select.value); saveDrafts(); } },
+  const select = h("select", { "data-key": `${key}:to`, "data-box": key, "aria-label": "To", onchange: () => { ui.choices.set(key, select.value); saveDrafts(); } },
     options.map(([value, label, name, status, cwd]) => h("option", {
       value, selected: value === choice, "data-name": name, "data-status": status, "data-cwd": cwd,
     }, label)));
@@ -4975,7 +4997,7 @@ function composer(key, { session, context, project, step, handOff, toSession }) 
     const id = select.value.slice("session:".length);
     return sessionMap(ui.state).get(id) || sessions.get(id) || (session?.session_id === id ? session : { session_id: id, provider: "claude" });
   };
-  const turning = turnOptions(key, currentSession, () => explain());
+  const turning = turnOptions(key, currentSession);
   const turnHint = h("p", { class: "turn-hint", hidden: true });
   const capacityHint = h("p", { class: "turn-capacity fail-text", hidden: true, role: "status" });
   const name = () => select.selectedOptions[0].dataset.name;
@@ -5107,7 +5129,7 @@ function composer(key, { session, context, project, step, handOff, toSession }) 
     turnHint.textContent = turnHint.hidden ? "" : `Continues in ${nextProvider === "codex" ? "Codex" : "Claude"}`;
     const picks = configurable ? turnPicks(key, source) : null;
     const capacity = picks && turnCapacity(ui.state, picks, source);
-    turning.querySelector('[data-turn-pick="model"] > summary')?.classList.toggle("capacity-warning", Boolean(capacity));
+    turning.querySelector('[data-turn-pick="model"]')?.classList.toggle("capacity-warning", Boolean(capacity));
     box.classList.toggle("has-capacity-warning", Boolean(capacity));
     box.classList.toggle("has-turn-choice", Boolean(configurable && ui.starts.get(key)?.session_id === source.session_id));
     capacityHint.hidden = !capacity;
@@ -5756,18 +5778,10 @@ function readingWords(state, target) {
 // Task done on an item's last open step: one press completes the task, and what the user typed in the step's reply
 // box goes with it to the session as their last message, with the images staged in the box. With no session to
 // tell, the text stays in the box and nothing closes; Undo or a refused finish puts the words and images back
-// (`finishItem`), ahead of anything added since. Files go only with words (SPEC MSG-18): with none typed, staged
-// files keep the task open, with a notice, since completing it would leave them unsent on a box that is gone.
-// While a finish of the item is on its way, a second press does nothing.
+// (`finishItem`), ahead of anything added since. While a finish of the item is on its way, a second press does nothing.
 function taskDone(step, replyKey, pressed) {
+  if (keepsBareFiles(step, replyKey)) return Promise.resolve(false);
   const note = (ui.drafts.get(replyKey) || "").trim();
-  const staged = stagedFiles(replyKey).length;
-  if (!note && staged) {
-    const [what, them] = staged === 1 ? ["the file", "it"] : ["the files", "them"];
-    toast(step.target ? `Not done: add words to send ${what}, or remove ${them}`
-      : `Not done: no session takes ${what}. Remove ${them}`, true);
-    return Promise.resolve(false);
-  }
   if (!note) return finishItem(step, "complete", null, "", [], "", null, pressed);
   if (!step.target) {
     toast("No session to send your last message to", true, null, "Clear the reply box to complete the task without it.");
@@ -5778,14 +5792,25 @@ function taskDone(step, replyKey, pressed) {
   return finishItem(step, "complete", null, note, takeStaged(replyKey), "", { key: replyKey, text: note }, pressed);
 }
 
-// A closing answer completes the task with its own words (CONTROL-31), unless words wait in the step's reply box,
-// such as an answer put there with its "+" and edited (NEXT-71): the closed card would take them with it unsent, so
-// the press says to send them first, with Task done + send where the card shows it. Files staged without words keep
-// the task open as Task done does.
+// Files go only with words (SPEC MSG-18): with none typed in the reply box `replyKey`, files waiting above it keep the
+// task open, and a notice says so, since completing it would leave them unsent on a box that is gone. Returns whether
+// they did. Task done and a closing answer both ask first.
+function keepsBareFiles(step, replyKey) {
+  const staged = stagedFiles(replyKey).length;
+  if (!staged || (ui.drafts.get(replyKey) || "").trim()) return false;
+  const [what, them] = staged === 1 ? ["the file", "it"] : ["the files", "them"];
+  toast(step.target ? `Not done: add words to send ${what}, or remove ${them}`
+    : `Not done: no session takes ${what}. Remove ${them}`, true);
+  return true;
+}
+
+// A closing answer completes the task with its own words (CONTROL-31), unless words or files wait in the step's reply
+// box, such as an answer put there with its "+" and edited (NEXT-71): the closed card would take them with it unsent,
+// so the press says to send them first, with Task done + send where the card shows it.
 function pressClosingAnswer(step, text, pressed) {
-  const reply = `msg:step:${step.id}`;
-  if (!(ui.drafts.get(reply) || "").trim() && stagedFiles(reply).length) return taskDone(step, reply, pressed);
-  if ((ui.drafts.get(reply) || "").trim()) {
+  const replyKey = `msg:step:${step.id}`;
+  if (keepsBareFiles(step, replyKey)) return Promise.resolve(false);
+  if ((ui.drafts.get(replyKey) || "").trim()) {
     const taskDoneShows = Boolean(pressed.closest(".answers").querySelector(".task-done"));
     toast(!step.target ? "Not done: clear the box first"
       : taskDoneShows ? "Not done: use Task done + send, or clear the box" : "Not done: send your message first, or clear the box", true);
@@ -7653,9 +7678,11 @@ function renderCounts(state) {
 const USAGE_STALE_MS = 30 * 60 * 1000;
 const SIGN_IN_WARN_MS = 3 * 86400e3;
 
-// How long until a time, in the words the page uses for spans: "45 min", "4 h 12 min", "3 d 22 h".
+// How long until a time, in the words the page uses for spans: "45 min", "4 h 12 min", "3 d 22 h". Time still
+// left reads at least "1 min", so the last half minute before a reset never says "0 min".
 function countdown(date) {
-  const minutes = Math.max(0, Math.round((date.getTime() - Date.now()) / 60000));
+  const left = date.getTime() - Date.now();
+  const minutes = left > 0 ? Math.max(1, Math.round(left / 60000)) : 0;
   if (minutes < 60) return `${minutes} min`;
   const [big, small] = minutes < 1440 ? [`${Math.floor(minutes / 60)} h`, minutes % 60] : [`${Math.floor(minutes / 1440)} d`, Math.floor((minutes % 1440) / 60)];
   return small ? `${big} ${small} ${minutes < 1440 ? "min" : "h"}` : big;
@@ -7800,10 +7827,14 @@ function claudeMark() {
   return drawing(`<g fill="currentColor" stroke="currentColor" stroke-width=".9">${rays}</g><circle cx="8" cy="8" r="1.15" fill="currentColor"/>`, "fam-mark claude");
 }
 
-// The mark of one of Claude's models: its first letter in Codex's tinted square, in Claude's orange.
+// The mark of one of Claude's models: its first letter in a tinted square, in Claude's orange.
 const letterMark = (letter, model) => drawing(`<rect x="1.8" y="2.3" width="12.4" height="11.4" rx="3" fill="currentColor" fill-opacity=".14" stroke="currentColor" stroke-width="1"/><text x="8" y="11.1" text-anchor="middle" font-size="8.5" font-weight="700" fill="currentColor">${letter}</text>`, `fam-mark claude ${model}`);
 
-const codexMark = () => drawing(`<rect x="1.8" y="2.3" width="12.4" height="11.4" rx="3" fill="currentColor" fill-opacity=".14" stroke="currentColor" stroke-width="1"/><path d="M4.9 5.9 7 7.8 4.9 9.7" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><rect x="8.1" y="9.2" width="3.5" height="1.6" rx=".8" fill="currentColor"/>`, "fam-mark codex");
+const codexMark = () => {
+  const svg = Icons.icon("codex");
+  svg.setAttribute("class", "fam-mark codex");
+  return svg;
+};
 
 // Gemini's mark: a four-pointed spark, in the page's ink as Codex's is; blue would read as an agent at work.
 const geminiMark = () => drawing(`<path d="M8 1.6C8.5 5.2 10.8 7.5 14.4 8 10.8 8.5 8.5 10.8 8 14.4 7.5 10.8 5.2 8.5 1.6 8 5.2 7.5 7.5 5.2 8 1.6Z" fill="currentColor" fill-opacity=".14" stroke="currentColor" stroke-width="1" stroke-linejoin="round"/>`, "fam-mark gemini");
@@ -9013,8 +9044,9 @@ addEventListener("cockpit:offline-cleared", (event) => {
 });
 
 // A poll draws the warnings and the list's rows again. Every glow and pulse keeps time with the page's clock from its start, so a new
-// row or card pulses on from where the one it replaced was, without a jump, and all of them pulse together.
-const PULSES = new Set(["warn-glow", "warn-pulse", "warn-row-pulse", "fresh-pulse"]);
+// row or card pulses on from where the one it replaced was, without a jump, and all of them pulse together. The working lights
+// count: drawn anew each minute, a light fading out would blink back to full.
+const PULSES = new Set(["warn-glow", "warn-pulse", "warn-row-pulse", "fresh-pulse", "lamp-pulse", "working-breathe"]);
 
 function keepPulses() {
   for (const pulse of document.getAnimations()) {
@@ -11816,7 +11848,9 @@ function followAddMenus(panel) {
       const width = list.offsetWidth;
       const height = list.offsetHeight;
       const x = menu.classList.contains("add-ways") ? anchor.right - width : anchor.left;
-      set(list, "left", Math.max(left, Math.min(x, right - width)));
+      // A list that would cross Add's own right edge opens leftwards from there, so it stays inside the dialog.
+      const edge = Math.min(right, panel.querySelector(".add-foot").getBoundingClientRect().right);
+      set(list, "left", Math.max(left, Math.min(x, edge - width)));
       const y = up ? anchor.top - 6 - height : anchor.bottom + 6;
       set(list, "top", Math.max(top, Math.min(y, bottom - height)));
     }
@@ -13082,7 +13116,7 @@ function sessionOrigin(session, ended) {
   if (session.provider === "codex") return `${by}. A Codex thread, still open.`;
   if (session.provider && session.provider !== "claude") return `${by}. A ${providerName(session.provider)} session, still open.`;
   // Cockpit stops only a background session (one with a job file) once it is idle.
-  const left = session.job_state ? "Still running; Cockpit stops it after an hour idle, or 15 minutes when memory is low."
+  const left = session.job_state ? "Still running; Cockpit stops it after an hour idle (15 minutes when memory is low), or 6 hours idle with background work still listed."
     : "Still running in its terminal.";
   return `${by}. ${left}`;
 }
@@ -13707,7 +13741,7 @@ function safeRender() {
 // What a redraw draws from besides the user's choices on the page: the state less its clock, Claude usage (drawn on
 // its own) and the parts nothing draws (refresh), the queue order the user sees, and whether Update is starting.
 function drawnPrint(state) {
-  const unshown = { now: null, usage: null, input: null, oldest_waiting_minutes: null };
+  const unshown = { now: null, usage: null, input: null, oldest_waiting_minutes: null, model_picks: null };
   return JSON.stringify([{ ...state, ...unshown }, shownOrder(state.queue), ui.busy.has("update")]);
 }
 
@@ -14530,8 +14564,13 @@ window.addEventListener("cockpit:left-answered", (event) => {
     if (back) toast(`Taken back from the page you left. ${NOT_PUT_BACK}`, true, null, `Your words, not sent: ${back}`);
     return;
   }
-  // Only a Take back's answer carries `unsent_images`; other presses that keep their words come here too.
-  if (data.unsent_images) restoreUnsentFiles(words.key, data.item_id, data);
+  // Only a Take back's answer carries `unsent_images`; other presses that keep their words come here too. A hidden tab
+  // would keep the files where the user does not look, so they wait in storage for the board tab shown
+  // (`takeUnsentFiles`); the replay waits for that write (errors.js `answered`).
+  if (data.unsent_images) {
+    if (document.hidden) event.detail.writing = window.putBackFiles(words.key, data);
+    else restoreUnsentFiles(words.key, data.item_id, data);
+  }
   if (!back) return;
   if (!(ui.drafts.get(words.key) || "").includes(back)) restoreDraft(words.key, back);
   ui.expanded.add(words.key);
@@ -14570,7 +14609,8 @@ function takeStoredDrafts(typing) {
 // A press waits until its click has landed (`releasePress`), so Send takes the words on screen.
 function takeWaitingDrafts() {
   if (!waitingDrafts.size || pressHeld()) return false;
-  const typing = typingKey();
+  // A box's To and start line (`data-box`) belong to it, so moving from its words to them keeps the user in the box.
+  const typing = document.activeElement?.closest("[data-box]")?.dataset.box || typingKey();
   const stored = new Map(readStored(DRAFTS_KEY, []));
   let changed = false;
   for (const [key, held] of waitingDrafts) {
@@ -14587,6 +14627,10 @@ function takeWaitingDrafts() {
 document.addEventListener("focusout", () => setTimeout(() => { if (takeWaitingDrafts()) safeRender(); }));
 
 window.addEventListener("storage", (event) => {
+  if (event.key === UNSENT_FILES_KEY) {
+    if (event.newValue) takeUnsentFiles();
+    return;
+  }
   // A "To" choice another tab stored (one made there, one Cockpit brought from another device, or words put back
   // with the choice they were sent with, errors.js) replaces this tab's, so Send goes where the stored words were
   // meant to; the box the user types in here keeps its own, as its words do.
@@ -14922,13 +14966,17 @@ registerCenterView("time", {
   draw: () => { if (ui.time === null && !ui.timeError) loadTime(); else renderTime(); },
 });
 
-// #time: "Your time" from the logo menu or a link, such as the one on the step that connects a Mac, opens it in the
-// center layer.
-function followTime() {
-  if (location.hash !== "#time") return;
-  history.replaceState(history.state, "", `${location.pathname}${location.search}`);
+// #<view>: a registered center view named in the address opens in the center layer, such as #time from the logo menu
+// or the step that connects a Mac. The part scripts that register views load before this one.
+function followView(event) {
+  const view = centerViewOf(location.href);
+  if (!view) return;
+  const clear = () => history.replaceState(history.state, "", `${location.pathname}${location.search}`);
+  // On a phone the list's history entry keeps the address a fresh load came with (sidebar.js). Going back to it
+  // only clears the address, so the view the user closed stays closed.
+  if (event && history.state?.cockpitScreen === "list") return clear();
   document.querySelector(".brand-menu")?.removeAttribute("open");
-  const open = () => openCenter("time");
+  const open = () => { clear(); openCenter(view); };
   if (ui.state) open(); else document.addEventListener("cockpit:redraw", open, { once: true });
 }
 
@@ -14938,10 +14986,11 @@ document.querySelector('.brand-menu a[href="/emergency"]')
 
 followFind();
 followItem();
-followTime();
+// Part scripts hook a view's opening at DOMContentLoaded; the address a load came with waits for them.
+addEventListener("DOMContentLoaded", () => setTimeout(followView), { once: true });
 window.addEventListener("hashchange", followFind);
 window.addEventListener("hashchange", followItem);
-window.addEventListener("hashchange", followTime);
+window.addEventListener("hashchange", followView);
 // A page closed over this one (NEXT-47): what the user sent, commented or chose there shows at once.
 window.addEventListener("cockpit:page-closed", () => refresh());
 // A link to a task in that layer, such as a briefing's mention of it, closed the layer to open the task here.
@@ -14951,6 +15000,7 @@ window.addEventListener("cockpit:page-changed", () => refresh());
 // Words selected or a part picked on a page beside its step's card go into the card's reply box as a quote, with the
 // cursor under it, as words selected in the card's own text do.
 window.addEventListener("cockpit:page-quote", (event) => quoteIntoReply({ text: event.detail.text, key: `msg:step:${event.detail.stepId}` }));
+takeUnsentFiles();
 // A choice saved from a page shows on its step's card: at once from a page beside the card, else once the user stops
 // choosing, and the layer, if one is open, redraws the page when it closes.
 let choiceRefresh = null;
@@ -14964,7 +15014,12 @@ window.addEventListener("cockpit:choice-saved", (event) => {
 (async () => {
   try {
     const saved = await window.CockpitOffline?.peek("/api/state");
-    if (saved && !ui.state) await refresh(saved.data);
+    if (saved && !ui.state) {
+      const { next_history: history, ...board } = saved.data;
+      // Dated long ago and with no version, so its first drawing fetches the live history, which replaces it.
+      if (history) ui.histories.set(history.item_id, { data: history.data, version: "", at: 0, loading: false, error: "" });
+      await refresh(board);
+    }
   } catch (error) { logError("opening the saved board", error); }
   refresh();
 })();
@@ -14974,6 +15029,10 @@ setInterval(() => { if (!document.hidden && !ui.refreshing) refresh(); }, POLL_M
 document.querySelector(".brand-menu .menu-list form")?.before(zoneEntry);
 reportZone();
 setInterval(() => { if (!document.hidden) reportZone(); }, ZONE_REPORT_MS);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) reportZone(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  reportZone();
+  takeUnsentFiles();
+});
 setInterval(checkHidden, HIDDEN_CHECK_MS);
 setInterval(() => { if (!document.hidden) refreshShownHistories(); }, 5000);

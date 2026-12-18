@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from cockpit import app, cli, config, local, parts
 from cockpit.app import create_app
 from cockpit.views import read as read_view
+from tests.conftest import build_every_route
 from tests.test_setup import write_setup
 
 ORIGIN = "http://127.0.0.1:8790"
@@ -38,6 +39,10 @@ def client(world, peer="127.0.0.1", **changes):
                                                       "local_login_token": LOGIN_TOKEN} | changes))
     app = create_app(settings, world.deliverer, world.cache, world.spend_index, world.codex_index, [], read_view)
     return TestClient(app, base_url=settings.origin, client=(peer, 15432), follow_redirects=False)
+
+
+def test_every_route_of_the_local_app_builds_as_fastapi_builds_it(world):
+    assert {"/auth/local", "/auth/local/code"} <= build_every_route(client(world).app)
 
 
 def test_local_mode_has_no_public_pages(tmp_path):
@@ -154,6 +159,15 @@ def test_existing_setups_keep_google_and_claude_defaults(tmp_path):
     assert setup.providers == ("codex",)
 
 
+def checkout_on_a_branch(tmp_path):
+    """A Cockpit checkout as `setup --local` needs it: the spec file, on a branch."""
+    repo = tmp_path / "cockpit"
+    (repo / "docs").mkdir(parents=True)
+    (repo / "docs" / "SPEC.md").write_text("spec\n")
+    subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True, capture_output=True)
+    return str(repo)
+
+
 def test_bootstrap_and_login_work_without_existing_setup(tmp_path, monkeypatch):
     folder = tmp_path / "config"
     monkeypatch.setattr(config, "CONFIG_DIR", folder)
@@ -162,7 +176,7 @@ def test_bootstrap_and_login_work_without_existing_setup(tmp_path, monkeypatch):
     monkeypatch.setattr(local, "codex_command", lambda: "codex")
     config.setup.cache_clear()
     try:
-        assert cli.main(["setup", "--local", "--repo", str(Path(__file__).resolve().parents[1])]) == 0
+        assert cli.main(["setup", "--local", "--repo", checkout_on_a_branch(tmp_path)]) == 0
         assert config.SETUP_PATH.stat().st_mode & 0o077 == 0
         assert config.LOCAL_LOGIN_PATH.stat().st_mode & 0o077 == 0
         assert config.setup().providers == ("codex",)
@@ -656,6 +670,7 @@ def test_server_start_tightens_only_its_private_data_directories(tmp_path, monke
         raise RuntimeError("stopped before reading sign-in files")
 
     monkeypatch.setattr(server.auth, "read_or_create_secret", stop_before_secrets)
+    monkeypatch.setattr(server.gc_pauses, "watch", lambda: None)
     with pytest.raises(RuntimeError, match="stopped before"):
         server.main()
     backups.rmdir()
@@ -726,8 +741,7 @@ def test_setup_refuses_another_port_without_an_instance_in_one_line(tmp_path, mo
     monkeypatch.setattr(local, "codex_command", lambda: "codex")
     config.setup.cache_clear()
     try:
-        repo = str(Path(__file__).resolve().parents[1])
-        assert cli.main(["setup", "--local", "--repo", repo, "--port", "8791"]) == 1
+        assert cli.main(["setup", "--local", "--repo", checkout_on_a_branch(tmp_path), "--port", "8791"]) == 1
         assert "port must be 8790 without COCKPIT_INSTANCE" in capsys.readouterr().err
         assert not config.SETUP_PATH.exists()
     finally:

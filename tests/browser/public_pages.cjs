@@ -234,6 +234,22 @@ async function main() {
       check(`${at}: the button narrows the list to shared pages`, await otherRow.count() === 0 && await row.count() === 1, "wrong rows");
       await filter.click();
       check(`${at}: pressing it again brings every page back`, await otherRow.count() === 1, "other page missing");
+
+      // An address typed in one page's Share box stays with that page, also when Forward shows another page.
+      await page.goto(reading);
+      await openMenu();
+      await head("share-people").click();
+      await head("share-input").fill("left@example.com");
+      await shareKey.click();
+      await page.evaluate((id) => {
+        history.pushState(null, "", `/pages?id=${id}`);
+        dispatchEvent(new PopStateEvent("popstate"));
+      }, other.id);
+      await page.locator("#pages-preview h2", { hasText: `Other ${label}` }).waitFor();
+      await openMenu();
+      await head("share-people").click();
+      check(`${at}: another page's Share box starts empty`, (await head("share-input").inputValue()) === "", await head("share-input").inputValue());
+      await shareKey.click();
       await page.goto(reading);
       await shareKey.waitFor();
 

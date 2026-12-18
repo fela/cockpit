@@ -268,7 +268,7 @@ check("a reopened Edit all draft saves against the version it was written on", (
     let opened = null;
     const w = world({ render: noop, closeMenus: noop, focusSoon: noop, load: noop,
       document: { getElementById: () => ({ addEventListener: (type, handler) => { opened = handler; } }) },
-      ui: { spec: { version: "v1", text: "old" }, drafts: new Map(), editing: null, commenting: null,
+      ui: { spec: { version: "v1", text: "old" }, drafts: new Map(), bases: new Map(), editing: null, commenting: null,
         allVersion: null, latestVersion: null, moved: false } });
     w.run(part("spec.js", "function closeAll()", "function closeMenus()"));
     w.run(part("spec.js", 'document.getElementById("edit-all").addEventListener', 'document.getElementById("doc")'));
@@ -308,6 +308,98 @@ check("an Edit all draft kept through a Reload reopens on the version it was wri
   opened();
   assert.equal(ui.moved, false, "an unchanged spec was reported as changed");
   assert.equal(ui.allVersion, "v1");
+});
+
+// Cancel keeps a part's draft; once the part changes, reopening and saving it must not replace the newer text unasked.
+function partWorld() {
+  const sent = [];
+  const h = (tag, props, ...children) => ({ tag, ...props, children: children.flat(Infinity).filter(Boolean),
+    addEventListener: noop, classList: { add: noop } });
+  const w = world({ h, cancelButton: noop, toast: noop, load: noop, render: noop, confirm: () => true, CHOICES: {},
+    SHOWN_COLUMNS: new Set(), UNEDITED_COLUMNS: new Set(),
+    DOC: { name: "the spec", api: "/api/spec", saveWords: "Saves" },
+    // The server refuses a save over a part that moved, so the editor and its draft stay.
+    save: (work) => { work(); },
+    api: (method, url, body) => { sent.push(body.old); return {}; },
+    ui: { spec: { version: "v1", text: "", blocks: [] }, drafts: new Map(), bases: new Map(), editing: null,
+      commenting: null, moved: false, orphans: [], held: null } });
+  w.run(part("spec.js", "function rowText(values)", "// Saving. The Save buttons"));
+  w.run(part("spec.js", "function savePart(block, newText)", "// One cell of a row, chosen"));
+  w.run(part("spec.js", "function closeAll()", "function closeMenus()"));
+  w.run(part("spec.js", "function textBox(key, initial, rows, onSubmit)", "function commentBox(block)"));
+  w.run(part("spec.js", "function proseEditor(block)", "function selectedClass(block)"));
+  w.run(part("spec.js", "function writingToKeep()", "function draftParts(key)"));
+  w.run(part("spec.js", "function draftParts(key)", "function renderBanner()"));
+  const buttons = (node, found = []) => {
+    if (node && node.tag === "button" && node["data-save"]) found.push(node);
+    for (const child of (node && node.children) || []) buttons(child, found);
+    return found;
+  };
+  return { ...w, sent, buttons };
+}
+
+check("a reopened part draft saves against the text it was written on", () => {
+  const kinds = [
+    ["paragraph", { kind: "paragraph", key: "Intro:old", text: "Old text" }, { kind: "paragraph", key: "Intro:old", text: "Old text, then an agent edit" },
+      "proseEditor", (ui) => ui.drafts.set("edit:Intro:old", "My edit")],
+    ["row", { kind: "row", key: "Words:a", text: "| a | 1 |", columns: ["Name", "Value"], cells: ["a", "1"] },
+      { kind: "row", key: "Words:a", text: "| a | 2 |", columns: ["Name", "Value"], cells: ["a", "2"] },
+      "rowEditor", (ui) => { ui.drafts.get("row:Words:a")[0] = "b"; }],
+  ];
+  for (const [kind, before, after, editor, type] of kinds) {
+    const w = partWorld();
+    const ui = w.context.ui;
+    const draw = (block) => w.context[editor](block, false);
+    ui.spec.blocks = [before];
+    ui.editing = before.key;
+    draw(before);
+    type(ui);
+    w.run("closeAll()");
+    ui.spec = { version: "v2", text: "", blocks: [after] };
+    ui.editing = after.key;
+    const shown = w.buttons(draw(after));
+    const save = shown.find((button) => button.children[0] === "Save");
+    const saveOver = shown.find((button) => button.children[0] === "Save over newer changes");
+    // Reload brings the writing back against the text it began on, so it does not reopen over the newer text.
+    assert.deepEqual(JSON.parse(JSON.stringify(w.run("writingToKeep()").bases)), { [before.key]: before.text },
+      `${kind}: Reload would keep the draft as based on the newer text`);
+    save.onclick();
+    assert.deepEqual(w.sent, [before.text], `${kind}: the kept draft saved as based on the newer text`);
+    assert.ok(saveOver, `${kind}: the moved part offered no choice`);
+    saveOver.onclick();
+    assert.deepEqual(w.sent, [before.text, after.text], `${kind}: Save over newer changes did not save over them`);
+  }
+});
+
+check("a part editor closed untouched reopens on the newest text", () => {
+  const w = partWorld();
+  const ui = w.context.ui;
+  const before = { kind: "paragraph", key: "Intro:old", text: "Old text" };
+  const after = { kind: "paragraph", key: "Intro:old", text: "Old text, then an agent edit" };
+  ui.editing = before.key;
+  w.context.proseEditor(before);
+  w.run("closeAll()");
+  ui.editing = after.key;
+  const tree = w.context.proseEditor(after);
+  assert.equal(ui.drafts.get("edit:Intro:old"), after.text, "an untouched editor reopened on the old text");
+  assert.equal(w.buttons(tree).length, 1, "an untouched editor offered to save over newer changes");
+});
+
+// Save on an untouched row, and the banner's reload after it drops every draft, both close an editor whose draft is gone.
+check("an open row editor closes once its draft is gone", () => {
+  const row = { kind: "row", key: "Words:a", text: "| a | 1 |", columns: ["Name", "Value"], cells: ["a", "1"] };
+  for (const [path, close] of [
+    ["Save", (w, tree) => w.buttons(tree).find((button) => button.children[0] === "Save").onclick()],
+    ["reload", (w) => { w.context.ui.drafts.clear(); w.run("closeAll()"); }],
+  ]) {
+    const w = partWorld();
+    const ui = w.context.ui;
+    ui.spec.blocks = [row];
+    ui.editing = row.key;
+    close(w, w.context.rowEditor(row, false));
+    assert.equal(ui.editing, null, `${path}: the row editor stayed open`);
+    assert.deepEqual(w.sent, [], `${path}: an untouched row was saved`);
+  }
 });
 
 check("duplicate Delete shares one request, including across column redraws", async () => {

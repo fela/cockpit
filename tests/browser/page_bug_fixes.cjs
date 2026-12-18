@@ -44,7 +44,7 @@ let server, browser, serverLog = "";
       ask: "Review the tasks plan", session_id: item.sessions[0] }, true)).step : null;
     const comment = async (text) => call("POST", `/api/item-pages/${report.id}/comments`, {
       revision: report.revision, step_id: step?.id ?? null, text,
-      anchor: {kind:"text",quote:"Review the tasks list.",prefix:"",suffix:""},
+      anchor: {kind:"text",quote:"Review the tasks list.",prefix:"",suffix:"",headings:[]},
     });
     return { item, report, step, comment };
   };

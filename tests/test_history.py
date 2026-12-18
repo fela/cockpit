@@ -141,6 +141,32 @@ def test_a_reply_past_the_limit_says_where_it_was_cut(world: World, transcripts:
     assert kept == "a" * history.REPLY_CHARS + "\n\n[Cut at 20,000 characters; the rest is in the session.]"
 
 
+def test_turns_are_read_for_sessions_tied_to_an_item_and_no_others(world: World, transcripts: Path) -> None:
+    by_message, loose_message, unrelated = (f"{n}3333333-3333-4333-8333-333333333333" for n in "345")
+    item = put_item(world, sessions=[SESSION_A])
+    step = put_step(world)["step"]
+    conn = connect(world)
+    conn.execute("UPDATE steps SET session_id = ? WHERE id = ?", (SESSION_B, step["id"]))
+    for item_id, session_id in ((item["id"], by_message), (None, loose_message)):
+        conn.execute(
+            "INSERT INTO messages (author, item_id, session_id, text, state, created_at)"
+            " VALUES ('user', ?, ?, 'Go on', 'sent', '2026-01-15T09:00:00Z')",
+            (item_id, session_id),
+        )
+    for session_id in (SESSION_A, SESSION_B, by_message, loose_message, unrelated):
+        path = transcripts / "-home-sam-dev-app" / f"{session_id}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(entry, separators=(",", ":")) + "\n" for entry in (
+            reply("2026-01-15T10:00:00.000Z", f"Done in {session_id[0]}", "m1"),
+            turn("2026-01-15T10:00:01.000Z", 1_000),
+        )))
+
+    assert history.read_all_turns(conn) == 3
+    read = {record["session_id"] for record in conn.execute("SELECT session_id FROM session_turns")}
+    assert read == {SESSION_A, SESSION_B, by_message}
+    assert history.read_all_turns(conn) == 0
+
+
 def message(conn: sqlite3.Connection, item_id: int, step_id: int | None, text: str, at: str) -> int:
     return conn.execute(
         "INSERT INTO messages (author, item_id, session_id, step_id, text, state, created_at, sent_at)"

@@ -169,6 +169,15 @@ def test_spec_page_shows_blocks_with_their_comments(world: World) -> None:
     assert world.client.get("/spec").status_code == 200
 
 
+def test_the_two_lists_arrive_in_one_column_without_the_more_menu(world: World) -> None:
+    for path, listed in (("/spec", False), ("/skills", True), ("/skills/tasks", False), ("/writing", True)):
+        page = world.client.get(path, headers={**world.user(), "Accept-Encoding": "identity"})
+        assert page.status_code == 200
+        assert ('<main class="spec-layout skill-index">' in page.text) is listed, path
+        assert ('<details id="spec-more" hidden' in page.text) is listed, path
+        assert page.headers["Content-Length"] == str(len(page.content)), path
+
+
 def test_feedback_target_must_name_the_spec_or_the_page(world: World) -> None:
     response = world.client.post(
         "/api/feedback",

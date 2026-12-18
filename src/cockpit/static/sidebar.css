@@ -13,8 +13,6 @@ body[data-layout="sidebar"] .layout {
   column-gap: 0;
   min-height: 100vh;
 }
-/* Priorities and Pinned move from the side column into the rail, so the side column stays out. */
-body[data-layout="sidebar"] .layout > .side { display: none; }
 
 .rail {
   position: sticky;
@@ -28,7 +26,9 @@ body[data-layout="sidebar"] .layout > .side { display: none; }
   padding: 10px 8px 0;
   background: var(--margin);
 }
-.rail-top { display: flex; align-items: center; gap: 2px; min-height: 32px; }
+/* The top line and Search keep the heights of the keys sidebar.js moves into them, so the list below stands in its
+   place from the first frame (SPEC UI-48). */
+.rail-top { display: flex; align-items: center; gap: 2px; min-height: 36px; }
 .rail .brand-menu { margin: 0 4px 0 0; }
 .rail .brand { margin: 0; }
 /* The menu under the logo lists every page at every width, with Feedback beside it in the top line. */
@@ -45,6 +45,7 @@ body[data-briefing-unread] .rail .brand-mark::before { content: ""; position: ab
 .rail-actions > #feedback-mode .feedback-count { display: none; }
 /* A newer Cockpit's Reload (UI-13) leads the top's keys, a little larger than them so its gold is seen. */
 :root .rail-actions > #reload { width: 28px; height: 28px; margin-right: 6px; }
+.rail-search { min-height: 32px; }
 .rail-search .command-trigger { width: 100%; height: 32px; margin: 0; padding: 0 6px 0 10px; justify-content: space-between; color: var(--text-3); background: var(--surface); box-shadow: inset 0 0 0 1px var(--margin-line); }
 .rail-search .command-trigger:hover { color: var(--text); }
 

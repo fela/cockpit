@@ -55,6 +55,8 @@ log = logging.getLogger(__name__)
 WEEK_LIST_USD = 2400.0
 PLAN_USD_PER_PERCENT = 0.5
 REFRESH_SECONDS = 60
+# A count of Claude's or Codex's use that takes this long is logged; a quicker one, the usual, is not.
+SLOW_COUNT_SECONDS = 0.5
 # How often a refresh saves what was read (resume), so a restart reads only what was appended since.
 SAVE_SECONDS = 600
 # Transcripts last written longer ago than this are not read; the page asks for at most this many days.
@@ -1097,7 +1099,9 @@ def refresh_codex_forever(codex_index: codex.CodexIndex, saved: Path) -> None:
         except Exception:
             log.exception("counting Codex use from its session files failed")
         else:
-            log.info("Codex use counted in %.1f s", time.monotonic() - started)
+            took = time.monotonic() - started
+            if took >= SLOW_COUNT_SECONDS:
+                log.info("Codex use counted in %.1f s", took)
             version = codex_index.version()
             if version != saved_version and (saved_at is None or time.monotonic() - saved_at >= SAVE_SECONDS):
                 saved_at = time.monotonic()

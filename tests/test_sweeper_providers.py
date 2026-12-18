@@ -35,7 +35,7 @@ def test_every_launch_path_keeps_the_selected_provider(world, fallback, path, re
         if reuse:
             old = iso(now - timedelta(hours=2))
             conn.execute("INSERT INTO codex_threads (session_id, name, cwd, updated_at, model) VALUES (?, ?, ?, ?, ?)",
-                         (SESSION_B, "Cockpit sweep", str(world.checkout), old, "gpt-6.2-sol"))
+                         (SESSION_B, "Cockpit sweep", str(world.checkout), old, "gpt-6.3-astra"))
             cursor = conn.execute("INSERT INTO messages (author, session_id, text, state, created_at, sent_at, provider)"
                                   " VALUES ('cockpit', ?, 'sweep', 'sent', ?, ?, 'codex')", (SESSION_B, old, old))
             db.kv_set(conn, "sweep_launch", {"message_id": cursor.lastrowid, "kind": "sweep", "step_ids": []})
@@ -58,7 +58,7 @@ def test_every_launch_path_keeps_the_selected_provider(world, fallback, path, re
         assert message["provider"] == "codex"
         assert message["session_id"] == (SESSION_B if reuse else None)
         if not reuse:
-            assert message["new_options"] == {"model": "gpt-6.2-sol", "effort": "high"}
+            assert message["new_options"] == {"model": "gpt-6.3-astra", "effort": "high"}
         with pytest.raises(store.Conflict):
             sweeper.launch(conn, "cockpit", "again", world.checkout, exists, "sweep", [])
         if path == "recovery":
@@ -139,7 +139,7 @@ def test_failed_codex_turn_reports_the_error_and_releases_the_launch(world, fall
         created_at = iso(datetime.now(UTC) - timedelta(seconds=2))
         conn.executemany("UPDATE steps SET checked_at = ? WHERE id = ?", [(created_at, step_id) for step_id in step_ids])
         conn.execute("INSERT INTO codex_threads (session_id, name, cwd, updated_at, state, detail, model)"
-                     " VALUES (?, 'Cockpit sweep', ?, ?, 'failed', 'Codex usage limit reached', 'gpt-6.2-sol')",
+                     " VALUES (?, 'Cockpit sweep', ?, ?, 'failed', 'Codex usage limit reached', 'gpt-6.3-astra')",
                      (SESSION_B, str(world.checkout), failed_at))
         cursor = conn.execute("INSERT INTO messages (author, session_id, text, state, created_at, sent_at, provider)"
                               " VALUES ('cockpit', ?, 'sweep', 'sent', ?, ?, 'codex')", (SESSION_B, created_at, now))

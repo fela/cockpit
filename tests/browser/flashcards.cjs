@@ -120,16 +120,14 @@ async function main() {
     const seeded = await until(async () => (await board()).seed.length === 0, 10e3);
     check("the confirmed card gets its confirmation recorded as its first review", seeded, JSON.stringify((await board()).seed));
     await next.screenshot({ path: path.join(work, "flashcard-front.png") });
-    const tag = calendar.locator(".fc-newtag");
-    await tag.focus();
-    await page.keyboard.press(" ");
-    const ticked = await tag.getAttribute("aria-pressed");
-    await page.keyboard.press(" ");
-    check("Space on the focused tag ticks it, and again unticks it, with the answer still hidden",
-      ticked === "true" && await tag.getAttribute("aria-pressed") === "false" && !await calendar.locator(".fc-back").count()
-      && await page.evaluate(() => document.activeElement?.classList.contains("fc-newtag")),
-      JSON.stringify([ticked, await tag.getAttribute("aria-pressed"), await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 80))]));
-    await tag.blur();
+    // The new card's tag is a label, orange with white text in both themes, with nothing to tick.
+    const tagLook = await calendar.locator(".fc-newtag").evaluate((tag) => {
+      const style = getComputedStyle(tag);
+      return { text: tag.textContent, tag: tag.tagName, focusable: tag.tabIndex >= 0, color: style.color, background: style.backgroundColor };
+    });
+    check("the new card's tag is an orange label with white text, with nothing to tick",
+      tagLook.text === "New card" && tagLook.tag === "SPAN" && !tagLook.focusable && /^(rgb\(255, 255, 255\)|oklch\(1 0 0\))$/.test(tagLook.color)
+      && tagLook.background !== "rgba(0, 0, 0, 0)", JSON.stringify(tagLook));
     await page.screenshot({ path: path.join(work, "flashcard-page.png") });
 
     // The card up next has its own row in Inbox, picked while the card shows, and the next due card a lighter row where
@@ -262,6 +260,60 @@ async function main() {
     await calendar.locator(".fc-ask").getByRole("button", { name: "Cancel" }).click();
     check("Cancel closes it", !await ask.count(), "");
 
+    // Send sends the change on its own, unrated: the card leaves Next up and waits in Waiting, marked Editing, until an
+    // edit changes it; pressing its row brings it back as it stands.
+    const waiting = page.locator("#sidebar .sidebar-group.waiting");
+    const waitingRow = waiting.locator('li[data-card-snoozed="calendar-years"]');
+    const sentToast = /Sent: it returns once changed/;
+    await page.keyboard.press("r");
+    await ask.fill("Say why the year needed fixing");
+    await page.emulateMedia({ colorScheme: "dark" });
+    await next.screenshot({ path: path.join(work, "flashcard-ask-send-dark.png") });
+    await page.emulateMedia({ colorScheme: "light" });
+    await newToast(page, () => calendar.locator(".fc-ask").getByRole("button", { name: "Send" }).click());
+    check("Send says it sent the change", sentToast.test(await page.locator("#toast").innerText()),
+      await page.locator("#toast").innerText());
+    const heldOnBoard = async () => {
+      const shown = await board();
+      return !shown.cards.some((card) => card.id === "calendar-years") && shown.held.some((card) => card.id === "calendar-years");
+    };
+    check("Send takes the card out of Next up, unrated, and Cockpit keeps it out",
+      !await calendar.count() && await until(heldOnBoard, 5e3), JSON.stringify(await board()));
+    await toastShot(page, path.join(work, "flashcard-sent-toast.png"));
+    await waiting.locator(":scope > summary").click();
+    check("Waiting lists it as being edited", await until(() => waitingRow.isVisible(), 5e3)
+      && /Why does the calendar[\s\S]*Editing/.test(await waitingRow.innerText()), await waiting.innerText());
+    await page.locator("#sidebar").screenshot({ path: path.join(work, "flashcard-editing.png") });
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.locator("#sidebar").screenshot({ path: path.join(work, "flashcard-editing-dark.png") });
+    await page.emulateMedia({ colorScheme: "light" });
+    const bringBackFromEditing = async (name) => {
+      await waitingRow.locator(".side-row").click();
+      check(name, await until(async () => await calendar.count() > 0 && !await waitingRow.count(), 10e3)
+        && await until(async () => !await heldOnBoard(), 5e3), `${await next.innerText()}\n${await waiting.innerText()}`);
+      await page.evaluate(() => document.activeElement?.blur());
+      await page.keyboard.press("Space");
+      await calendar.locator(".fc-back").waitFor({ timeout: 5e3 });
+    };
+    await bringBackFromEditing("pressing its Editing row brings the card back now");
+    // Ctrl+Enter in the box sends too, here at phone width; Bring back on its notice brings the card back as well.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.keyboard.press("r");
+    await ask.fill("And name the pope");
+    await newToast(page, () => ask.press("Control+Enter"));
+    check("Ctrl+Enter sends the change as Send does", !await ask.count() && !await calendar.count()
+      && sentToast.test(await page.locator("#toast").innerText()), await page.locator("#toast").innerText());
+    // On a phone's item screen the toast shows at the top.
+    await page.screenshot({ path: path.join(work, "flashcard-sent-toast-phone.png") });
+    await page.locator("#toast").getByRole("button", { name: "Bring back" }).click();
+    check("Bring back on the notice brings the card back", await until(async () => await calendar.count() > 0, 10e3)
+      && await until(async () => !await heldOnBoard(), 5e3), await next.innerText());
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.evaluate(() => document.activeElement?.blur());
+    await page.keyboard.press("Space");
+    await calendar.locator(".fc-back").waitFor({ timeout: 5e3 });
+    await waiting.locator(":scope > summary").click();
+
     // X drops the new card in the cards repo, as it drops a step; Undo in the toast brings it back to Next up, ahead of a
     // step opened meanwhile.
     await page.keyboard.press("x");
@@ -377,8 +429,6 @@ async function main() {
     check("Z snoozes the card: it leaves Next up and Cockpit keeps it out",
       !await calendar.count() && await until(async () => !await listedOnBoard(), 5e3), JSON.stringify(await board()));
     // Waiting lists it as it lists a snoozed step; pressing its row brings it back now.
-    const waiting = page.locator("#sidebar .sidebar-group.waiting");
-    const waitingRow = waiting.locator('li[data-card-snoozed="calendar-years"]');
     await waiting.locator(":scope > summary").click();
     check("Waiting lists the snoozed card with how long until it comes back", await until(() => waitingRow.isVisible(), 5e3)
       && /Why does the calendar[\s\S]*2h/.test(await waitingRow.innerText()), await waiting.innerText());
@@ -587,7 +637,7 @@ async function main() {
       && await wordsBox.inputValue() === "when the moon is full", 5e3), await dialog.innerText());
     await dialog.getByRole("button", { name: "Cancel" }).click();
     check("and the card is back in Next up and out of Waiting", await until(async () => await calendar.count() > 0 && await listedOnBoard(), 5e3)
-      && await until(async () => !await waitingRow.count(), 5e3), JSON.stringify(await board()));
+      && await until(async () => !await waitingRow.count(), 5e3), `${JSON.stringify(await board())}\n${await waiting.innerText()}`);
 
     await menuKey.click();
     await opener("Snooze all cards").click();
@@ -629,15 +679,10 @@ async function main() {
     await phonePage.locator("#next").screenshot({ path: path.join(work, "flashcard-front-phone.png") });
     const phoneBox = await phoneCard.locator(".fc-answer textarea").evaluate((box) => box.offsetHeight);
     check("on a phone the empty answer box is tall enough to tap", phoneBox >= 44, String(phoneBox));
-    // The note saying why the card's snooze words could not be read starts below the new-card tag's widened tap area. This
-    // checks the hit box only: a phone's touch adjustment can still move a tap near the note's top edge onto the tag.
-    const noteTop = await phoneCard.evaluate((card) => {
-      const tag = card.querySelector(".fc-newtag").getBoundingClientRect();
-      const x = tag.left + tag.width / 2, y = card.querySelector(".snooze-unread")?.getBoundingClientRect().top + 1;
-      return { hit: document.elementFromPoint(x, y)?.closest(".fc-newtag, .snooze-unread")?.className, x, y, tagBottom: tag.bottom };
-    });
-    check("on a phone the not-snoozed note starts below the new-card tag's tap area", noteTop.hit === "snooze-unread",
-      JSON.stringify(noteTop));
+    // The note saying why the card's snooze words could not be read starts below the new-card tag.
+    const noteTop = await phoneCard.evaluate((card) => ({ tagBottom: card.querySelector(".fc-newtag").getBoundingClientRect().bottom,
+      noteTop: card.querySelector(".snooze-unread")?.getBoundingClientRect().top }));
+    check("on a phone the not-snoozed note starts below the new-card tag", noteTop.noteTop >= noteTop.tagBottom, JSON.stringify(noteTop));
     // On a phone the ⋯ opens as a sheet, as a step's does, with every entry on screen and tall enough to tap.
     const phoneMenu = phoneCard.locator(".fc-menu");
     await phoneMenu.locator(":scope > summary").tap();
@@ -713,7 +758,7 @@ async function main() {
     check("an answer typed before Snooze all is back in the box after Undo",
       await calendar.locator(".fc-answer textarea").inputValue() === "Founding of the city", await calendar.innerHTML());
 
-    // L marks it as looking good; 3 rates it Good, which confirms it in the cards repo and records the review.
+    // 3 rates it Good, which confirms the new card in the cards repo and records the review.
     await page.reload();
     await cardRow.locator(".side-row").click();
     await calendar.waitFor({ timeout: 15e3 });
@@ -776,20 +821,17 @@ async function main() {
     await page.emulateMedia({ colorScheme: "light" });
     // An opened view covers Next up; the card's keys wait for it to close.
     await page.evaluate(() => openCenter("time"));
-    await page.keyboard.press("l");
     await page.keyboard.press("d");
     await delay(1000);
-    check("with a view open, L and D leave the card alone", await calendar.count() === 1 && field("calendar-years", "status") !== "dropped"
-      && await calendar.locator(".fc-newtag").getAttribute("aria-pressed") !== "true", cardFile("calendar-years"));
+    check("with a view open, D leaves the card alone", await calendar.count() === 1 && field("calendar-years", "status") !== "dropped",
+      cardFile("calendar-years"));
     await page.evaluate(() => closeCenter(true));
     await page.keyboard.press("Shift+D");
     await page.keyboard.press("Shift+Z");
     await delay(1000);
     check("Shift+D and Shift+Z leave the card alone", await calendar.count() === 1 && field("calendar-years", "status") !== "dropped"
       && !(await board()).snoozed.length, cardFile("calendar-years"));
-    await page.keyboard.press("l");
-    check("L marks Looks good", await calendar.locator(".fc-newtag").getAttribute("aria-pressed") === "true", "");
-    await next.screenshot({ path: path.join(work, "flashcard-looks-good.png") });
+    await next.screenshot({ path: path.join(work, "flashcard-new-answer.png") });
     await page.keyboard.press("3");
     check("rating it leaves Next up to the first step", await until(async () => !await calendar.count()
       && /Review Alpha/.test(await next.innerText()), 5e3), await next.innerText());
@@ -800,7 +842,7 @@ async function main() {
     check("the rating saves the typed answer with the review", await until(async () => (stored = await typedAnswers()).length > 0, 5e3)
       && stored.length === 1 && stored[0].card_id === "calendar-years" && stored[0].answer === answerText
       && stored[0].rating === 3, JSON.stringify(stored));
-    check("Looks good confirms it in its file", await until(() => Boolean(field("calendar-years", "confirmed")), 5e3),
+    check("rating a new card with no change request confirms it in its file", await until(() => Boolean(field("calendar-years", "confirmed")), 5e3),
       cardFile("calendar-years"));
     // The confirmation and the review are separate saves, so the board can list the card for a moment after its file changes.
     let after = null;
@@ -826,7 +868,7 @@ async function main() {
     check("Forward returns to the picked card", await until(async () => await pickedCard.count() > 0
       && await firstCardRow.evaluate((row) => row.classList.contains("sel")), 5e3), await next.innerText());
 
-    // Undo in the rating's notice takes the rating back: the card shows again, ready now, unconfirmed, with Looks good on.
+    // Undo in the rating's notice takes the rating back: the card shows again, ready now, unconfirmed and marked new.
     const ratedToast = page.locator("#toast", { hasText: /Rated Good: back in \d/ });
     check("the notice says the rating and when the card is back", await ratedToast.isVisible(), await page.locator("#toast").innerText());
     await page.screenshot({ path: path.join(work, "flashcard-rated.png") });
@@ -860,8 +902,7 @@ async function main() {
     await page.unroute("**/api/flashcards/undo-review");
     await page.waitForTimeout(1e3);
     check("the card stays once Cockpit lists it again", await calendar.locator(".fc-back").count() === 1, await next.innerText());
-    check("its answer shows Looks good still on",
-      await calendar.locator(".fc-newtag").getAttribute("aria-pressed") === "true", await calendar.innerText());
+    check("it shows marked new again", await calendar.locator(".fc-newtag").isVisible(), await calendar.innerText());
     // E rates Good once the answer shows, as it closes a step.
     await page.keyboard.press("e");
     check("E rates it Good and confirms it again", await until(async () => !await calendar.count()
@@ -971,6 +1012,7 @@ async function main() {
     const undoneId = await shownId();
     await until(async () => (await board()).cards.some((card) => card.id === undoneId), 5e3);
     const firstId = await anyCard.getAttribute("data-card");
+    const firstNew = (await board()).cards.find((card) => card.id === firstId)?.new;
     await watchForStep(page);
     await page.keyboard.press("Space");
     await anyCard.locator(".fc-back").waitFor({ timeout: 5e3 });
@@ -982,7 +1024,8 @@ async function main() {
     check("a click on Good while the change box keeps the focus takes the card away at once",
       await until(async () => !await next.locator(`.fc[data-card="${firstId}"]`).count(), 1e3), await next.innerText());
     const review = await reviewed;
-    check("a rating with the answer box left empty saves no answer", review.ok() && review.request().postDataJSON().answer === null
+    check("a rating with the answer box and change box left empty saves no answer, and confirms a new card",
+      review.ok() && review.request().postDataJSON().answer === null && review.request().postDataJSON().looks_good === firstNew
       && JSON.stringify((await typedAnswers()).map((entry) => entry.card_id)) === '["calendar-years"]',
       review.request().postData());
     const followed = await until(async () => (await next.locator(".fc").getAttribute("data-card").catch(() => null)) !== firstId
@@ -1045,6 +1088,10 @@ async function main() {
     const deckEnd = (await board()).snoozed_decks.find((row) => row.deck === "spanish").until;
     await postFlashcard("snooze-deck", { deck: "spanish", until: null, ends: deckEnd });
     for (let i = 1; i < 20; i++) addSpanish(`piso-${i}`);
+    // Rating a new card confirms it in its file, which needs the file committed, as the flashcards session leaves it.
+    for (const args of [["add", "."], ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "Cards"]]) {
+      execFileSync("git", args, { cwd: path.join(work, "cards-repo") });
+    }
     const full = await board();
     const farId = Array.from({ length: 19 }, (_, i) => `piso-${i + 1}`).find((id) => !full.cards.some((card) => card.id === id));
     check("a due Spanish card is outside the ten cards the board lists", full.cards.length === 10 && Boolean(farId), JSON.stringify(full));
@@ -1217,6 +1264,23 @@ async function main() {
     check("back online, the rating reaches Cockpit with the typed answer",
       await until(async () => (await typedAnswers()).some((entry) => entry.card_id === keptId && entry.answer === keptAnswer), 20e3)
         && await until(async () => (await waitingAnswers()).length === 0, 5e3), JSON.stringify(await typedAnswers()));
+
+    // A card picked early, then passed over by a sent Add whose Inbox top row is a step, waits for its 3 steps again:
+    // the step after the one finished next shows, not the card.
+    await page.evaluate(() => fetch("/api/flashcards/settings", { method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ shift: 0, paused_until: null, back_to_back: false }) }));
+    await until(() => page.evaluate(() => ui.state.flashcards.shift === 0 && !ui.state.flashcards.back_to_back), 15e3);
+    await until(async () => !await next.locator(".fc").count() && /Review/.test(await next.innerText()), 10e3);
+    await inbox.locator("li[data-card] .side-row").first().click();
+    await next.locator(".fc").waitFor({ timeout: 5e3 });
+    await page.evaluate(() => { showInboxTop(); render(false); });
+    await until(async () => !await next.locator(".fc").count(), 5e3);
+    const finished = (await next.innerText()).match(/Review \w+/)?.[0];
+    await next.locator('button[data-key="E"]').click();
+    await until(async () => !(await next.innerText()).includes(finished), 5e3);
+    await delay(2000);
+    check("a card picked early and passed over by a sent Add waits for its steps", !await next.locator(".fc").count()
+      && /Review/.test(await next.innerText()), `finished ${finished}\n${await next.innerText()}`);
     check("no page errors", errors.length === 0, errors.join(" | "));
     await context.close();
     console.error(`  screenshots in ${work}`);

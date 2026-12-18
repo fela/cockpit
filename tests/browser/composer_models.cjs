@@ -122,43 +122,58 @@ async function main() {
           await openItem();
           if (kind === "session") await page.evaluate(([id, itemId]) => openSessionView(id, itemId), [SOURCE, item.id]);
           const draftKey = kind === "session" ? await page.evaluate(() => sessionKey()) : step ? `msg:step:${step.id}` : `msg:item:${item.id}`;
-          const area = page.locator(`textarea[data-key="${draftKey}"]`);
-          const composer = page.locator(`.composer:has(textarea[data-key="${draftKey}"])`);
-          const pickMenu = (field) => composer.locator(`details[data-turn-pick="${field}"]`);
-          const pick = async (field, label) => {
-            const menu = pickMenu(field);
-            if (!await menu.evaluate((el) => el.open)) await menu.locator("summary").click();
+          // The page itself, not the fading copy a Send flies to the list on the left (.close-fx).
+          const area = page.locator(`main textarea[data-key="${draftKey}"]`);
+          const composer = page.locator(`main .composer:has(textarea[data-key="${draftKey}"])`);
+          const trigger = composer.locator('[data-turn-pick="model"]');
+          const dialog = page.locator("dialog.model-picker[open]");
+          const choice = (name) => dialog.locator(".model-row")
+            .filter({ has: page.locator(".model-name", { hasText: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`) }) });
+          const openPicker = async () => {
+            if (!await dialog.count()) await trigger.click();
+            await dialog.waitFor();
             if (width < 600) {
-              const bounds = await menu.locator(".menu-list").boundingBox();
-              assert(bounds.x >= 0 && bounds.x + bounds.width <= width + 1, `${field} menu fits the phone: ${JSON.stringify(bounds)}`);
+              const bounds = await dialog.boundingBox();
+              assert(bounds.x >= 0 && bounds.x + bounds.width <= width + 1, `the model picker fits the phone: ${JSON.stringify(bounds)}`);
             }
-            await menu.getByRole("menuitemradio", { name: label, exact: true }).click();
+          };
+          // Picks the model named `name` in the model picker, at `effort` when one is given.
+          const pick = async (name, effort) => {
+            await openPicker();
+            await dialog.locator(".model-search input").fill(name);
+            const row = choice(name);
+            if (effort) {
+              await row.hover();
+              // On a phone a row shows its efforts only after a first tap on it.
+              if (!(await row.locator(`[data-effort="${effort}"]`).isVisible())) await row.locator(".model-name").click();
+              await row.locator(`[data-effort="${effort}"]`).click();
+            } else await row.locator(".model-name").click();
+            // On a phone the first tap on a row shows its efforts, and the second picks it.
+            if (await dialog.count()) await row.locator(".model-name").click();
+            await dialog.waitFor({ state: "detached" });
           };
           const shown = async (model, effort) => {
-            assert.equal(await pickMenu("model").locator("summary").getAttribute("aria-label"), `Model: ${model}`);
-            assert.equal(await pickMenu("effort").locator("summary").getAttribute("aria-label"), `Effort: ${effort}`);
+            assert.equal(await trigger.getAttribute("aria-label"), `Model: ${model}, ${effort} effort`);
           };
           if (kind === "session") {
             await area.waitFor();
             await area.focus();
-            await shown("Sonnet 5.5", "Medium");
+            await shown("Sonnet 5.5", "medium");
             assert.equal(await page.evaluate(() => sessionView.id), SOURCE, "opening old source history does not follow a completed transfer");
             sourceSettings = { ...SETTINGS, model: "claude-opus-5-5", effort: "high", capacity: unavailable };
             await page.evaluate(async () => { await refresh(); });
-            await eventually(async () => (await pickMenu("model").locator("summary").getAttribute("aria-label")) === "Model: Opus 5.5", "open conversation updates its empty composer to current settings");
-            await shown("Opus 5.5", "High");
+            await eventually(async () => (await trigger.getAttribute("aria-label")) === "Model: Opus 5.5, high effort", "open conversation updates its empty composer to current settings");
             await composer.locator(".turn-capacity").waitFor({ state: "visible" });
             assert.equal(await area.inputValue(), "", "settings refresh keeps the empty input empty");
             await page.screenshot({ path: path.join(shots, `composer-session-refresh-${width}.png`) });
             const freshWords = `Keep these newly typed words (${width})`;
             await area.fill(freshWords);
-            await pick("model", "GPT-6.2 Sol");
-            await pick("effort", "High");
+            await pick("GPT-6.2 Sol", "high");
             await area.focus();
             await area.evaluate((el) => el.setSelectionRange(5, 12));
             sourceSettings = { ...SETTINGS, capacity: capacities["claude-sonnet-5-5"] };
             await page.evaluate(async () => { await refresh(); });
-            await shown("GPT-6.2 Sol", "High");
+            await shown("GPT-6.2 Sol", "high");
             assert.equal(await area.inputValue(), freshWords, "source settings refresh preserves a typed draft");
             assert.deepEqual(await area.evaluate((el) => [el.selectionStart, el.selectionEnd]), [5, 12], "source settings refresh preserves selection");
             assert.equal(await composer.locator(".turn-capacity").isVisible(), false, "pending model capacity replaces source-model warning");
@@ -190,43 +205,38 @@ async function main() {
             });
             const assertRed = async (node, description) => eventually(async () =>
               await node.evaluate((el) => el.isConnected ? getComputedStyle(el).color : null) === red, description);
-            await assertRed(pickMenu("model").locator("summary"), "selected limited model is red");
+            await assertRed(trigger, "selected limited model is red");
             await assertRed(warning, "capacity warning uses the red error color");
             await page.screenshot({ path: path.join(shots, `composer-capacity-warning-${width}.png`) });
-            await pickMenu("model").locator("summary").click();
-            const choice = (name) => pickMenu("model").getByRole("menuitemradio", { name: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?: |$)`) });
+            await openPicker();
+            await dialog.locator('[data-tab="claude"]').click();
             const limited = choice("Sonnet 5.5");
-            const low = choice("GPT-6.2 Sol");
-            assert.match(await limited.textContent(), /Unavailable/);
-            assert.match(await low.textContent(), /5% left/);
-            await assertRed(limited, "limited model option is red");
-            await assertRed(low, "near-exhausted model option is red");
-            assert.equal(await limited.isDisabled(), false, "user can choose to wait on a limited model");
-            assert.equal(await low.isDisabled(), false, "near-exhausted model remains selectable");
-            assert.equal(await choice("GPT-6.1 Terra").locator(".turn-capacity-state").count(), 0, "unknown capacity has no red badge");
-            assert.equal(await choice("GPT-6 Luna").locator(".turn-capacity-state").count(), 0, "expired capacity has no red badge");
+            assert.equal(await limited.locator(".model-usage").textContent(), "Unavailable");
+            await assertRed(limited.locator(".model-usage"), "a limited model says Unavailable in red");
+            await dialog.locator('[data-tab="codex"]').click();
+            assert.equal(await choice("GPT-6.2 Sol").locator(".model-usage").textContent(), "5% left");
+            assert.equal(await choice("GPT-6.1 Terra").locator(".model-usage").count(), 0, "unknown capacity shows no usage");
+            assert.equal(await choice("GPT-6 Luna").locator(".model-usage").count(), 0, "expired capacity shows no usage");
             await page.screenshot({ path: path.join(shots, `composer-capacity-menu-${width}.png`) });
-            await limited.click();
-            assert.equal(await warning.isVisible(), true, "choosing to wait keeps the warning");
-            const choose = async (name) => {
-              const menu = pickMenu("model");
-              if (!await menu.evaluate((el) => el.open)) await menu.locator("summary").click();
-              await choice(name).click();
-            };
+            await page.keyboard.press("Escape");
+            await dialog.waitFor({ state: "detached" });
+            await pick("Sonnet 5.5", null);
+            assert.equal(await warning.isVisible(), true, "choosing to wait on a limited model keeps the warning");
+            const choose = (name) => pick(name, null);
             await choose("GPT-6.2 Sol");
             assert.match(await warning.textContent(), /nearly out of capacity \(5% left\)/);
-            await assertRed(pickMenu("model").locator("summary"), "selected near-exhausted model is red");
+            await assertRed(trigger, "selected near-exhausted model is red");
             await choose("Opus 5.5");
             assert.equal(await warning.isVisible(), true, "same-provider alternative uses this session's account capacity over pooled available capacity");
-            await assertRed(pickMenu("model").locator("summary"), "same-account limited alternative remains red");
+            await assertRed(trigger, "same-account limited alternative remains red");
             await choose("Haiku 5.5");
             assert.equal(await warning.isVisible(), false, "switching to an available model removes the warning");
-            assert.equal(await pickMenu("model").locator("summary").evaluate((el) => el.classList.contains("capacity-warning")), false);
+            assert.equal(await trigger.evaluate((el) => el.classList.contains("capacity-warning")), false);
             await page.screenshot({ path: path.join(shots, `composer-capacity-switched-${width}.png`) });
             for (const name of ["GPT-6.1 Terra", "GPT-6 Luna"]) {
               await choose(name);
               assert.equal(await warning.isVisible(), false, `${name}'s unknown or expired capacity is not red`);
-              assert.equal(await pickMenu("model").locator("summary").evaluate((el) => el.classList.contains("capacity-warning")), false);
+              assert.equal(await trigger.evaluate((el) => el.classList.contains("capacity-warning")), false);
             }
             assert.deepEqual(requests, [], "capacity checks and model switches make no agent requests");
             assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0, "capacity controls fit the page");
@@ -236,7 +246,7 @@ async function main() {
           }
           const words = `Keep the weekly reminder context (${width} ${kind})`;
           await area.fill(words);
-          await shown(kind === "codex" ? "GPT-6.2 Sol" : "Sonnet 5.5", "Medium");
+          await shown(kind === "codex" ? "GPT-6.2 Sol" : "Sonnet 5.5", "medium");
           assert.equal(await page.getByRole("menuitem", { name: "Hand to Codex", exact: true }).count(), 0);
           if (step) {
             const menu = page.locator(`#next > [data-step="${step.id}"]:not(.motion-ghost) .step-menu`);
@@ -246,31 +256,30 @@ async function main() {
             await menu.locator("summary").click();
           }
           // One combined model picker presents both providers; choosing only stages the next Send.
-          await pickMenu("model").locator("summary").click();
-          assert(await pickMenu("model").getByText("Claude", { exact: true }).isVisible());
-          assert(await pickMenu("model").getByText("Codex", { exact: true }).isVisible());
-          assert.equal(await pickMenu("model").getByRole("menuitemradio", { name: kind === "codex" ? "GPT-6.2 Sol" : "Sonnet 5.5", exact: true }).getAttribute("aria-checked"), "true");
+          await openPicker();
+          assert.equal(await dialog.locator('[data-tab="claude"]').count(), 1);
+          assert.equal(await dialog.locator('[data-tab="codex"]').count(), 1);
+          await dialog.locator(`[data-tab="${kind === "codex" ? "codex" : "claude"}"]`).click();
+          assert.equal(await choice(kind === "codex" ? "GPT-6.2 Sol" : "Sonnet 5.5").getAttribute("aria-selected"), "true");
           await page.screenshot({ path: path.join(shots, `composer-models-menu-${width}-${kind}.png`) });
+          await page.keyboard.press("Escape");
           const cross = kind === "cross" || kind === "step";
           const modelLabel = kind === "codex" ? "GPT-6.1 Terra" : cross ? "GPT-6.2 Sol" : "Opus 5.5";
-          await pickMenu("model").getByRole("menuitemradio", { name: modelLabel, exact: true }).click();
-          await pick("effort", "High");
-          await shown(modelLabel, "High");
+          await pick(modelLabel, "high");
+          await shown(modelLabel, "high");
           assert.deepEqual(requests, [], "model and effort picks cause no message or handover");
           if (cross) assert.match(await composer.locator(".turn-hint").textContent(), /Continues in Codex/);
           else assert.equal(await composer.locator(".turn-hint").isVisible(), false, "same-provider change has no continuation notice");
           if (width < 600) {
-            for (const field of ["model", "effort"]) {
-              const bounds = await pickMenu(field).locator("summary").boundingBox();
-              assert(bounds.height >= 44 && bounds.width >= 44, `${field} has a 44px phone hit area: ${JSON.stringify(bounds)}`);
-            }
+            const bounds = await trigger.boundingBox();
+            assert(bounds.height >= 44 && bounds.width >= 44, `the model button has a 44px phone hit area: ${JSON.stringify(bounds)}`);
           }
           await page.evaluate(() => render(false));
-          await shown(modelLabel, "High");
+          await shown(modelLabel, "high");
           assert.equal(await area.inputValue(), words, "redraw retains draft");
           await page.reload({ waitUntil: "load" });
           await openItem();
-          await shown(modelLabel, "High");
+          await shown(modelLabel, "high");
           assert.equal(await area.inputValue(), words, "reload retains draft and pending picks");
           assert.equal(requests.length, 0, "redraw and reload do not send staged choices");
           await page.screenshot({ path: path.join(shots, `composer-models-pending-${width}-${kind}.png`) });
@@ -293,7 +302,7 @@ async function main() {
           await page.waitForFunction(() => document.querySelector("#toast")?.textContent.includes("Synthetic delivery refused"));
           await openItem();
           await eventually(async () => await area.count() && await area.inputValue() === words, "failed Send restores draft");
-          await shown(modelLabel, "High");
+          await shown(modelLabel, "high");
           await page.screenshot({ path: path.join(shots, `composer-models-failed-${width}-${kind}.png`) });
           assert.equal(requests.length, 1, "failure does not retry automatically");
           await send();
@@ -315,7 +324,7 @@ async function main() {
             assert.equal(restored.takenBack.choice, `session:${SOURCE}`);
             for (const [name, value] of Object.entries(expected)) assert.equal(restored.takenBack.picks?.[name], value, `Take back restores ${name}`);
             await openItem();
-            await shown(modelLabel, "High");
+            await shown(modelLabel, "high");
             assert.equal(await area.inputValue(), words, "Take back puts words and model choices in the same composer");
             assert.equal(requests.length, 2, "restoring a taken-back target sends nothing");
             await area.fill("");

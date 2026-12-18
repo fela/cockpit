@@ -91,14 +91,18 @@ async function main() {
         check("Undo brings the question back", await more.waitFor({ timeout: 10e3 }).then(() => true, () => false), await next.innerText());
         const back = await until(async () => (await board()).cards.some((card) => card.ask_more), 10e3);
         check("Undo brings the question back on Cockpit too", back, JSON.stringify((await board()).cards));
+        // Cockpit's answer to 5 more is slow, and the first of them is rated before it arrives.
+        await page.route("**/api/flashcards/new-today", async (route) => { await delay(2000); await route.continue(); });
         await more.locator("button", { hasText: "5 more" }).click();
         check("5 more shows the first of them at once, as a new card",
           await next.locator('.fc[data-card="es-01"] .fc-newtag').isVisible() && !await more.count(), await next.innerText());
+        await next.locator('.fc[data-card="es-01"] .fc-show').click();
+        await next.locator('.fc[data-card="es-01"] .fc-rate button[data-grade="3"]').click();
         const taken = await until(async () => {
           const cards = (await board()).cards;
-          return cards.length === 6 && cards.at(-1).ask_more?.today === 6 && cards.at(-1).ask_more?.waiting === 6;
+          return cards.length === 5 && cards[0].id === "es-02" && cards.at(-1).ask_more?.today === 6 && cards.at(-1).ask_more?.waiting === 6;
         }, 10e3);
-        check("Cockpit then lists five more new cards, and the next asks again after them", taken, JSON.stringify((await board()).cards.map((card) => [card.id, card.ask_more])));
+        check("Cockpit then lists the other four of the five, and the next asks again after them", taken, JSON.stringify((await board()).cards.map((card) => [card.id, card.ask_more])));
       }
       check(`${width} px: the page logs no error`, errors.length === 0, errors.join("; "));
       await context.close();

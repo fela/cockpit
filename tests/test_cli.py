@@ -15,7 +15,12 @@ from fastapi.testclient import TestClient
 
 from cockpit import cli, config, db, sessions, spec, store, sweep_lists
 from tests.conftest import ORIGIN, PUBLIC_ORIGIN, SESSION_A, SESSION_B, World
+from tests.test_activity import _mac_key as mac_key
+from tests.test_activity import _minute as activity_minute
 from tests.test_hub import until
+from tests.test_schedules import MONDAY_RUN, daily, weekly
+from tests.test_schedules import check as schedules_check
+from tests.test_schedules import put as schedules_put
 
 
 @pytest.mark.parametrize("method,path", [("GET", "/api/state"), ("POST", "/api/permissions/requests")])
@@ -341,6 +346,69 @@ def route_cli_to(world: World, monkeypatch) -> None:
         return response.content, response.headers.get("content-type", "")
 
     monkeypatch.setattr(cli, "fetch", fetch)
+
+
+def test_schedule_list_shows_each_schedules_timing_last_run_and_start_error(world: World, monkeypatch, capsys) -> None:
+    schedules_put(world, weekly(world))
+    message_id = schedules_check(world, MONDAY_RUN)[0]
+    schedules_put(world, daily(world) | {"name": "app-daily"})
+    world.client.post("/api/schedules/app-daily/pause", json={"paused": True}, headers=world.user())
+    conn = db.connect(world.db_path)
+    with db.transaction(conn):
+        conn.execute("UPDATE messages SET state = 'failed', detail = 'Workspace not trusted' WHERE id = ?", (message_id,))
+        conn.execute("UPDATE schedules SET error = '/gone is not a checkout' WHERE name = 'app-daily'")
+    item_id = conn.execute("SELECT item_id FROM messages WHERE id = ?", (message_id,)).fetchone()[0]
+    route_cli_to(world, monkeypatch)
+    assert cli.main(["schedule", "list", "--json"]) == 0
+    next_at = json.loads(capsys.readouterr().out)[1]["next_at"]
+    assert cli.main(["schedule", "list"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f"2 app-daily: daily 09:00 in {world.checkout}, paused",
+        "  could not start: /gone is not a checkout",
+        f"1 app-review: monday 09:00 in {world.checkout}, next {next_at}",
+        f"  last run: item {item_id}, message {message_id} failed (the workspace was not trusted)",
+    ]
+
+
+def test_activity_now_says_how_to_connect_a_mac_then_names_the_site_in_front(
+    world: World, anonymous, monkeypatch, capsys
+) -> None:
+    route_cli_to(world, monkeypatch)
+    assert cli.main(["activity", "now"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f"no Mac connected; {config.user_name()} connects one under Your time on Cockpit",
+        "nothing recorded in the last few minutes",
+        "last minutes: none",
+    ]
+    minute = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M")
+    sent = anonymous.post("/api/activity/minutes", json={"minutes": [activity_minute(minute, "Cursor", "github.com")]},
+                          headers={"x-cockpit-mac-key": mac_key(world)})
+    assert sent.status_code == 200, sent.text
+    assert cli.main(["activity", "now"]) == 0
+    heard, now, recent = capsys.readouterr().out.splitlines()
+    assert heard.startswith("last heard from 20")
+    assert now.startswith(f"now ({minute}") and ": github.com, " in now
+    assert recent.startswith("last minutes: 1 ")
+    assert cli.main(["activity", "now", "--day", "2026-11-11"]) == 1
+    assert "`cockpit activity now` is this minute" in capsys.readouterr().err
+
+
+def test_time_lists_a_days_timed_stretches_with_their_task(world: World, monkeypatch, capsys) -> None:
+    conn = db.connect(world.db_path)
+    with db.transaction(conn):
+        at = "2026-01-15T00:00:00Z"
+        item = conn.execute("INSERT INTO items (key, title, created_at, updated_at, updated_by)"
+                            " VALUES ('note:fix', 'Fix it', ?, ?, 'test')", (at, at)).lastrowid
+        step = conn.execute("INSERT INTO steps (item_id, need, ask, created_at, updated_at, updated_by)"
+                            " VALUES (?, 'merge', 'Merge?', ?, ?, 'test')", (item, at, at)).lastrowid
+        conn.execute("INSERT INTO time_spans (step_id, started_at, ended_at, ended_by) VALUES (?, ?, ?, 'pause')",
+                     (step, "2026-01-15T09:00:00Z", "2026-01-15T09:30:00Z"))
+    route_cli_to(world, monkeypatch)
+    assert cli.main(["time", "--day", "2026-01-15"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "2026-01-15: 30 minutes, last input never",
+        "  2026-01-15T09:00:00Z 30 min step_timer: Fix it",
+    ]
 
 
 def test_feedback_mark_read_by_ids_leaves_the_rest_unread(world: World, monkeypatch, capsys) -> None:

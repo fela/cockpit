@@ -85,6 +85,20 @@ def test_provider_change_waits_for_background_work(world, agent, state, tempo, i
     assert not world.runner.calls and not agent.rpc.calls
 
 
+def test_provider_change_from_a_session_whose_folder_is_gone_says_so_and_keeps_the_task(world, agent, tmp_path):
+    item = source(world)
+    gone = tmp_path / "cleaned-up-worktree"
+    world.cache.sessions = [replace(world.cache.sessions[0], cwd=str(gone))]
+    failed = post(world, "Continue on Codex", {"item_id": item["id"], "session_id": SESSION_A,
+                                              "provider": "codex", "effort": "high"})
+    assert failed["state"] == "failed"
+    assert failed["detail"] == f"The session's directory {str(gone)!r} no longer exists, so it cannot be resumed"
+    assert not world.runner.calls and not agent.rpc.calls
+    conn = db.connect(world.db_path)
+    assert store.get_item(conn, item["id"])["sessions"] == [SESSION_A]
+    conn.close()
+
+
 @pytest.mark.parametrize("fail_at", ["thread/start", "turn/start"])
 @pytest.mark.parametrize("retry_by", ["user", "sweep"])
 def test_failed_switch_retries_same_draft_and_context_once(world, agent, fail_at, retry_by):

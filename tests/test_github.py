@@ -132,18 +132,18 @@ def test_githubs_answer_is_read_even_when_gh_exits_nonzero(monkeypatch) -> None:
         github.ask_states(refs)
 
 
-@pytest.mark.parametrize(("failures", "error"), [
-    (["timeout"], None),
-    (["timeout", "timeout"], "gh took over 30 s twice"),
-    ([504], None),
-    ([504, 504], "gh: HTTP 504"),
-    ([503], None),
-    ([504, "timeout"], "gh took over 30 s on the retry"),
-    ([403], "gh: HTTP 403"),
-    ([400], "gh answered no JSON"),
+@pytest.mark.parametrize(("failures", "error", "down"), [
+    (["timeout"], None, False),
+    (["timeout", "timeout"], "gh took over 30 s twice", True),
+    ([504], None, False),
+    ([504, 504], "gh: HTTP 504", True),
+    ([503], None, False),
+    ([504, "timeout"], "gh took over 30 s on the retry", True),
+    ([403], "gh: HTTP 403", False),
+    ([400], "gh answered no JSON", False),
 ])
 def test_a_pr_state_batch_retries_temporary_failures_once(
-    world: World, monkeypatch, caplog, failures: list[int | str], error: str | None,
+    world: World, monkeypatch, caplog, failures: list[int | str], error: str | None, down: bool,
 ) -> None:
     conn = db.connect(world.db_path)
     refs = ["example-org/app#1", "example-org/app#2"]
@@ -176,12 +176,74 @@ def test_a_pr_state_batch_retries_temporary_failures_once(
         assert failed == {}
         assert github.pull_states(conn) == dict.fromkeys(refs, "open")
         assert "asking GitHub the state" not in caplog.text
+    elif down:
+        assert failed == {}
+        assert [record.levelname for record in caplog.records] == ["WARNING"]
+        assert error in caplog.text
+        assert "private-header-marker" not in caplog.text
+        assert github.check_states(conn, github.ask_states, refs, failed, NOW + timedelta(minutes=1), backoff) == refs
+        assert backoff.down_since is None
     else:
         assert failed == dict.fromkeys(refs, NOW)
         assert error in caplog.text
         assert "private-header-marker" not in caplog.text
         assert github.check_states(conn, github.ask_states, refs, failed, NOW + timedelta(minutes=1), backoff) == []
         assert len(queries) == attempts
+
+
+def test_github_down_for_the_pr_state_poll_warns_then_errors(world: World, caplog) -> None:
+    conn = db.connect(world.db_path)
+    refs = [f"example-org/app#{number}" for number in range(1, github.STATE_BATCH + 3)]
+    first, second = refs[:github.STATE_BATCH], refs[github.STATE_BATCH:]
+    failed: dict[str, datetime] = {}
+    backoff = github.StateBackoff()
+    asked: list[list[str]] = []
+
+    def second_down(batch: list[str]) -> github.States:
+        asked.append(batch)
+        if batch == second:
+            raise github.GitHubDown("gh: HTTP 504")
+        return github.States(found=dict.fromkeys(batch, "open"), missing={})
+
+    assert github.check_states(conn, second_down, refs, failed, NOW, backoff) == first
+    for minutes in range(1, 10):
+        github.check_states(conn, second_down, refs, failed, NOW + timedelta(minutes=minutes), backoff)
+    assert asked == [first, second] * 10
+    assert failed == {}
+    assert {record.levelname for record in caplog.records} == {"WARNING"}
+    github.check_states(conn, second_down, refs, failed, NOW + github.DOWN_ALERT, backoff)
+    assert caplog.records[-1].levelname == "ERROR"
+    assert "failed for 10 minutes: gh: HTTP 504" in caplog.text
+
+    def up(batch: list[str]) -> github.States:
+        return github.States(found=dict.fromkeys(batch, "open"), missing={})
+
+    assert github.check_states(conn, up, refs, failed, NOW + timedelta(minutes=11), backoff) == second
+    assert backoff.down_since is None
+
+
+def test_a_down_pr_state_batch_counts_when_a_later_one_is_rate_limited(world: World, caplog) -> None:
+    conn = db.connect(world.db_path)
+    refs = [f"example-org/app#{number}" for number in range(1, github.STATE_BATCH + 3)]
+    backoff = github.StateBackoff()
+
+    def first_down(batch: list[str]) -> github.States:
+        if batch == refs[:github.STATE_BATCH]:
+            raise github.GitHubDown("gh: HTTP 504")
+        raise github.GitHubRateLimit(0)
+
+    assert github.check_states(conn, first_down, refs, {}, NOW, backoff) == []
+    assert backoff.down_since == NOW
+    assert "failed: gh: HTTP 504" in caplog.text
+
+    def first_up(batch: list[str]) -> github.States:
+        if batch == refs[:github.STATE_BATCH]:
+            return github.States(found=dict.fromkeys(batch, "open"), missing={})
+        raise github.GitHubRateLimit(0)
+
+    backoff.until = 0
+    github.check_states(conn, first_up, refs, {}, NOW + timedelta(minutes=11), backoff)
+    assert backoff.down_since is None
 
 
 

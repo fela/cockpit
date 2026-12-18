@@ -125,7 +125,7 @@ let browser;
       const data = await fixture();
       const comment = await user("POST", `/api/item-pages/${data.report.id}/comments`, {
         revision: data.report.revision, step_id: data.step.id,
-        anchor: { kind: "part", path: "h1", text: "Review report" }, text: "Remove before answering",
+        anchor: { kind: "part", path: "h1", text: "Review report", headings: [] }, text: "Remove before answering",
       });
       const held = gate();
       let deleting = false;

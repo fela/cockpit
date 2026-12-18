@@ -92,7 +92,7 @@ async function main() {
       await page.locator("#spend-limits .section-head h2").waitFor();
       await page.locator("#spend-more > summary").click();
       for (const [section, mark] of Object.entries({ limits: "clock", daily: "flag", where: "chart", misses: "hourglass",
-        models: "layers", sessions: "bot", skills: "key", origins: "mail", "session-kinds": "people", top: "radar", codex: "bot" })) {
+        models: "layers", sessions: "bot", skills: "key", origins: "mail", "session-kinds": "people", top: "radar", codex: "codex" })) {
         await glyph(page, `#spend-${section} .section-head h2`, "::before", mark, section === "sessions" ? 8 : 16, scheme);
       }
       check(`${scheme}: no page errors`, errors.length === 0, errors);

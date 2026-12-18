@@ -19,6 +19,7 @@ const EXTRA = [
   ["spanish", "es-accent", "language::spanish::spelling", "How do you write **está** without the accent?", "esta"],
   ["spanish", "es-mood", "language::spanish::grammar", "Which mood follows **ojalá**?", "The subjunctive"],
   ["italian", "it-article", "language::italian::usage", "**Lo** or **il**: which goes before *studente*?", "Lo"],
+  ["us-history", "house-speaker", "us::congress::house::speaker", "Who presides over the **House**?", "The Speaker"],
 ];
 
 async function fixtureUp(work, server, log) {
@@ -121,6 +122,26 @@ async function main() {
       await less());
     await deck("spanish").locator('.chip[data-group=""]').click();
 
+    // Two quick presses whose reloads arrive in the wrong order: the page keeps the newer press.
+    await page.waitForTimeout(500);
+    let hold = true;
+    await page.route("**/api/flashcards/cards", async (route) => {
+      if (!hold) return route.continue();
+      hold = false;
+      const response = await route.fetch();
+      await new Promise((done) => setTimeout(done, 1500));
+      await route.fulfill({ response });
+    });
+    const slowRead = page.waitForRequest("**/api/flashcards/cards");
+    await deckLess.click();
+    await slowRead;
+    await deckLess.click();
+    await page.waitForTimeout(2500);
+    check("an older press's late reload leaves the newer press shown",
+      await deckLess.getAttribute("aria-pressed") === "false" && await less() === '{"decks":[],"tags":[]}',
+      `${await deckLess.getAttribute("aria-pressed")} ${await less()}`);
+    await page.unroute("**/api/flashcards/cards");
+
     // A deck snooze and its Unsnooze.
     await deck("spanish").locator('[data-act="deck-menu"]').click();
     await pick("Rest of today");
@@ -142,8 +163,21 @@ async function main() {
     check("Undo ends the tag's snooze", await until(async () => !(await listed()).tag_snoozes["language::spanish::grammar"], 5e3),
       JSON.stringify((await listed()).tag_snoozes));
 
-    // A card's menu: Pause, Drop and their way back, written to the card's file.
     await deck("us-history").locator(".deck-name").click();
+
+    // A tag two levels below a picked one gets its own row of chips, and its own Less often.
+    const history = deck("us-history");
+    await history.locator('.chip[data-group="us::congress"]').click();
+    await history.locator('.chip[data-group="us::congress::house"]').click();
+    await history.locator('.chip[data-group="us::congress::house::speaker"]').click();
+    check("a deeper tag has its own chip and Less often",
+      await history.locator(".groups.sub").count() === 2
+        && await history.locator('.group-line [data-act="less"][data-name="us::congress::house::speaker"]').count() === 1,
+      await history.innerHTML());
+    await page.screenshot({ path: path.join(work, "cards-deep.png"), fullPage: true });
+    await history.locator('.chip[data-group=""]').click();
+
+    // A card's menu: Pause, Drop and their way back, written to the card's file.
     const seats = deck("us-history").locator('li[data-card="seats-in-house"]');
     await seats.locator(".row-menu").click();
     await pick("Pause");
@@ -254,8 +288,17 @@ async function main() {
     await spanish.screenshot({ path: path.join(work, "cards-phone-less.png") });
     await spanish.locator('[data-act="undo"]').click();
     await small.waitForTimeout(500);
+    const phoneHistory = small.locator('.deck[data-deck="us-history"]');
+    await phoneHistory.locator('[data-act="toggle"]').click();
+    for (const tag of ["us::congress", "us::congress::house", "us::congress::house::speaker"]) {
+      await phoneHistory.locator(`.chip[data-group="${tag}"]`).click();
+    }
+    check("a deeper tag's row on a phone keeps the page from scrolling sideways",
+      await small.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth),
+      await small.evaluate(() => document.documentElement.scrollWidth));
+    await phoneHistory.screenshot({ path: path.join(work, "cards-phone-deep.png") });
     await phone.close();
-    if (process.env.SHOTS) for (const name of ["cards-desktop.png", "cards-less.png", "cards-phone.png", "cards-phone-notice.png", "cards-phone-less.png"]) fs.copyFileSync(path.join(work, name), path.join(process.env.SHOTS, name));
+    if (process.env.SHOTS) for (const name of ["cards-desktop.png", "cards-less.png", "cards-deep.png", "cards-phone.png", "cards-phone-notice.png", "cards-phone-less.png", "cards-phone-deep.png"]) fs.copyFileSync(path.join(work, name), path.join(process.env.SHOTS, name));
     console.error(`  screenshots in ${work}`);
   } finally {
     if (browser) await browser.close();

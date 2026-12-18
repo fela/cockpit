@@ -4,6 +4,7 @@ the state and tables of the setup file. A stand-in part here, so these hold with
 from __future__ import annotations
 
 import argparse
+import logging
 import re
 import sqlite3
 from datetime import datetime
@@ -14,7 +15,7 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from cockpit import cli, config, flashcards_command, parts
+from cockpit import build_times, cli, config, flashcards_command, parts
 from cockpit.app import PART_SCRIPTS, PART_STYLES, STATIC_DIR, create_app, with_part_tags
 from cockpit.parts import Command, Context, Factory, Part, Tags
 from cockpit.views import read as read_view
@@ -114,6 +115,17 @@ def test_a_state_field_cockpit_already_has_stops_the_request(world: World) -> No
     factory, _ = stand_in({}, {"version": "mine"})
     with pytest.raises(ValueError, match="version"):
         client(world, [factory]).get("/api/state", headers=world.user())
+
+
+def test_a_slow_state_build_names_each_part_s_time(world: World, monkeypatch: pytest.MonkeyPatch,
+                                                   caplog: pytest.LogCaptureFixture) -> None:
+    factory, _ = stand_in({}, {"stand_in": 1})
+    browser = client(world, [factory])
+    monkeypatch.setattr(build_times, "SLOW_MS", 0)
+    with caplog.at_level(logging.WARNING, logger="cockpit.app"):
+        browser.get("/api/state", headers=world.user())
+    [line] = [record.getMessage() for record in caplog.records if record.getMessage().startswith("slow state build")]
+    assert re.search(r"; parts \[\('tests\.test_parts', \d+\)\]; full garbage collection \d+ ms$", line), line
 
 
 def test_a_page_without_both_markers_takes_no_tags() -> None:

@@ -272,13 +272,17 @@ th[aria-sort] > .sort-key { color: var(--text); font-weight: 600; }
 .prefer .seg button.prefer-chosen { position: relative; }
 .prefer-passed { position: absolute; inset: auto 6px 3px 6px; height: 2px; overflow: hidden; border-radius: 1px; background: color-mix(in oklab, var(--surface) 28%, transparent); }
 .prefer-passed::before { content: ""; display: block; width: var(--passed); height: 100%; background: var(--surface); }
-#spend-codex .section-head h2::before { --glyph: var(--mark-bot); }
+#spend-codex .section-head h2::before { --glyph: var(--mark-codex); }
 #spend-agents .section-head h2::before { --glyph: var(--mark-layers); }
 
 @media (max-width: 900px) {
   .spend-layout { padding-top: 16px; }
   .spend-figure, :root .spend-figure { font-size: 20px; }
   .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* Below this width the period and measure buttons no longer fit beside the heading. */
+@media (width < 720px) {
   .spend-use-head .spend-controls { width: 100%; margin-left: 0; }
 }
 

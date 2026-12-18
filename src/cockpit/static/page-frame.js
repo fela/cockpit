@@ -12,6 +12,8 @@
 (() => {
   const CONTEXT = 30;
   const QUOTE_MAX = 2000;
+  const HEADING_MAX = 200;
+  const HEADING_SCOPES = "section, article, aside, nav, li, td, th, figure, blockquote, details";
   const SKIP = "script, style, noscript, template, textarea";
   const TONES = ["open", "sent", "active"];
   const post = (message) => parent.postMessage({ cockpitPage: message }, "*");
@@ -92,9 +94,37 @@
         quote: index.text.slice(start, end),
         prefix: index.text.slice(Math.max(0, start - CONTEXT), start),
         suffix: index.text.slice(end, end + CONTEXT),
+        headings: headingsAt(index.where[start][0]),
       },
       box: { top: box.top, bottom: box.bottom, left: box.left, right: box.right },
     };
+  }
+
+  // The headings the node stands under, outermost first: the nearest heading before it (or the one it is in), then
+  // the nearest before that of a higher rank, and so on. The session reading a comment learns from them which
+  // section the words are in, as the same words can stand in several. A picked part that holds headings is a
+  // section itself, so its own first heading names it. A heading inside a section, list item or the like names
+  // only what that element holds, and a heading the page does not show names nothing.
+  function headingsAt(node) {
+    const all = [...document.body.querySelectorAll("h1, h2, h3, h4, h5, h6")];
+    const shown = (heading) => heading.getClientRects().length > 0 && getComputedStyle(heading).visibility === "visible";
+    const from = all.find((heading) => node.contains(heading) && shown(heading)) || node;
+    const names = (heading) => shown(heading)
+      && (heading.parentElement.closest(HEADING_SCOPES) || document.body).contains(from);
+    const before = all.filter((heading) => heading === from
+      || (heading.compareDocumentPosition(from) & Node.DOCUMENT_POSITION_FOLLOWING && names(heading)));
+    const path = [];
+    let rank = 7;
+    for (const heading of before.reverse()) {
+      const level = Number(heading.localName[1]);
+      // A cut through the middle of an emoji leaves half a character, which the server refuses.
+      const words = heading.textContent.replace(/\s+/g, " ").trim().slice(0, HEADING_MAX)
+        .replace(/[\uD800-\uDBFF]$/, "").trim();
+      if (level >= rank || !words) continue;
+      path.unshift(words);
+      rank = level;
+    }
+    return path;
   }
 
   // Where the words stand once, the words just before or just after them must match too, so words that left
@@ -314,7 +344,7 @@
     const rect = part.getBoundingClientRect();
     post({
       type: "part",
-      anchor: { kind: "part", path: cssPath(part), text: partText(part) },
+      anchor: { kind: "part", path: cssPath(part), text: partText(part), headings: headingsAt(part) },
       box: { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right },
     });
   };

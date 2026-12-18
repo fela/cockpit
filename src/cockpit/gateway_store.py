@@ -71,7 +71,18 @@ class Store:
         # Held open for the store's life: when the last open connection closes, SQLite moves the log back into the
         # database and waits for the disk, which would make every transaction wait. It counts as open once it has read.
         self.held_open = sqlite3.connect(self.path, timeout=20, isolation_level=None, check_same_thread=False)
-        self.held_open.execute("PRAGMA journal_mode = WAL")
+        # Switching a database to write-ahead logging turns a read lock into a write lock, and SQLite fails that at
+        # once, without waiting out the timeout, while another store is partway through its own switch. Stores that
+        # start together retry; once one has switched it, the others' switch has nothing to write.
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                self.held_open.execute("PRAGMA journal_mode = WAL")
+                break
+            except sqlite3.OperationalError as error:
+                if error.sqlite_errorname != "SQLITE_BUSY" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
         self.held_open.execute("SELECT 1 FROM sqlite_schema").fetchall()
         with self.connection() as conn:
             conn.execute("""

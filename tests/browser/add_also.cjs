@@ -114,13 +114,20 @@ async function main() {
       check(`${width} px: Escape closes the list and leaves the dialog open`,
         (await list.isHidden()) && (await area.isVisible()), "");
 
+      // Picks the main model through the picker; a phone's first tap only opens the row.
+      const pickMain = async (provider, name) => {
+        await page.locator('#add-box [data-key="add:new:model"]').click();
+        const dialog = page.locator("dialog.model-picker[open]");
+        await dialog.locator(`[data-tab="${provider}"]`).click();
+        const row = dialog.locator(".model-row").filter({ has: page.locator(`.model-name:text-is("${name}")`) });
+        await row.locator(".model-name").click();
+        if (await dialog.isVisible()) await row.locator(".model-name").click();
+        await dialog.waitFor({ state: "detached" });
+      };
       // Gemini on the main line: Also marks it main and leaves it out.
-      const agent = page.locator('#add-box .start-pick[data-menu="start:add:new:provider"]');
-      await agent.locator("summary").click();
-      await agent.locator('button[data-value="gemini"]').click();
+      await pickMain("gemini", "Gemini 4 Neon");
       check(`${width} px: Gemini on the main line leaves Gemini out of Also`,
-        (await button.innerText()).trim() === "Also GPT-6.2 Sol" || /^Also [^+]+$/.test((await button.innerText()).trim()),
-        await button.innerText());
+        /^Also [^+]+$/.test((await button.innerText()).trim()), await button.innerText());
       await button.click();
       shown = await rows();
       check(`${width} px: Also marks Gemini as the main model`,
@@ -128,8 +135,7 @@ async function main() {
         JSON.stringify(shown));
       await page.keyboard.press("Escape");
       // Back to Claude, so Gemini counts again.
-      await agent.locator("summary").click();
-      await agent.locator('button[data-value="claude"]').click();
+      await pickMain("claude", "Opus 5.5");
       check(`${width} px: back on Claude, Also again holds Gemini`, (await button.innerText()).trim() === "Also Gemini 4 Neon +1", await button.innerText());
 
       const text = `Speed up the export ${width}\nIt takes a minute on big boards`;

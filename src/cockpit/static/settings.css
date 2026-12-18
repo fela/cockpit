@@ -16,6 +16,7 @@
 .settings-pick { width: auto; min-width: 0; }
 .settings-said { margin: 8px 0 0; }
 .settings-said:empty { display: none; }
+.settings-row > .settings-said { grid-column: 1 / -1; margin: 0; }
 .settings-said.fail { color: var(--fail); }
 
 @media (max-width: 640px) {

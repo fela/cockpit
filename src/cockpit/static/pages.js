@@ -25,6 +25,11 @@
 // already sent; New link ends the old one for good.
 
 const POLL_MS = 60e3;
+// The reply box clips a quote as a whole, so the page's name and the headings share a budget that leaves the
+// quoted words most of it.
+const QUOTED_TITLE_CHARS = 100;
+const QUOTED_HEADING_CHARS = 60;
+const QUOTED_HEADINGS_CHARS = 180;
 // From this width a row shows its page here in place of the list; below it a row opens the page itself.
 const WIDE = matchMedia("(min-width: 901px)");
 const icon = (name) => Icons.icon(name);
@@ -47,7 +52,7 @@ let framedPage = null;
 let publicOn = false;
 let publicOnly = false;
 // The Share menu over a redraw: the page whose menu is open, whether its people show, and the address being typed.
-const share = { open: null, people: false, typed: "" };
+const share = { open: null, people: false, typed: "", edits: 0 };
 // The comments the user was writing when the column went, by page id: {revision, writing}.
 const unfinished = new Map();
 // The answer just sent from here, while Take back can still stop it: {message, timer}.
@@ -269,7 +274,8 @@ async function handOver(page) {
     await navigator.clipboard.writeText(page.public_url);
     notice(`Copied the link to “${page.title}”.`);
   } catch (error) {
-    logError("copying a page's link", error);
+    // The browser refuses the clipboard to a tab that lost focus while the share saved; the box below covers that.
+    if (error.name !== "NotAllowedError") logError("copying a page's link", error);
     window.prompt("Copy this link:", page.public_url);
   }
 }
@@ -303,23 +309,31 @@ function confirmShare(page, access) {
   return window.confirm(`${before}${who} It isn't listed anywhere. The page's own code runs for them, and it can act differently there than here, so share only pages whose code you trust. Scripts and fonts from other websites won't load for them.\n\nShare “${titleInQuestion(page)}”?`);
 }
 
-// Saves who can open the page, at the version on the screen, and redraws its Share menu with the answer. Without
-// people, the page keeps its list.
+// Saves who can open the page, at the version its menu was drawn for, and redraws its Share menu with the answer. Without
+// people, the page keeps its list. It says who could open the page as the menu showed it, so Cockpit refuses a change
+// made from an older copy (another tab's, or a menu a refresh drew before the last save landed) instead of letting
+// back in someone just removed; the page then reads the latest, for the user to try again.
 async function setSharing(page, access, people) {
   if (framedPage?.id !== page.id) return null;
   try {
-    const saved = await put(`/api/item-pages/${page.id}/sharing`, { access, revision: framedPage.revision, ...(people ? { people } : {}) });
-    Object.assign(page, saved);
-    redrawHead(page);
-    if (!overlay) {
-      renderCount();
-      renderList();
+    const saved = await put(`/api/item-pages/${page.id}/sharing`, {
+      access, revision: page.revision, seen: { access: page.access, people: page.people }, ...(people ? { people } : {}),
+    });
+    Object.assign(page, saved, { revision: page.revision });
+    // A refresh that drew a newer copy of the page meanwhile keeps its menu; the load below brings this change to it.
+    if (pages.includes(page)) {
+      redrawHead(page);
+      if (!overlay) {
+        renderCount();
+        renderList();
+      }
     }
     load().catch((error) => logError("loading the pages", error));
     return saved;
   } catch (error) {
     logError("sharing a page", error);
     notice(`Who can open “${page.title}” didn't change: ${error.message}`);
+    load().catch((failure) => logError("loading the pages", failure));
     return null;
   }
 }
@@ -346,27 +360,40 @@ async function chooseAccess(page, access) {
   else if (!wasShared) await handOver(saved);
 }
 
-// Each Add or Remove sends the whole list, so changes wait their turn: a quick second one starts from the list the
-// first saved instead of the list from before it. A failed change still rejects to its own caller.
-let peopleChange = Promise.resolve();
-function changePeople(change) {
-  const run = peopleChange.then(change);
-  peopleChange = run.catch(() => {});
+// Each Add or Remove sends the whole list, so changes, access choices too, wait their turn: a quick second one starts
+// from what the first saved instead of from before it. A failed change still rejects to its own caller.
+let sharingChange = Promise.resolve();
+function changeSharing(change) {
+  const run = sharingChange.then(change);
+  sharingChange = run.catch(() => {});
   return run;
 }
 
-async function addPerson(page, input) {
+// An Add takes the address as it is when submitted, since the box may hold the next one by the time it is sent.
+function submitPerson(page, input) {
   const email = input.value.trim().toLowerCase();
   if (!PERSON.test(email)) {
     input.setCustomValidity("Type an email address, like name@gmail.com");
     input.reportValidity();
     return;
   }
+  return changeSharing(() => addPerson(page, email));
+}
+
+async function addPerson(page, email) {
   const wasShared = page.public;
   if (page.access !== "people" && !confirmShare(page, "people")) return;
-  share.typed = "";
+  const cleared = share.typed.trim().toLowerCase() === email;
+  if (cleared) share.typed = "";
+  const edits = share.edits;
   const saved = await setSharing(page, "people", [...(page.people ?? []), email]);
-  document.querySelector('#pages-preview [data-head="share-input"]')?.focus();
+  const box = document.querySelector('#pages-preview [data-head="share-input"]');
+  // A refused Add keeps its address for the retry, unless the user has since edited the box or moved to another page.
+  if (!saved && cleared && share.edits === edits && framedPage?.id === page.id) {
+    share.typed = email;
+    if (box) box.value = email;
+  }
+  box?.focus();
   if (saved && !wasShared) await handOver(saved);
 }
 
@@ -432,7 +459,7 @@ function shareMenu(page) {
     const on = current === access;
     return h("button", {
       type: "button", role: "menuitemradio", "aria-checked": String(on), "data-head": `share-${access}`,
-      onclick: () => chooseAccess(page, access),
+      onclick: () => changeSharing(() => chooseAccess(page, access)),
     }, h("span", { class: "menu-label" }, icon(iconName), words), on && h("span", { class: "when" }, icon("check")));
   };
   const people = page.people ?? [];
@@ -440,13 +467,13 @@ function shareMenu(page) {
   const input = h("input", {
     class: "field", type: "email", "aria-label": "Add a Gmail address", placeholder: "name@gmail.com",
     autocomplete: "off", spellcheck: "false", "data-head": "share-input",
-    oninput: (event) => { share.typed = event.target.value; event.target.setCustomValidity(""); },
+    oninput: (event) => { share.typed = event.target.value; share.edits += 1; event.target.setCustomValidity(""); },
   });
   input.value = share.typed;
   const panel = listed && h("div", { class: "share-people", role: "group", "aria-label": "People it is shared with" },
     people.map((email) => h("div", { class: "share-person" }, icon("person"), h("span", { class: "share-email", text: email, title: email }),
-      h("button", { type: "button", class: "share-remove", "aria-label": `Remove ${email}`, title: "Remove", onclick: () => changePeople(() => removePerson(page, email)) }, icon("x")))),
-    h("form", { class: "share-add", novalidate: true, onsubmit: (event) => { event.preventDefault(); changePeople(() => addPerson(page, input)); } },
+      h("button", { type: "button", class: "share-remove", "aria-label": `Remove ${email}`, title: "Remove", onclick: () => changeSharing(() => removePerson(page, email)) }, icon("x")))),
+    h("form", { class: "share-add", novalidate: true, onsubmit: (event) => { event.preventDefault(); submitPerson(page, input); } },
       input, h("button", { type: "submit", class: "button small", "data-head": "share-add" }, "Add")),
     h("p", { class: "menu-note", text: "They sign in with Google to open it." }));
   const links = page.public && page.public_url && [
@@ -637,8 +664,12 @@ function renderPreview() {
     return;
   }
   // A kept comment opens the column in the layer, which brings it back as it opens, and after Reload; otherwise
-  // in the Pages tab the page shows without comments, and the comment waits in its box for Comment.
-  if (page.id !== framedPage?.id) commenting = beside || page.id === commentOn || stepCommentsHere(page) || ((overlay || restored.delete(page.id)) && unfinished.has(page.id));
+  // in the Pages tab the page shows without comments, and the comment waits in its box for Comment. An address
+  // typed in the Share box belongs to its page.
+  if (page.id !== framedPage?.id) {
+    share.typed = "";
+    commenting = beside || page.id === commentOn || stepCommentsHere(page) || ((overlay || restored.delete(page.id)) && unfinished.has(page.id));
+  }
   // The frame stays in place while the page is the same version, since moving a frame reloads it and
   // would lose the reader's place; a new version or another page gets a new frame. It always carries the
   // comment script, so pressing Comment does not reload it either.
@@ -726,10 +757,18 @@ function placeColumn(frame, page, takes) {
 }
 
 // What the user selected or picked on a page beside its step, as a quote for the card's reply box: the page's name
-// and number, as the session reads page comments, then the words.
+// and number, as the session reads page comments, and the headings the words stand under, then the words.
+// A long name or heading is cut short to leave room for the words. A comments script loaded just before a deploy
+// passes no headings.
 function quoteOnCard(page, anchor) {
   const words = anchor.kind === "text" ? anchor.quote : anchor.text || "(a chart or image with no text)";
-  const on = `the page “${page.title}” (page ${page.id})`;
+  const oneLine = (text) => text.replace(/\s+/g, " ").trim();
+  // A cut through the middle of an emoji leaves half a character, which the server refuses.
+  const short = (text, most) => (text.length > most ? `${text.slice(0, most - 1).replace(/[\uD800-\uDBFF]$/, "")}…` : text);
+  const named = (anchor.headings || []).map(oneLine).filter((heading) => heading && heading !== oneLine(page.title));
+  const each = Math.min(QUOTED_HEADING_CHARS, Math.floor(QUOTED_HEADINGS_CHARS / named.length));
+  const under = named.map((heading) => short(heading, each));
+  const on = `the page “${short(page.title, QUOTED_TITLE_CHARS)}” (page ${page.id})${under.length ? `, under “${under.join(" › ")}”` : ""}`;
   const head = anchor.kind === "text" ? `On ${on}:` : `On a part of ${on}:`;
   parent.postMessage({ cockpitOverlay: "quote", text: `${head}\n${words}` }, location.origin);
 }

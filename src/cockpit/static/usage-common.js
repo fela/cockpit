@@ -30,9 +30,11 @@ function clock(iso) {
   return new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 }
 
-// How long until a time: "45 min", "4 h 12 min", "3 d 22 h".
+// How long until a time: "45 min", "4 h 12 min", "3 d 22 h". Time still left reads at least "1 min", so the last
+// half minute before a reset never says "0 min".
 function countdown(iso) {
-  const minutes = Math.max(0, Math.round((new Date(iso).getTime() - Date.now()) / 60000));
+  const left = new Date(iso).getTime() - Date.now();
+  const minutes = left > 0 ? Math.max(1, Math.round(left / 60000)) : 0;
   if (minutes < 60) return `${minutes} min`;
   const [big, small, unit] = minutes < 1440
     ? [`${Math.floor(minutes / 60)} h`, minutes % 60, "min"]

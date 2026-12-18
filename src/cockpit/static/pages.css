@@ -14,6 +14,8 @@
 .pages-head { margin-bottom: 8px; }
 .pages-head h1 { margin: 0 0 4px; font: 700 30px/1.2 var(--sans); letter-spacing: -.022em; }
 .pages-head .note { margin: 0 0 12px; }
+/* The count's placeholder is one line of text tall, so the search box stays put when the count arrives (UI-48). */
+.pages-head .note > .ghost-box { height: 18px; justify-content: center; }
 .pages-public-filter { margin-left: 8px; }
 .pages-head .field { height: 32px; }
 

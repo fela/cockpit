@@ -65,15 +65,17 @@ from pathlib import Path
 from typing import Any
 
 from cockpit import accounts, config, db, handovers, limits, moves, parts, patterns, rank, removals, store, wakes
-from cockpit.acp_agent import Agents
+from cockpit.acp_agent import Agents, StillWorking
 from cockpit.codex_agent import CodexAgent, CodexError
 from cockpit.codex_worker import WorkerClient
 from cockpit.config import Account, user_name
 from cockpit.sessions import (
     COCKPIT_BATCH_SEPARATOR,
+    IN_FLIGHT_WORDS,
     LookupFailed,
     Session,
     claude_command,
+    has_conversation,
     last_model,
     local_command_ran_since,
     prefixed,
@@ -159,6 +161,10 @@ IDLE_STOP_AFTER = timedelta(hours=1)
 # costs less than work the kernel kills.
 LOW_MEMORY_SHARE = 0.3
 IDLE_STOP_AFTER_LOW_MEMORY = timedelta(minutes=15)
+# Claude can call a turn over while its job file still lists background work (Session.in_flight), such as a review
+# the session waits on. An idle stop would end that work with nobody to take its result, so such a session keeps
+# running, at any memory level, until it has been idle BACKGROUND_WORK_LIMIT; work listed that long counts as stuck.
+BACKGROUND_WORK_LIMIT = timedelta(hours=6)
 # A delivery that started a session's work holds its place this long after it ends, or until the listing shows the
 # session at work: a resumed or new session takes a moment to show as working.
 PLACE_SECONDS = 120
@@ -986,7 +992,10 @@ class Deliverer:
                 reason = idle_stop(conn, session, now, after)
                 if reason is None:
                     raise Conflict(f"session {session.id} is no longer idle with nothing running or waiting in it")
-                return self._stop_closed(conn, session, reason, "cockpit")
+                closed = self._stop_closed(conn, session, reason, "cockpit")
+                if session.in_flight:
+                    log.warning("stopped session %s with background work it still lists: %s", session.id, reason)
+                return closed
         finally:
             conn.close()
 
@@ -1461,6 +1470,8 @@ class Deliverer:
                 raise Waiting(f"{name} is in the middle of a turn")
             if session is not None and session.waits_on_dialog and not restart:
                 raise Waiting(f"answer the pending {name} request before sending another message")
+            if session is not None:
+                self._folder_back(session)
             try:
                 if message["new_cwd"] is None and message["new_options"] and not is_codex:
                     raise DeliveryError(f"A {name} session keeps the model it started with; start a new session for"
@@ -1480,6 +1491,8 @@ class Deliverer:
                     finally:
                         conn.close()
                 self.codex.send(message["session_id"], text, restart=restart or waited)
+            except StillWorking as exc:
+                raise Waiting(str(exc)) from exc
             except CodexError as exc:
                 raise DeliveryError(str(exc)) from exc
             return Sent("resume", message["session_id"], f"sent a prompt to {name}")
@@ -1492,8 +1505,13 @@ class Deliverer:
             if message["capacity_since"] is None:
                 raise
             raise AtCapacity("listing a Claude account's sessions failed") from None
+        gone = f"No Claude session {message['session_id']} on this machine"
+        if (session is not None and session.pid is None and not parts.is_standing(session.session_id)
+                and not has_conversation(session.session_id)):
+            # Every resume of it would fail, so the task moves to a new session as for an unlisted one.
+            gone = f"Claude deleted the conversation of session {message['session_id']}"
+            session = None
         if session is None:
-            gone = f"No Claude session {message['session_id']} on this machine"
             if message["item_id"] is None or message.get("handover_context"):
                 raise DeliveryError(gone)
             conn = db.connect(self.db_path)
@@ -1574,16 +1592,7 @@ class Deliverer:
             except OSError as exc:
                 raise uncertain(f"writing to the live session (pid {session.pid}) failed: {exc}") from exc
             return Sent("socket", session.session_id, f"written to the live session (pid {session.pid}){lowered}")
-        # A removal may have deleted the worktree this session works in: its own, or one it shared.
-        conn = db.connect(self.db_path)
-        try:
-            removals.restore(conn, session.session_id, session.cwd)
-        except RuntimeError as exc:
-            raise DeliveryError(f"The session's worktree was removed with a finished session, and {exc}") from exc
-        finally:
-            conn.close()
-        if not session.cwd or not Path(session.cwd).is_dir():
-            raise DeliveryError(f"The session's directory {session.cwd!r} no longer exists, so it cannot be resumed")
+        self._folder_back(session)
         if message["new_cwd"] is None and message["new_options"]:
             for key in ("model", "effort"):
                 value = message["new_options"].get(key)
@@ -1602,6 +1611,19 @@ class Deliverer:
         _refuse_copy(output, session, "this message")
         self._wait_for_prompt(session.session_id, prefixed(message["author"], message["text"]), since)
         return Sent("resume", session.session_id, resumed + lowered)
+
+    def _folder_back(self, session: Session) -> None:
+        """Add back the worktree a removal deleted under `session`, its own or one it shared, and fail when its
+        folder is still gone: an agent started there would fail with a message that blames its install."""
+        conn = db.connect(self.db_path)
+        try:
+            removals.restore(conn, session.session_id, session.cwd)
+        except RuntimeError as exc:
+            raise DeliveryError(f"The session's worktree was removed with a finished session, and {exc}") from exc
+        finally:
+            conn.close()
+        if not session.cwd or not Path(session.cwd).is_dir():
+            raise DeliveryError(f"The session's directory {session.cwd!r} no longer exists, so it cannot be resumed")
 
     def _next_turn(self, message: dict, text: str) -> tuple[dict, str]:
         """Turn a provider change into the same durable draft's initial context prompt."""
@@ -1640,6 +1662,7 @@ class Deliverer:
                 raise DeliveryError("Choose a task session to change its agent.")
             if (session.alive and not session.turn_over) or session.working_now or session.runs_subagent:
                 raise Waiting("the source agent's turn and background work must finish before changing agent")
+            self._folder_back(session)
             item_id = message["item_id"]
             if item_id is None:
                 associated = handovers.items(conn, source)
@@ -2358,12 +2381,20 @@ def idle_stop_after(meminfo: str) -> timedelta:
 
 def idle_stop(conn, session: Session, now: datetime, after: timedelta) -> str | None:
     """Why Cockpit stops `session` now, idle `after` (idle_stop_after) with its turn over and nothing running or
-    waiting in it; None while it is not due."""
+    waiting in it, or idle BACKGROUND_WORK_LIMIT with background work still listed; None while it is not due."""
     if not session.turn_over or not session.job_state or not session.updated_at:
         return None
     idle = now - datetime.fromisoformat(session.updated_at)
     if idle < after or stop_refusal(conn, session) is not None:
         return None
+    if session.in_flight:
+        if idle < BACKGROUND_WORK_LIMIT:
+            return None
+        work = ", ".join(dict.fromkeys(IN_FLIGHT_WORDS.get(kind, kind) for kind in session.in_flight))
+        return (
+            f"idle for {int(idle.total_seconds() // 3600)} hours with {work} still listed: the"
+            f" {BACKGROUND_WORK_LIMIT.seconds // 3600}-hour limit for background work"
+        )
     if after < IDLE_STOP_AFTER:
         minutes = int(idle.total_seconds() // 60)
         return f"idle for {minutes} minutes with nothing running or waiting in it, while the host is low on memory"

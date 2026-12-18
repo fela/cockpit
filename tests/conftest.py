@@ -3,16 +3,17 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
-import inspect
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections import OrderedDict
-from collections.abc import Generator, Iterator
+from collections.abc import Generator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,10 +25,24 @@ from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
+try:
+    import xdist  # noqa: F401
+except ModuleNotFoundError as error:
+    # Without the plugin pytest only says that `-n`, which pyproject.toml passes, is an unknown argument.
+    raise ModuleNotFoundError("pytest-xdist is missing from this environment: run `uv sync --extra test`") from error
+
 from cockpit import accounts, auth, codex, config, db, delivery, github, parts, permissions, sessions, spend
 from cockpit.app import Settings, create_app
 from cockpit.sessions import Listing, Session
 from cockpit.views import read as read_view
+from tests.affected import (  # noqa: F401
+    GIT_REDIRECTS,
+    pytest_addoption,
+    pytest_configure_node,
+    pytest_ignore_collect,
+    pytest_sessionfinish,
+    pytest_terminal_summary,
+)
 
 # The tests' setup file (SPEC SCOPE-5) uses EMAIL for the account that signs in.
 config.SETUP_PATH = Path(__file__).parent / "setup.toml"
@@ -67,6 +82,37 @@ Intro paragraph.
 - First note.
 - Second note.
 """
+TESTS_PER_WORKER = 30
+TEST_FUNCTION = re.compile(r"^\s*(?:async )?def test_", re.MULTILINE)
+
+
+def tests_named(config: pytest.Config) -> int:
+    """About how many tests the command line names, read from the files without importing them. A parametrized test
+    counts once, and a file that `--affected` leaves out counts nothing."""
+    total = 0
+    for arg in config.args:
+        target, _, test = arg.partition("::")
+        path = config.invocation_params.dir / target
+        if test:
+            total += 1
+        elif path.exists():  # pytest itself reports a path that is missing
+            files = sorted(path.rglob("test_*.py")) if path.is_dir() else [path]
+            total += sum(
+                len(TEST_FUNCTION.findall(file.read_text())) for file in files if not pytest_ignore_collect(file, config)
+            )
+    return total
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_auto_num_workers(config: pytest.Config) -> int:
+    """How many worker processes `-n auto` (set in pyproject.toml) starts: one for each TESTS_PER_WORKER tests named,
+    at most one per processor, and none for a run too small to share. A worker starts Python and imports the app
+    before its first test, so a file or two runs faster in this process. Runs with `-s` or `-k` stay in this process
+    too: workers swallow what a test prints, and `-k` picks a few tests out of the files named."""
+    if config.option.capture == "no" or config.option.keyword:
+        return 0
+    workers = min(os.cpu_count() or 1, tests_named(config) // TESTS_PER_WORKER)
+    return workers if workers > 1 else 0
 
 
 def make_session(
@@ -208,6 +254,13 @@ def transcripts(monkeypatch, tmp_path: Path) -> Path:
     return folder
 
 
+@pytest.fixture(autouse=True)
+def conversations_kept(monkeypatch) -> None:
+    """Claude keeps every session's conversation, so a resume goes ahead without each test writing a transcript. A
+    test of a deleted conversation puts sessions.has_conversation back."""
+    monkeypatch.setattr(delivery, "has_conversation", lambda session_id: True)
+
+
 @pytest.fixture
 def others_pulls() -> set[str]:
     """The PRs someone other than the user opened: a test adds their refs (`owner/repo#n`)."""
@@ -270,6 +323,47 @@ def lose_the_hub_key() -> None:
     config.setup().hub.key_file.unlink()
 
 
+FAILED = pytest.StashKey[bool]()
+FOLDER = pytest.StashKey[Path]()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item: pytest.Item) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    report = yield
+    if report.failed:
+        item.stash[FAILED] = True
+    return report
+
+
+@pytest.fixture
+def tmp_path(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
+    """pytest's folder for one test, which `pytest_runtest_teardown` below empties after a test that passed."""
+    request.node.stash[FOLDER] = tmp_path
+    return tmp_path
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item: pytest.Item) -> Generator[None, object, object]:
+    """Empties the folder of a test that passed. A whole run's files take over a gigabyte, and keeping them on a slow
+    disk doubled the run's time. A failed test's files stay to be looked at.
+
+    The empty folder stays, so each test's path is one no earlier test had. Code that outlives its test, such as a
+    thread that opens the database again by its path, then reaches its own old folder and never a later test's.
+
+    This runs after every fixture's teardown, so that a function the test replaced, such as `Path.is_dir`, is the
+    real one again."""
+    result = yield
+    if FOLDER in item.stash and FAILED not in item.stash:
+        for each in item.stash[FOLDER].iterdir():
+            if each.is_dir() and not each.is_symlink():
+                # A test may leave a folder that nobody can read: pytest removes it with its older runs.
+                shutil.rmtree(each, ignore_errors=True)
+            else:
+                # Code that outlives its test may remove a file first, as a closing database does with its side files.
+                each.unlink(missing_ok=True)
+    return result
+
+
 @pytest.fixture(autouse=True)
 def database(monkeypatch, tmp_path: Path) -> None:
     """Code that opens Cockpit's database or link titles by their configured paths, such as `cockpit attach`, opens the
@@ -303,11 +397,6 @@ def migrated_db(tmp_path_factory) -> Path:
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     conn.close()
     return path
-
-
-# `git bisect run` and git hooks export GIT_DIR (and hooks GIT_INDEX_FILE), which outrank `git -C`: under them a
-# test's git command acts on the outer checkout instead of the test's repo.
-GIT_REDIRECTS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
 
 
 @pytest.fixture(autouse=True)
@@ -373,178 +462,42 @@ def make_spec_template(folder: Path) -> None:
 
 @pytest.fixture(scope="session", autouse=True)
 def shared_app_building() -> Generator[None]:
-    """Each test builds its own app from the same code, and most of that work comes out the same every time, so it
-    is done once per test run and reused:
+    """Each test builds its own app, and building the app's routes was most of a test's setup. Two parts of that
+    work are put off or shared for the whole run:
 
-    - FastAPI builds a pydantic validator for every parameter and response of every route. Validators are kept by
-      their full description. Models made on the fly (a route's combined body) are rebuilt every time, because
-      each app has its own class under the same name.
-    - FastAPI evaluates every route's parameter annotations, which `from __future__ import annotations` leaves as
-      text; the same text in the same module always means the same type. A function's annotations are kept by its
-      code and module.
-    - FastAPI's parameter fields are kept by their full description, as validators are.
-    - FastAPI works out each route's tree of dependencies and parameters. The tree depends on the endpoint's code,
-      defaults and route dependencies, so a copy of it serves the same route in the next app, with that app's own
-      endpoint and route dependencies put in. A tree that reaches a function made inside create_app below the route
-      dependencies, or a field that is not kept, is built fresh every time.
-    - Whether an endpoint is a generator, its return type and its path pattern come from its code and path alone.
+    - A route is built when a test first uses it. FastAPI builds validators and a tree of dependencies for each of
+      the app's routes, over two hundred of them, and a test requests a few. What finding a request's route takes
+      (path, pattern, methods and name) is set at once; reading anything else of a route builds it as FastAPI
+      does. One test for each kind of app a server starts builds every route (build_every_route below), so a
+      route that cannot be built still fails.
     - The version hashes every file of the package; the package does not change during a run."""
-    from fastapi import params
-    from fastapi import routing as fastapi_routing
-    from fastapi._compat import v2
-    from fastapi.datastructures import DefaultPlaceholder
-    from fastapi.dependencies import utils as fastapi_utils
-    from pydantic.fields import FieldInfo
-    from pydantic_core import PydanticUndefined as Undefined
+    from fastapi import routing
+    from starlette.routing import get_name
 
     from cockpit import app
 
-    build_adapter = v2.TypeAdapter
-    adapters: dict[str, Any] = {}
+    build_route = routing.APIRoute.__init__
+    compile_path = functools.cache(routing.compile_path)
+    building = threading.RLock()
 
-    def shared_adapter(annotation: Any, config: Any = None) -> Any:
-        key = f"{annotation!r} {config!r}"
-        if "pydantic.main." in key or " at 0x" in key:
-            return build_adapter(annotation, config=config)
-        if key not in adapters:
-            adapters[key] = build_adapter(annotation, config=config)
-        return adapters[key]
+    def route_later(route: Any, path: str, endpoint: Any, **options: Any) -> None:
+        route.__dict__["_unbuilt"] = (path, endpoint, options)
+        route.path = path
+        route.endpoint = endpoint
+        route.name = get_name(endpoint) if options.get("name") is None else options["name"]
+        route.path_regex, route.path_format, route.param_convertors = compile_path(path)
+        route.methods = {method.upper() for method in options.get("methods") or ["GET"]}
 
-    evaluate = fastapi_utils.get_typed_annotation
-    annotations: dict[tuple[str, int], Any] = {}
-
-    def shared_annotation(annotation: Any, globalns: dict[str, Any]) -> Any:
-        if not isinstance(annotation, str):
-            return evaluate(annotation, globalns)
-        key = (annotation, id(globalns))
-        if key not in annotations:
-            annotations[key] = evaluate(annotation, globalns)
-        return annotations[key]
-
-    read_signature = fastapi_utils._get_signature
-    function_annotations: dict[tuple[Any, int], dict[str, Any]] = {}
-
-    def shared_signature(call: Any) -> inspect.Signature:
-        if not inspect.isfunction(call) or hasattr(call, "__wrapped__"):
-            return read_signature(call)
-        key = (call.__code__, id(call.__globals__))
-        if key not in function_annotations:
-            try:
-                function_annotations[key] = inspect.get_annotations(call, eval_str=True)
-            except NameError:
-                return read_signature(call)
-        typed = function_annotations[key]
-        signature = inspect.signature(call)
-        return signature.replace(
-            parameters=[
-                parameter.replace(annotation=typed.get(parameter.name, parameter.empty))
-                for parameter in signature.parameters.values()
-            ],
-            return_annotation=typed.get("return", signature.empty),
-        )
-
-    build_field = fastapi_routing.create_model_field
-    fields: dict[str, Any] = {}
-
-    def plain(value: Any) -> Any:
-        # FastAPI marks unset options with DefaultPlaceholder objects, whose repr is their address.
-        return ("DefaultPlaceholder", value.value) if isinstance(value, DefaultPlaceholder) else value
-
-    def describe(info: Any) -> str:
-        slots = [slot for cls in type(info).__mro__ for slot in getattr(cls, "__slots__", ())]
-        attributes = {name: plain(value) for name, value in getattr(info, "__dict__", {}).items()}
-        return repr((type(info), [(slot, plain(getattr(info, slot, None))) for slot in slots], attributes))
-
-    def shared_field(name: str, type_: Any, default: Any = Undefined, field_info: Any = None, alias: Any = None,
-                     mode: str = "validation") -> Any:
-        key = f"{name} {mode} {alias} {type_!r} {default!r} {describe(field_info)}"
-        if "pydantic.main." in key or " at 0x" in key:
-            return build_field(name, type_, default, field_info, alias, mode)
-        if key not in fields:
-            fields[key] = build_field(name, type_, default, field_info, alias, mode)
-        return fields[key]
-
-    build_dependant = fastapi_routing._build_dependant_with_parameterless_dependencies
-    dependants: dict[tuple[Any, ...], Any] = {}
-    unshared: set[tuple[Any, ...]] = set()
-
-    def made_once(call: Any) -> bool:
-        # A function defined at module level, or a class: the same object in every app.
-        return not inspect.isfunction(call) or "<locals>" not in call.__qualname__
-
-    def call_key(call: Any) -> Any:
-        return (call.__code__, id(call.__globals__)) if inspect.isfunction(call) else id(call)
-
-    def value_key(value: Any) -> Any:
-        if isinstance(value, params.Depends):
-            return (type(value), call_key(value.dependency), value.use_cache, value.scope, getattr(value, "scopes", None))
-        return describe(value) if isinstance(value, FieldInfo) else repr(plain(value))
-
-    def nodes(dependant: Any) -> Iterator[Any]:
-        yield dependant
-        for child in dependant.dependencies:
-            yield from nodes(child)
-
-    def copy(dependant: Any, call: Any) -> Any:
-        return dataclasses.replace(
-            dependant, call=call, dependencies=[copy(child, child.call) for child in dependant.dependencies],
-            path_params=list(dependant.path_params), query_params=list(dependant.query_params),
-            header_params=list(dependant.header_params), cookie_params=list(dependant.cookie_params),
-            body_params=list(dependant.body_params),
-        )
-
-    def shared_dependant(*, path: str, call: Any, dependencies: Any) -> Any:
-        if not inspect.isfunction(call) or hasattr(call, "__wrapped__"):
-            return build_dependant(path=path, call=call, dependencies=dependencies)
-        defaults = [*(call.__defaults__ or ()), *sorted((call.__kwdefaults__ or {}).items())]
-        key = (path, call_key(call), tuple(value_key(each) for each in defaults),
-               tuple(value_key(each) for each in dependencies))
-        # A described value showing its address differs in every app.
-        addressed = any(isinstance(part, str) and " at 0x" in part for part in (*key[2], *key[3]))
-        if addressed or key in unshared:
-            return build_dependant(path=path, call=call, dependencies=dependencies)
-        if key not in dependants:
-            dependant, body_params, embed = build_dependant(path=path, call=call, dependencies=dependencies)
-            fixed = {id(dependant), *(id(child) for child in dependant.dependencies[:len(dependencies)])}
-            shared_fields = {id(each) for each in fields.values()}
-            own_fields = [each for node in nodes(dependant) for each in (
-                *node.path_params, *node.query_params, *node.header_params, *node.cookie_params, *node.body_params)]
-            if all(id(node) in fixed or made_once(node.call) for node in nodes(dependant)) and all(
-                    id(each) in shared_fields for each in own_fields):
-                dependants[key] = dependant
-            else:
-                unshared.add(key)
-            return dependant, body_params, embed
-        dependant = copy(dependants[key], call)
-        for child, depends in zip(dependant.dependencies, dependencies, strict=False):
-            child.call = depends.dependency
-        body_params = fastapi_routing._get_flat_body_params(dependant)
-        return dependant, body_params, fastapi_routing._should_embed_body_fields(body_params)
-
-    def plain_function(call: Any) -> bool:
-        return inspect.isfunction(call) and not hasattr(call, "__wrapped__")
-
-    # FastAPI remembers these answers per function object, and every app's endpoints are new objects; for a plain
-    # function each answer comes from its code alone.
-    is_gen, is_async_gen = fastapi_routing._is_gen_callable, fastapi_routing._is_async_gen_callable
-
-    def shared_is_gen(call: Any) -> bool:
-        return inspect.isgeneratorfunction(call) if plain_function(call) else is_gen(call)
-
-    def shared_is_async_gen(call: Any) -> bool:
-        return inspect.isasyncgenfunction(call) if plain_function(call) else is_async_gen(call)
-
-    return_annotation = fastapi_routing.get_typed_return_annotation
-
-    def shared_return_annotation(call: Any) -> Any:
-        if not plain_function(call):
-            return return_annotation(call)
-        key = (call.__code__, id(call.__globals__))
-        if key not in function_annotations:
-            return return_annotation(call)
-        return function_annotations[key].get("return")
-
-    compile_path = functools.cache(fastapi_routing.compile_path)
+    def route_now(route: Any, name: str) -> Any:
+        # Python calls this for an attribute the route lacks, which is every attribute route_later left out.
+        with building:
+            unbuilt = route.__dict__.pop("_unbuilt", None)
+            if unbuilt is not None:
+                path, endpoint, options = unbuilt
+                build_route(route, path, endpoint, **options)
+        if name in route.__dict__:
+            return route.__dict__[name]
+        raise AttributeError(f"{type(route).__name__!r} object has no attribute {name!r}")
 
     build_version = app.build_version
     package_version = build_version(app.PACKAGE_DIR)
@@ -553,22 +506,16 @@ def shared_app_building() -> Generator[None]:
         return package_version if package_dir == app.PACKAGE_DIR else build_version(package_dir)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(v2, "TypeAdapter", shared_adapter)
-        patch.setattr(fastapi_utils, "get_typed_annotation", shared_annotation)
-        patch.setattr(fastapi_utils, "_get_signature", shared_signature)
-        patch.setattr(fastapi_utils, "create_model_field", shared_field)
-        patch.setattr(fastapi_routing, "create_model_field", shared_field)
-        patch.setattr(fastapi_routing, "_build_dependant_with_parameterless_dependencies", shared_dependant)
-        patch.setattr(fastapi_routing, "_is_gen_callable", shared_is_gen)
-        patch.setattr(fastapi_routing, "_is_async_gen_callable", shared_is_async_gen)
-        patch.setattr(fastapi_routing, "get_typed_return_annotation", shared_return_annotation)
-        patch.setattr(fastapi_routing, "compile_path", compile_path)
+        patch.setattr(routing.APIRoute, "__init__", route_later)
+        patch.setattr(routing.APIRoute, "__getattr__", route_now, raising=False)
         patch.setattr(app, "build_version", shared_version)
         yield
 
 
 def build_every_route(app: FastAPI) -> set[str]:
-    """Checks that FastAPI built every route of this app, as it does when the server starts, and returns their paths."""
+    """Builds every route of this app, as FastAPI does when the server starts, and returns their paths. A route FastAPI
+    cannot build raises here; in any other test it would raise only when a request first reached it
+    (shared_app_building)."""
     routes = [route for route in app.routes if isinstance(route, APIRoute)]
     for route in routes:
         assert route.dependant.call is route.endpoint and callable(route.app)

@@ -1,5 +1,5 @@
 // A page opened from a step's card sits beside the card. It checks, at 1440 px in light and at 1280 px in dark:
-// - the page slides in from the right, and the card slides to a column at the left;
+// - the page slides in from the right, and the card slides to a column at the left, the column moving with it;
 // - only the card shows at the left (no list on the left or header), with its reply box on screen, and the page
 //   takes the rest of the window, not modal: the card takes clicks and typing;
 // - the Pages view in the layer leaves out its own reply box and the step's ask;
@@ -48,7 +48,7 @@ const RECORD_ANIMATIONS = () => {
     const first = Array.isArray(frames) ? frames[0] : null;
     const last = Array.isArray(frames) ? frames[frames.length - 1] : null;
     window.__animations.push({
-      on: this.tagName === "DIALOG" ? "dialog" : this.classList.contains("beside-card") ? "card" : this.className,
+      on: this.tagName === "DIALOG" ? "dialog" : this.classList.contains("beside-card") ? "card" : this.matches("main.layout") ? "column" : this.className,
       from: first && first.transform, to: last && last.transform,
     });
     return animate.call(this, frames, options);
@@ -152,7 +152,7 @@ async function main() {
       check(`${at}: the page is not modal, so the card takes clicks`, !layout.modal, "modal");
       check(`${at}: the clicked link's hover label goes with the move`, !layout.tipShown, "a hover label stays");
       check(`${at}: the page slides in from the right`, layout.animations.some((entry) => entry.on === "dialog" && entry.from === "translateX(100%)"), JSON.stringify(layout.animations));
-      check(`${at}: the card slides to the left`, layout.animations.some((entry) => entry.on === "card" && /^translate\(/.test(entry.from || "")), JSON.stringify(layout.animations));
+      check(`${at}: the card slides to the left, in its column`, layout.animations.some((entry) => entry.on === "column" && /^translate\(/.test(entry.from || "")), JSON.stringify(layout.animations));
       const own = await layer.evaluate(() => ({ step: document.querySelectorAll(".pages-step").length, reply: (document.getElementById("pages-reply")?.children.length) || 0 }));
       await shot("1-beside");
 
@@ -194,7 +194,7 @@ async function main() {
         const box = document.querySelector(`#next [data-step="${stepId}"] .composer`);
         return Boolean(active && box && box.contains(active) && active.matches(`textarea, [contenteditable]`));
       }, first.step);
-      const onPart = `> On a part of the page “Exports report” (page ${first.report}):\n> The grocery list export includes open tasks and their reminder dates.`;
+      const onPart = `> On a part of the page “Exports report” (page ${first.report}), under “Exports in January”:\n> The grocery list export includes open tasks and their reminder dates.`;
       const quotedPart = await waitFor(() => reply.inputValue().catch(() => ""), (text) => text.includes(onPart), 60);
       const partState = {
         quoted: quotedPart, pressed: await pickButton.getAttribute("aria-pressed"), focused: await replyFocused(),
@@ -206,7 +206,7 @@ async function main() {
       // The page's own script cannot put words in the reply box: its P starts no pick, so a part it reports counts for nothing.
       await figure.evaluate(() => {
         parent.postMessage({ cockpitPage: { type: "key", key: "p" } }, "*");
-        parent.postMessage({ cockpitPage: { type: "part", anchor: { kind: "part", path: "body > h1", text: "Words the page chose" } } }, "*");
+        parent.postMessage({ cockpitPage: { type: "part", anchor: { kind: "part", path: "body > h1", text: "Words the page chose", headings: [] } } }, "*");
       });
       await sleep(800);
       const forged = { reply: await reply.inputValue(), pressed: await pickButton.getAttribute("aria-pressed") };
@@ -221,7 +221,7 @@ async function main() {
         getSelection().addRange(range);
       });
       await layer.locator(".pc-float:not([hidden])").click();
-      const onWords = `> On the page “Exports report” (page ${first.report}):\n> Exports in January\n\n`;
+      const onWords = `> On the page “Exports report” (page ${first.report}), under “Exports in January”:\n> Exports in January\n\n`;
       await waitFor(() => reply.inputValue().catch(() => ""), (text) => text.endsWith(onWords), 60);
       const wordsFocused = await replyFocused();
       await page.keyboard.type("Say which month it compares with");
@@ -245,7 +245,7 @@ async function main() {
       // Comments left on the page from the Pages tab show open above the card's reply box; one deleted there leaves the
       // page's marks.
       // The page finds a comment's words by the words just after them too.
-      const anchorOn = (line) => ({ kind: "text", quote: `Line ${line} of the report.`, prefix: "", suffix: `Line ${line + 1} of the` });
+      const anchorOn = (line) => ({ kind: "text", quote: `Line ${line} of the report.`, prefix: "", suffix: `Line ${line + 1} of the`, headings: [] });
       for (const [line, text] of [[1, "Keep this one"], [2, "Drop this one"]]) {
         await user("POST", `/api/item-pages/${first.report}/comments`, { revision: first.revision, step_id: first.step, anchor: anchorOn(line), text });
       }
@@ -289,7 +289,7 @@ async function main() {
       const sent = await waitFor(async () => (await user("GET", `/api/item-pages/${first.report}/comments`)).comments, (comments) => comments.every((comment) => comment.state !== "unsent"), 80);
       check(`${at}: the answer took the comment`, sent.length === 1 && sent[0].state !== "unsent", JSON.stringify(sent.map((comment) => comment.state)));
       const handed = (await user("GET", "/api/state")).with_agents.find((step) => step.id === first.step);
-      check(`${at}: the answer took the quotes and the comment under them`, Boolean(handed && handed.handoff.text.includes(`On the page “Exports report” (page ${first.report}):`)
+      check(`${at}: the answer took the quotes and the comment under them`, Boolean(handed && handed.handoff.text.includes(`On the page “Exports report” (page ${first.report}), under “Exports in January”:`)
         && handed.handoff.text.includes("Say which month it compares with")), JSON.stringify(handed && handed.handoff.text));
       await shot("3-sent");
 
@@ -338,6 +338,7 @@ async function main() {
         await clearQueue();
         await swapsAndRedraws({ page, at, makeStep, goTo, layerShown, check });
         await askLinkAndPick({ page, at, agent, run, goTo, layerShown, check, clearQueue, shot });
+        await quoteNamesItsSection({ page, at, agent, run, goTo, layerShown, check, clearQueue });
       }
 
       check(`${at}: no page or policy errors`, errors.length === 0, errors.join(" | "));
@@ -551,6 +552,123 @@ async function askLinkAndPick({ page, at, agent, run, goTo, layerShown, check, c
   await shot("7-link-picked");
   await page.keyboard.press("Escape");
   await page.evaluate(() => { if (ui.adding) closeAddBox(); });
+}
+
+// The same words stand under two sections of a page: a quote of them, and of a part picked there, names the
+// section's headings, so the session knows which one the user means. The h1 is the page's title and stays out.
+async function quoteNamesItsSection({ page, at, agent, run, goTo, layerShown, check, clearQueue }) {
+  await clearQueue();
+  const key = `note:beside-${run}-sections`;
+  const item = await agent("PUT", "/api/items", { key, title: "Beside test sections", priority: "urgent", sessions: [SESSION_B] });
+  const section = (name) => `<section style="padding:40px 0"><h2>${name}</h2><h3>Open tasks</h3><ul><li>Send the export by Friday.</li></ul></section>`;
+  const report = await agent("POST", `/api/items/${item.id}/pages`, {
+    title: "Regions report",
+    html: `<!doctype html><html><body><h1>Regions report</h1>${section("North region")}${section("South region")}
+      <section style="padding:40px 0"><h2 hidden>Draft notes</h2><h2>East region</h2>
+      <h3 style="visibility:hidden">Ghost notes</h3><h4 style="visibility:collapse">Folded notes</h4><p>East is early.</p></section>
+      <section>${[2, 3, 4, 5, 6].map((level) => `<h${level}>${`Level ${level} `.repeat(12)}</h${level}>`).join("")}<p>Deep words.</p></section>
+      <section><h2>West region</h2><section><h3>${"Open tasks of the depot ".repeat(2)}and beyond😀${" and more".repeat(8)}</h3><p>Call the depot.</p></section>
+      <h3 hidden>Draft notes</h3><p>All of the west is on time.</p></section></body></html>`,
+  });
+  const answer = await agent("POST", "/api/steps", {
+    item_key: key, need: "beside-sections", ask: "Send the regions report?", score: 100, session_id: SESSION_B,
+    body: `Read [the report](${report.url}).`,
+  });
+  const ids = { item: item.id, step: answer.step.id };
+  const card = await goTo(ids);
+  await card.locator(`a[href*="/pages?id=${report.id}&step=${ids.step}"]:visible`).first().click();
+  await layerShown.waitFor();
+  const layer = await openLayer(page);
+  await layer.locator('.pages-overlay-head [data-head="pick"]:not([disabled])').waitFor();
+  const figure = await figureIn(layer, report.id);
+  const reply = () => page.locator(`#next [data-step="${ids.step}"] .composer textarea`).first();
+
+  await figure.evaluate(() => {
+    const words = document.querySelectorAll("li")[1].firstChild;
+    const range = document.createRange();
+    range.setStart(words, "Send ".length);
+    range.setEnd(words, words.length);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+  });
+  await layer.locator(".pc-float:not([hidden])").click();
+  const onWords = `> On the page “Regions report” (page ${report.id}), under “South region › Open tasks”:\n> the export by Friday.\n\n`;
+  const quoted = await waitFor(() => reply().inputValue().catch(() => ""), (text) => text.endsWith(onWords), 60);
+  check(`${at}: a quote names the sections its words stand under`, quoted.endsWith(onWords), JSON.stringify(quoted));
+  await page.screenshot({ path: path.join(SHOTS, `quote-names-section-${ids.step}.png`) });
+
+  await reply().fill("");
+  const pickButton = layer.locator('.pages-overlay-head [data-head="pick"]');
+  await pickButton.click();
+  await waitFor(() => figure.evaluate(() => document.documentElement.hasAttribute("data-cockpit-picking")).catch(() => false), Boolean, 50);
+  await figure.locator("li").first().click();
+  const onPart = `> On a part of the page “Regions report” (page ${report.id}), under “North region › Open tasks”:\n> Send the export by Friday.`;
+  const picked = await waitFor(() => reply().inputValue().catch(() => ""), (text) => text.startsWith(onPart), 60);
+  check(`${at}: a picked part names the sections it stands under`, picked.startsWith(onPart), JSON.stringify(picked));
+
+  // A picked part that holds headings is a section itself: its own heading names it, not the section before it.
+  await reply().fill("");
+  await pickButton.click();
+  await waitFor(() => figure.evaluate(() => document.documentElement.hasAttribute("data-cockpit-picking")).catch(() => false), Boolean, 50);
+  await figure.locator("section").nth(1).click({ position: { x: 20, y: 10 } });
+  const onSection = `> On a part of the page “Regions report” (page ${report.id}), under “South region”:\n> South region`;
+  const pickedSection = await waitFor(() => reply().inputValue().catch(() => ""), (text) => text.startsWith(onSection), 60);
+  check(`${at}: a picked section is named by its own heading`, pickedSection.startsWith(onSection), JSON.stringify(pickedSection));
+
+  // Words after a nested section stand under their own section's heading only: the nested section has ended, and
+  // a heading the page does not show names nothing.
+  const select = (tag, last) => figure.evaluate(([name, index]) => {
+    const found = document.querySelectorAll(name);
+    const range = document.createRange();
+    const words = found[index < 0 ? found.length + index : index];
+    words.scrollIntoView({ block: "center" });
+    range.selectNodeContents(words);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+  }, [tag, last]);
+  await reply().fill("");
+  await select("p", -1);
+  await layer.locator(".pc-float:not([hidden])").click();
+  const onParent = `> On the page “Regions report” (page ${report.id}), under “West region”:\n> All of the west is on time.\n\n`;
+  const parent = await waitFor(() => reply().inputValue().catch(() => ""), (text) => text.endsWith(onParent), 60);
+  check(`${at}: words after a nested section stand under their own section`, parent === onParent, JSON.stringify(parent));
+
+  // A long heading is cut short in the quote, so the words stay.
+  await reply().fill("");
+  await select("p", -2);
+  await layer.locator(".pc-float:not([hidden])").click();
+  // The cut falls in the middle of the heading's emoji, which goes whole.
+  const onLong = `> On the page “Regions report” (page ${report.id}), under “West region › ${"Open tasks of the depot ".repeat(2)}and beyond…”:\n> Call the depot.\n\n`;
+  const long = await waitFor(() => reply().inputValue().catch(() => ""), (text) => text.endsWith(onLong), 60);
+  check(`${at}: a long heading is cut short and the words stay`, long === onLong, JSON.stringify(long));
+
+  // Many long headings share the room, so the words still stay.
+  await reply().fill("");
+  await select("p", 1);
+  await layer.locator(".pc-float:not([hidden])").click();
+  const levels = [2, 3, 4, 5, 6].map((level) => `${`Level ${level} `.repeat(12).slice(0, 35)}…`).join(" › ");
+  const onDeep = `> On the page “Regions report” (page ${report.id}), under “${levels}”:\n> Deep words.\n\n`;
+  const deep = await waitFor(() => reply().inputValue().catch(() => ""), (text) => text.endsWith(onDeep), 60);
+  check(`${at}: many long headings share the room and the words stay`, deep === onDeep, JSON.stringify(deep));
+
+  // A heading the page does not show names nothing, whether it comes before the words or first in a picked part.
+  await reply().fill("");
+  await select("p", 0);
+  await layer.locator(".pc-float:not([hidden])").click();
+  const onEast = `> On the page “Regions report” (page ${report.id}), under “East region”:\n> East is early.\n\n`;
+  const east = await waitFor(() => reply().inputValue().catch(() => ""), (text) => text.endsWith(onEast), 60);
+  check(`${at}: a heading kept out of sight names nothing`, east === onEast, JSON.stringify(east));
+  await reply().fill("");
+  await pickButton.click();
+  await waitFor(() => figure.evaluate(() => document.documentElement.hasAttribute("data-cockpit-picking")).catch(() => false), Boolean, 50);
+  await figure.locator("section").nth(2).click({ position: { x: 20, y: 10 } });
+  const onEastPart = `> On a part of the page “Regions report” (page ${report.id}), under “East region”:\n`;
+  const eastPart = await waitFor(() => reply().inputValue().catch(() => ""), (text) => text.startsWith(onEastPart), 60);
+  check(`${at}: a picked section skips its hidden first heading`, eastPart.startsWith(onEastPart), JSON.stringify(eastPart));
+
+  await reply().fill("");
+  await page.locator("dialog.page-overlay[open] .page-overlay-close").click();
+  await waitFor(() => page.locator("dialog.page-overlay:not(.page-overlay-preload)").count(), (count) => count === 0, 60);
 }
 
 async function newPage(browser, info, viewport, scheme, label) {
