@@ -48,6 +48,9 @@ MAP_NAME = "cockpit-test-map.json"
 MODULE = "<module>"
 # A change to one of these can alter any test: they decide what is installed and how pytest runs.
 EVERYTHING = ("pyproject.toml", "uv.lock")
+# The browser checks run page code in Node, Bun or Chromium, which the recorder does not see read these files.
+BROWSER_CODE = ("src/cockpit/static/", "tests/browser/")
+BROWSER_CHECKS = "tests/test_browser_checks.py"
 FUNCTION = (ast.FunctionDef, ast.AsyncFunctionDef)
 # A string the interpreter may resolve to names: a dotted path, as getattr and a patch take, or a quoted type.
 REFERENCE = re.compile(r"\s*[A-Za-z_][\w.]*(?:\s*[\[\],|][\[\],|\s]*[A-Za-z_][\w.]*)*[\]\s]*")
@@ -452,6 +455,8 @@ def select(
             reasons = dict.fromkeys(current, f"{path} changed")
         elif is_test_file(path):
             reasons[path] = "changed"
+        elif path.startswith(BROWSER_CODE) and path.endswith((".js", ".cjs")):
+            reasons[BROWSER_CHECKS] = f"{path} is code the browser checks run"
         elif PurePosixPath(path).name == "conftest.py" and change.old is None:
             # pytest finds a conftest by checking that it exists, which the recorder does not see.
             folder = PurePosixPath(path).parent

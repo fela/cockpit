@@ -1787,6 +1787,20 @@ def test_a_waited_message_waits_while_any_antigravity_session_on_the_process_run
     assert gemini.lookup(sid).detail == "Gemini ignored the cancel while a command runs; your message waits for it"
 
 
+def test_a_waited_message_waits_while_another_antigravity_session_on_the_process_awaits_an_answer(
+        gemini: AcpAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(acp_agent, "CANCEL_SECONDS", 0.5)
+    asking = start(gemini, tmp_path, "[[QUESTION]] pick a file", "default")
+    wait_until(lambda: gemini.requests())
+    sid = start(gemini, tmp_path, "[[STUCK]]", "default")
+    stuck = gemini._loaded[sid]
+    assert gemini._loaded[asking] is stuck
+    stuck.last_update -= acp_agent.STUCK_QUIET_SECONDS
+    with pytest.raises(acp_agent.StillWorking, match="waits for your answer"):
+        gemini.send(sid, "hello", restart=True)
+    assert stuck.alive() and [each["params"]["threadId"] for each in gemini.requests()] == [asking]
+
+
 def test_a_file_read_hung_for_5_minutes_holds_no_antigravity_restart(
         gemini: AcpAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(acp_agent, "CANCEL_SECONDS", 0.5)

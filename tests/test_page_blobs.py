@@ -395,21 +395,29 @@ def test_the_clean_up_puts_the_database_s_log_on_disk_before_it_removes_a_file(
                             headers=world.agent("app-pr"))
     age_blob_files(world)
     events: list[str] = []
-    fsync, unlink = os.fsync, Path.unlink
+    opened: dict[int, str] = {}
+    open_, fsync, unlink = os.open, os.fsync, Path.unlink
+
+    def recorded_open(path: str | Path, flags: int, mode: int = 0o777) -> int:
+        handle = open_(path, flags, mode)
+        opened[handle] = str(path)
+        return handle
 
     def recorded_fsync(handle: int) -> None:
-        events.append(f"fsync {os.readlink(f'/proc/self/fd/{handle}')}")
+        events.append(f"fsync {opened[handle]}")
         fsync(handle)
 
     def recorded_unlink(path: Path, missing_ok: bool = False) -> None:
         events.append(f"unlink {path}")
         unlink(path, missing_ok)
 
+    monkeypatch.setattr(os, "open", recorded_open)
     monkeypatch.setattr(os, "fsync", recorded_fsync)
     monkeypatch.setattr(Path, "unlink", recorded_unlink)
     assert page_blobs.remove_unused(world.db_path, []) == 1
     monkeypatch.setattr(Path, "unlink", unlink)
     monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "open", open_)
     removed = events.index(f"unlink {world.db_path.parent / 'page-blobs' / sha(BIG)}")
     assert f"fsync {world.db_path}-wal" in events[:removed]
     assert f"fsync {world.db_path.parent}" in events[:removed]

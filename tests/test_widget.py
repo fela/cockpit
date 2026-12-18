@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import time
+from dataclasses import replace
 from datetime import UTC, datetime
 
 from fastapi.testclient import TestClient
 
-from cockpit import config, db
-from tests.conftest import ORIGIN, PUBLIC_ORIGIN, World
+from cockpit import auth, config, db
+from cockpit.app import create_app
+from cockpit.views import read as read_view
+from tests.conftest import COOKIE_KEY, EMAIL, ORIGIN, PUBLIC_ORIGIN, World
 from tests.test_api import agent_client, put_card, run_sql
 from tests.test_settings import setup_with_settings
 
@@ -69,6 +73,18 @@ def test_the_link_stays_until_turned_off_and_then_is_gone_for_good(world: World,
     assert visitor.get(url.removeprefix(PUBLIC_ORIGIN)).status_code == 404
     assert world.client.get("/api/settings", headers=world.user()).json()["widget"] is False
     assert make_link(world, monkeypatch) != url
+
+
+def test_settings_says_whether_a_link_can_be_made(world: World, monkeypatch) -> None:
+    monkeypatch.setattr(config, "setup", setup_with_settings)
+    assert world.client.get("/api/settings", headers=world.user()).json()["sharing"] is True
+    app = create_app(replace(world.settings, public_origin=""), world.deliverer, world.cache, world.spend_index,
+                     world.codex_index, [], read_view)
+    browser = TestClient(app, base_url=ORIGIN, follow_redirects=False)
+    browser.cookies.set(auth.SESSION_COOKIE, auth.session_cookie_value(COOKIE_KEY, EMAIL, int(time.time()) + 3600))
+    assert browser.get("/api/settings", headers=world.user()).json()["sharing"] is False
+    refused = browser.post("/api/widget-link", headers=world.user())
+    assert refused.status_code == 409 and "public_origin" in refused.json()["detail"]
 
 
 def test_only_the_user_makes_the_link(world: World, monkeypatch) -> None:

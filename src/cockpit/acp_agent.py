@@ -100,7 +100,7 @@ class AcpError(CodexError):
 
 class StillWorking(AcpError):
     """Antigravity ignored the cancel of a waited message's turn, but one of its sessions still runs a command or
-    sent an update lately, so its process stays and the message waits."""
+    waits for the user's answer, or it sent an update lately, so its process stays and the message waits."""
 
 
 class CancelIgnored(AcpError):
@@ -1181,10 +1181,14 @@ class AcpAgent:
             self._turn_ended(session_id, {"result": {"stopReason": "cancelled"}})
 
     def _still_working(self, connection: Connection) -> str:
-        """Why the process that ignored a cancel stays, or "" when it may close: a running turn of a session it serves
-        still runs a shell command, or it sent an update within STUCK_QUIET_SECONDS. A read or edit still marked
-        running after that long has hung, so it holds nothing; so does a call an ended turn left marked running."""
+        """Why the process that ignored a cancel stays, or "" when it may close: another session it serves waits on
+        the user's answer to a request, a running turn of a session it serves still runs a shell command, or it sent an
+        update within STUCK_QUIET_SECONDS. A read or edit still marked running after that long has hung, so it holds
+        nothing; so does a call an ended turn left marked running."""
         with self._lock:
+            if any(each is connection for each in self._pending_on.values()):
+                return (f"{self.label} ignored the cancel while another session on its process waits for your answer;"
+                        " your message waits for it")
             served = {sid for sid, each in self._loaded.items() if each is connection}
             rows = [row for sid in served for row in self._turn_calls.get(sid, [])]
         conn = self._db()

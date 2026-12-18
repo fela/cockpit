@@ -2,11 +2,11 @@
 
 Claude Code puts the session's id in the environment of every command its Bash tool runs (CLAUDE_CODE_SESSION_ID),
 and each program inherits it from the one that started it. Such a program outlives the session when it detached.
-Once the session no longer runs and every Cockpit item it belongs to is done or archived, Cockpit stops it; previews
-for open tasks stay up. A program a running Claude agent or Claude's daemon started is never one: another session
-that inherited the id runs it (with its MCP servers, say). Nor is a tmux or screen server, or anything inside it: a
-server a Claude command started carries the id, yet holds every session on it, the user's own ones too. A helper every
-session shares, such as cockpit-offload's ssh connection, is started without the id."""
+Once the session no longer runs, every Cockpit item it belongs to is done or archived and no open step targets it,
+Cockpit stops it; previews for open tasks stay up. A program a running Claude agent or Claude's daemon started is
+never one: another session that inherited the id runs it (with its MCP servers, say). Nor is a tmux or screen server,
+or anything inside it: a server a Claude command started carries the id, yet holds every session on it, the user's own
+ones too. A helper every session shares, such as cockpit-offload's ssh connection, is started without the id."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from cockpit import parts
+from cockpit import parts, store
 from cockpit.resources import AGENT, ENV_SESSION, TERMINAL, kind_of, parse_stat
 from cockpit.sessions import Session
 
@@ -74,7 +74,8 @@ def scan(proc: Path, uid: int) -> dict[int, Program]:
 
 def finished(conn: sqlite3.Connection, listed: list[Session], session_ids: set[str]) -> set[str]:
     """Those of `session_ids` that are listed Claude sessions with no process, held by Cockpit items that are all
-    done or archived. A session no item holds, or one missing from the listing, is not Cockpit's to judge."""
+    done or archived, and that no open step targets. A session no item holds, or one missing from the listing, is not
+    Cockpit's to judge."""
     by_id = {session.session_id: session for session in listed}
     ended: set[str] = set()
     for session_id in session_ids:
@@ -84,7 +85,10 @@ def finished(conn: sqlite3.Connection, listed: list[Session], session_ids: set[s
         items = conn.execute(
             "SELECT i.archived, i.stage FROM items i, json_each(i.sessions) s WHERE s.value = ?", (session_id,)
         ).fetchall()
-        if items and all(archived or stage == "done" for archived, stage in items):
+        if (
+            items and all(archived or stage == "done" for archived, stage in items)
+            and not store.other_open_steps(conn, session_id, 0)
+        ):
             ended.add(session_id)
     return ended
 

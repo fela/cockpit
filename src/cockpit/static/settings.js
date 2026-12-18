@@ -116,10 +116,12 @@ function form(data) {
 
 // The phone widget's feed (SPEC API-10). Copy prompt makes the secret link on the first press and copies a prompt
 // holding it for the Claude app; Turn off ends the link for good, and the next copy makes a new one. The prompt is
-// fetched inside the press, as a promise the clipboard waits on, so Safari still counts it as the user's copy.
-function widgetRow(on) {
+// fetched inside the press, as a promise the clipboard waits on, so Safari still counts it as the user's copy. With
+// sharing off, Cockpit refuses a new link, so the row offers only Turn off, for a link made before.
+function widgetRow(on, sharing) {
   const said = h("p", { class: "note settings-said", role: "status" });
   const copy = h("button", { class: "button", type: "button", text: "Copy prompt" });
+  copy.hidden = !sharing;
   const off = h("button", { class: "button ghost", type: "button", text: "Turn off" });
   const show = (isOn, text, failed) => {
     off.hidden = !isOn;
@@ -173,7 +175,8 @@ function widgetRow(on) {
   });
   show(on, "", false);
   const widget = row("Phone widget",
-    "Your queue on your phone's Home Screen, through a Claude app widget. Anyone with its link sees your tasks and asks.",
+    "Your queue on your phone's Home Screen, through a Claude app widget. Anyone with its link sees your waiting tasks"
+      + " and asks, and the title of every card above your queue, reminders too.",
     copy, off);
   widget.append(said);
   return widget;
@@ -184,7 +187,8 @@ async function load() {
   try {
     const data = await api("GET", "/api/settings");
     Loading.settle(holder);
-    holder.replaceChildren(...form(data).filter(Boolean), widgetRow(data.widget));
+    const widget = (data.sharing || data.widget) && widgetRow(data.widget, data.sharing);
+    holder.replaceChildren(...[...form(data), widget].filter(Boolean));
     document.getElementById("banner").replaceChildren();
   } catch (error) {
     logError("loading the settings", error);

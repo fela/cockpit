@@ -907,14 +907,15 @@ it misses a dependency that shows in neither:
   a file that defines a `Path` or a `frozenset` of its own is read as using
   the builder.
 - What a test skipped by the recording would have used. The map holds what
-  each test file used when it was recorded. The browser checks, for one, are
-  skipped on a machine without Playwright set up, so a change to one of their
-  scripts does not pick `tests/test_browser_checks.py` there.
+  each test file used when it was recorded.
 - A check that a file exists, which the recorder does not see. It sees a file
   opened and a folder listed. A new `conftest.py` is the one case handled.
 - A file read by a process the recorder is not in: a program that is not
   Python, or Python started with `-I`, `-E` or from another installation.
   Files opened relative to a folder handle (`dir_fd`) are not recorded either.
+  The browser checks are the one case handled: a changed `.js` or `.cjs` file
+  under `src/cockpit/static` or `tests/browser` picks
+  `tests/test_browser_checks.py`.
 
 In the other direction the pick errs wide: an attribute counts as a use of
 every changed name it shares its spelling with.

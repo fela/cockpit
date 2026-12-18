@@ -616,7 +616,8 @@ def board(conn: sqlite3.Connection, cards: dict[str, Card], now: datetime, zone:
     limited = _new_order(conn, limited, started, less)
     new_today = _new_today(conn, now, zone)
     left = _new_left(started, new_today["today"])
-    # New cards the user brought back from their change show now, even past today's limit; other wakes keep it.
+    # New cards the user brought back from their change show now, even past today's limit, and after an Undo that
+    # returns one; other wakes keep the limit.
     brought_back = set(db.kv_get(conn, BROUGHT_BACK_KEY) or [])
     shown = limited[:left] + [card for card in limited[left:] if card.id in brought_back]
     waiting = [card for card in limited[left:] if card.id not in brought_back]
@@ -904,6 +905,9 @@ def review(
         _save_state(conn, card.id, body.state_after)
         db.kv_set(conn, COUNTED_KEY, db.now_iso())
         _clear_woken(conn, card.id)
+        if body.state_before is not None:
+            # Only Undo of a card's first rating makes it new again, the one state its pass applies to.
+            _set_brought_back(conn, card.id, False)
         _end_hold(conn, card.id)
         if body.comment is not None and item_id is not None:
             message_id = _send_change(conn, card, body.card_version, body.rating, body.comment, item_id, checkouts_dir)
@@ -939,7 +943,8 @@ def end_hold(conn: sqlite3.Connection, body: EndHold) -> None:
     with db.transaction(conn):
         if conn.execute("DELETE FROM flashcard_change_holds WHERE card_id = ?", (body.card_id,)).rowcount == 0:
             raise store.Conflict(f"flashcard {body.card_id} is no longer waiting for its change")
-        _wake_card(conn, body.card_id, True)
+        _wake_card(conn, body.card_id)
+        _set_brought_back(conn, body.card_id, True)
 
 
 def undo_review(conn: sqlite3.Connection, deck: Deck, body: UndoReview) -> None:
@@ -960,7 +965,7 @@ def undo_review(conn: sqlite3.Connection, deck: Deck, body: UndoReview) -> None:
         # Deleting the row, rather than logging an undo, keeps the version shown next and today's new cards right.
         conn.execute("DELETE FROM flashcard_reviews WHERE id = ?", (row["id"],))
         # The card shows again, ready now and ahead of the backlog, as after Undo of a Drop.
-        _wake_card(conn, card.id, False)
+        _wake_card(conn, card.id)
         if row["state_before"] is not None:
             _save_state(conn, card.id, json.loads(row["state_before"]))
         else:
@@ -1004,7 +1009,7 @@ def drop(conn: sqlite3.Connection, deck: Deck, body: Drop) -> None:
             _end_hold(conn, card.id)
             set_field(deck.repo, card, "status", "dropped", f"Drop {card.id} in Cockpit")
         else:
-            _wake_card(conn, card.id, False)
+            _wake_card(conn, card.id)
             set_field(deck.repo, card, "status", "active", f"Undo dropping {card.id} in Cockpit")
 
 
@@ -1025,6 +1030,7 @@ def set_status(conn: sqlite3.Connection, deck: Deck, body: Status) -> None:
             _log(conn, card.id, db.now_iso_ms(), kind, None, None, None, None, None, None, None)
         if body.status != "active":
             _clear_woken(conn, card.id)
+            _set_brought_back(conn, card.id, False)
             _end_hold(conn, card.id)
         words = "Bring back" if body.was == "dropped" and body.status == "active" else STATUS_WORDS[body.status]
         set_field(deck.repo, card, "status", body.status, f"{words} {card.id} on the Cards page in Cockpit")
@@ -1092,17 +1098,15 @@ def card_list(conn: sqlite3.Connection, cards: dict[str, Card], now: datetime, z
     }
 
 
-def _wake_card(conn: sqlite3.Connection, card_id: str, past_limit: bool) -> None:
+def _wake_card(conn: sqlite3.Connection, card_id: str) -> None:
     conn.execute("DELETE FROM kv WHERE key = ?", (COUNTED_KEY,))
     db.kv_set(conn, WOKEN_KEY, card_id)
-    _set_brought_back(conn, card_id, past_limit)
 
 
 def _clear_woken(conn: sqlite3.Connection, card_id: str) -> None:
-    """The card left the queue (rated, sent, dropped or snoozed), so it is no longer the card just woken and loses its
-    pass past today's limit."""
+    """The card left the queue (rated, sent, dropped or snoozed), so it is no longer the card just woken. A pass past
+    today's limit stays with it while it is away, so Undo brings it back as it left (FLASH-19)."""
     conn.execute("DELETE FROM kv WHERE key = ? AND value = ?", (WOKEN_KEY, json.dumps(card_id)))
-    _set_brought_back(conn, card_id, False)
 
 
 def _set_brought_back(conn: sqlite3.Connection, card_id: str, brought_back: bool) -> None:
@@ -1143,7 +1147,7 @@ def snooze(conn: sqlite3.Connection, deck: Deck, body: Snooze) -> str | None:
             ).rowcount == 0:
                 raise store.Conflict(f"flashcard {body.card_id} is no longer snoozed until {end}")
             db.kv_set(conn, READS_KEY, reads)
-            _wake_card(conn, body.card_id, False)
+            _wake_card(conn, body.card_id)
             return None
         if at <= datetime.now(UTC):
             raise store.Conflict(f"the snooze ended at {end} before it reached Cockpit")
@@ -1182,7 +1186,7 @@ def settle_read(conn: sqlite3.Connection, card_id: str, read_id: str, until: dat
             return
         if until is None:
             conn.execute("DELETE FROM flashcard_snoozes WHERE card_id = ?", (card_id,))
-            _wake_card(conn, card_id, False)
+            _wake_card(conn, card_id)
             reads[card_id] = entry | {"status": "unread", "reason": reason}
         else:
             conn.execute("UPDATE flashcard_snoozes SET until = ? WHERE card_id = ?", (iso(until), card_id))

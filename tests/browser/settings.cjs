@@ -10,6 +10,7 @@
 // - Copy prompt on the Phone widget row copies a prompt holding the feed's link, which answers the queue as JSON at
 //   the public address; Turn off then shows, and ends the link;
 // - after a refused copy, or a Copy prompt or Turn off whose answer was lost, the row shows whether Cockpit holds a link;
+// - with sharing off, the row offers only Turn off, for a link made before, and is gone with no link;
 // - no page errors and no Content Security Policy errors.
 //
 // Starts serve_preview.py (this checkout's Cockpit on a synthetic database; README.md says what it needs) and drives
@@ -173,6 +174,22 @@ async function main() {
     check("a copy whose answer was lost shows Turn off for the link it made",
       madeUnheard.widget === true && await turnOff.isVisible(), JSON.stringify(madeUnheard));
     await page.unroute("**/api/widget-link");
+    // With sharing off, Cockpit refuses a new link, so the row offers only Turn off, and only for a link made before.
+    await page.route("**/api/settings", async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      const answer = await route.fetch();
+      await route.fulfill({ response: answer, json: { ...(await answer.json()), sharing: false } });
+    });
+    await page.reload();
+    await turnOff.waitFor();
+    check("with sharing off, a link made before shows Turn off and no Copy prompt",
+      !(await page.getByRole("button", { name: "Copy prompt" }).isVisible()), "Copy prompt visible");
+    await user("DELETE", "/api/widget-link");
+    await page.reload();
+    await briefing.waitFor();
+    check("with sharing off and no link, the Phone widget row is gone",
+      await page.getByText("Phone widget").count() === 0, "row shown");
+    await page.unroute("**/api/settings");
     await page.close();
 
     const phone = await open(390, 844);

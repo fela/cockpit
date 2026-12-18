@@ -627,6 +627,21 @@ def test_codex_emergency_turns_pass_speed_on_start_and_resume(world, fake_claude
     assert args.startswith("exec resume --json")
 
 
+def test_each_emergency_model_offers_and_runs_its_own_efforts(world: World, fake_claude: Path, codex_on: None) -> None:
+    models = {model["name"]: model["efforts"] for model in
+              world.client.get("/api/emergency", headers=world.user()).json()["options"]["codex"]["models"]}
+    assert models["gpt-6.3-astra"] == config.session_efforts("codex", "gpt-6.3-astra")
+    assert {"ultra", "persistent"} <= set(models["gpt-6.3-astra"]) and "ultra" not in models["gpt-6-luna"]
+    refused = world.client.post("/api/emergency/send", json={**seen(world), "text": "first", "account": None,
+        "provider": "codex", "model": "gpt-6-luna", "effort": "ultra"}, headers=world.user())
+    assert refused.status_code == 400 and "gpt-6-luna offers no effort ultra" in refused.json()["detail"]
+    sent = world.client.post("/api/emergency/send", json={**seen(world), "text": "first", "account": None,
+        "provider": "codex", "model": "gpt-6.3-astra", "effort": "persistent"}, headers=world.user())
+    assert sent.status_code == 200, sent.text
+    wait_until_answered(world)
+    assert 'model_reasoning_effort="persistent"' in Path(f"{fake_claude}.codex-args").read_text()
+
+
 def test_emergency_rejects_an_unsupported_model_speed(world, fake_claude, codex_on):
     sent = world.client.post("/api/emergency/send", json={**seen(world), "text": "first", "account": None,
         "provider": "codex", "model": "gpt-6-luna", "effort": "high", "speed": "ultrafast"}, headers=world.user())

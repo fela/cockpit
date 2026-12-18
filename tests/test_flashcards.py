@@ -930,7 +930,7 @@ def test_edited_cards_come_after_short_term_cards_and_a_brought_back_card_first(
     # The edited card still mid-session goes among the cards mid-session, by its due time.
     assert [card["id"] for card in shown["cards"]] == ["edited-short", "short", "edited-plain", "plain"]
     assert [card["id"] for card in shown["held"]] == ["waiting"]
-    flashcards._wake_card(conn, "plain", False)
+    flashcards._wake_card(conn, "plain")
     shown = flashcards.board(conn, known, NOW, ZONE, UNLIMITED)
     assert [card["id"] for card in shown["cards"]] == ["plain", "edited-short", "short", "edited-plain"]
     assert [card["id"] for card in shown["held"]] == ["waiting"]
@@ -980,6 +980,33 @@ def test_a_new_card_brought_back_from_its_change_shows_past_the_day_s_limit(fc_w
     post(fc_world, "status", {"card_id": "it-a", "was": "active", "status": "dropped"})
     post(fc_world, "status", {"card_id": "it-a", "was": "dropped", "status": "active"})
     assert [card["id"] for card in board(fc_world)["cards"]] == ["it-d"]
+
+
+def test_undo_brings_a_brought_back_card_back_past_the_day_s_limit(fc_world: World, cards: Path, monkeypatch) -> None:
+    """Undo of a rating, a drop or a snooze returns the card as it left, its pass past the limit too."""
+    monkeypatch.setattr(flashcards, "NEW_PER_DAY", 1)
+    put_item(fc_world, key=SESSION_KEY, title="Flashcards", sessions=["0b7a2c4e-1f3d-4e5a-9b6c-7d8e9f0a1b2c"])
+    write_card(cards, "it-a", deck="italian", created="2026-12-01T10:00:00Z")
+    write_card(cards, "it-b", deck="italian", created="2026-12-02T10:00:00Z")
+    write_card(cards, "it-c", deck="italian", created="2026-12-03T10:00:00Z")
+    post(fc_world, "change", {"card_id": "it-a", "card_version": 1, "comment": "Say when."})
+    post(fc_world, "review", review_body("it-b"))
+    [asking] = board(fc_world)["cards"]
+    post(fc_world, "new-today", {"day": asking["ask_more"]["day"], "more": 0, "enough": True})
+    post(fc_world, "end-hold", {"card_id": "it-a"})
+    shown = [{"id": "it-a"}]
+    rated = review_body("it-a")
+    post(fc_world, "review", rated)
+    assert board(fc_world)["cards"] == []
+    post(fc_world, "undo-review", {"card_id": "it-a", "state_after": rated["state_after"], "looks_good": False})
+    assert [{"id": card["id"]} for card in board(fc_world)["cards"]] == shown
+    post(fc_world, "drop", {"card_id": "it-a", "dropped": True})
+    post(fc_world, "drop", {"card_id": "it-a", "dropped": False})
+    assert [{"id": card["id"]} for card in board(fc_world)["cards"]] == shown
+    until = flashcards.iso(datetime.now(UTC) + timedelta(hours=2))
+    post(fc_world, "snooze", {"card_id": "it-a", "until": until, "ends": None})
+    post(fc_world, "snooze", {"card_id": "it-a", "until": None, "ends": until})
+    assert [{"id": card["id"]} for card in board(fc_world)["cards"]] == shown
 
 
 def test_the_ask_for_more_new_cards_leaves_out_a_brought_back_card(fc_world: World, cards: Path, monkeypatch) -> None:

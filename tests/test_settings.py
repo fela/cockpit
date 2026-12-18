@@ -107,7 +107,8 @@ def test_the_page_opens_from_the_menu_mark_and_stores_only_what_the_user_changed
     assert "frame-ancestors 'self'" in page.headers["content-security-policy"]
     assert 'name="cockpit-settings"' in world.client.get("/").text
     shown = world.client.get("/api/settings", headers=world.user()).json()
-    assert shown == {"schedule": DEFAULTS, "digest": True, "zone": config.setup().timezone.key, "widget": False}
+    assert shown == {"schedule": DEFAULTS, "digest": True, "zone": config.setup().timezone.key, "widget": False,
+                     "sharing": True}
     assert put(world, briefing_hour=9, digest_day=None) == {"briefing_hour": 9, "digest_day": None, "digest_hour": 8}
     conn = db.connect(world.db_path)
     try:

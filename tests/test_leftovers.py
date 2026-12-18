@@ -49,6 +49,22 @@ def test_a_stopped_session_counts_once_every_item_it_belongs_to_is_closed(world:
     assert _finished(world, {SESSION_A, "33333333-3333-4333-8333-333333333333"}) == set()
 
 
+def test_a_session_an_open_step_still_targets_keeps_its_programs(world: World) -> None:
+    """A step can target a session its item does not list, so a finished item's session may still serve an open one."""
+    world.cache.sessions = [make_session(SESSION_A, pid=None)]
+    _hold(world, ITEM, SESSION_A, "done")
+    _hold(world, OTHER, SESSION_B, "building")
+    run_sql(
+        world,
+        "INSERT INTO steps (item_id, need, ask, session_id, created_at, updated_at, updated_by)"
+        " SELECT id, 'review', 'Look at the preview?', ?, created_at, updated_at, 'test' FROM items WHERE key = ?",
+        (SESSION_A, OTHER),
+    )
+    assert _finished(world, {SESSION_A}) == set()
+    run_sql(world, "UPDATE steps SET status = 'done'")
+    assert _finished(world, {SESSION_A}) == {SESSION_A}
+
+
 def test_only_programs_no_running_agent_started_are_left_behind() -> None:
     programs = {
         1: Program(1, 0, "", host=False),  # the user's service manager, which takes detached programs in

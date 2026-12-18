@@ -428,12 +428,13 @@ def view() -> dict[str, Any]:
         "cwd": state.get("cwd"),
         "provider": state["provider"],
         "accounts": [{"name": each.name, "letter": each.letter, "signed_in": _signed_in(each, now)} for each in config.ACCOUNTS if not accounts.retired(each)],
-        # What a turn may run on, per enabled agent: its models, the default first, its efforts and default effort.
+        # What a turn may run on, per enabled agent: its models, the default first, each with its efforts and speeds,
+        # and the agent's default effort.
         "options": {
             provider: {
-                "models": [{"name": name, "label": label, "speeds": config.session_speeds(provider, name)}
+                "models": [{"name": name, "label": label, "efforts": config.session_efforts(provider, name),
+                            "speeds": config.session_speeds(provider, name)}
                            for name, label in config.SESSION_OPTIONS[provider]["models"]],
-                "efforts": config.SESSION_OPTIONS[provider]["efforts"],
                 "effort": config.SESSION_OPTIONS[provider]["effort"],
             }
             for provider in config.setup().providers if provider in EMERGENCY_PROVIDERS
@@ -509,8 +510,8 @@ def send(
     offered = config.SESSION_OPTIONS[provider]
     if model not in [name for name, _ in offered["models"]]:
         raise ValueError(f"{provider} offers no model {model}")
-    if effort not in offered["efforts"]:
-        raise ValueError(f"{provider} offers no effort {effort}")
+    if effort not in config.session_efforts(provider, model):
+        raise ValueError(f"{provider} model {model} offers no effort {effort}")
     if provider == "codex" or speed != "standard":
         config.validate_speed(provider, model, speed)
     if (provider == "claude") != (account_name is not None):

@@ -233,6 +233,15 @@ def test_a_change_to_what_is_installed_or_how_pytest_runs_selects_every_test_fil
     assert chosen == {"tests/test_area.py": [f"{path} changed"], "tests/test_volume.py": [f"{path} changed"]}
 
 
+@pytest.mark.parametrize("path", ["src/cockpit/static/app.js", "tests/browser/offline_state.cjs"])
+def test_a_changed_script_the_browser_checks_run_selects_them(path: str) -> None:
+    checks = "tests/test_browser_checks.py"
+    tests = MAP | {checks: _entry({checks: [MODULE]}, [], [])}
+    files = FILES | {checks, path}
+    chosen, _ = select(tests, [Change(path, "", "x")], files, files, NO_TEXT)
+    assert chosen == {checks: [f"{path} is code the browser checks run"]}
+
+
 def test_a_changed_file_a_test_read_selects_that_test() -> None:
     chosen, _ = select(MAP, [Change("data/sizes.json", "", "")], FILES, FILES, NO_TEXT)
     assert chosen == {"tests/test_volume.py": ["reads data/sizes.json"]}

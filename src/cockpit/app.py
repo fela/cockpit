@@ -4038,7 +4038,7 @@ def create_app(
         setup = config.setup()
         return {
             "schedule": briefing.schedule(conn, setup), "digest": briefing.digest_on(setup), "zone": setup.timezone.key,
-            "widget": widget.is_on(conn),
+            "widget": widget.is_on(conn), "sharing": not local and bool(settings.public_origin),
         }
 
     # The phone widget's feed link (SPEC API-10). Only the user makes it, since the answer holds the link; stopping is
