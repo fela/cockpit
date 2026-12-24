@@ -4,11 +4,12 @@ shares goes on Cockpit, never to Claude artifacts.
 
 Where permission settings let Linear comments run without the auto-mode check, this hook is what keeps
 the rule for them. It also checks GitHub comments, replies and reviews (from `gh pr comment`, `gh pr review`,
-`gh issue comment` and `gh api`) and Slack posts, which still go to the auto-mode check. Of the Artifact tool's calls, it lets through only those
+`gh issue comment` and `gh api`), pull request and issue descriptions (from `gh pr create`, `gh pr edit`,
+`gh issue create`, `gh issue edit` and `gh api`) and Slack posts, which still go to the auto-mode check. Of the Artifact tool's calls, it lets through only those
 that read or show an artifact that already exists (SPEC API-3).
 
 Claude Code runs the hook before each matching call, with the call as JSON on stdin. The hook
-refuses a post whose text lacks "[Claude Code]" in its first non-empty line: it exits 2 with the
+refuses a post whose first non-empty line does not start with "[Claude Code]", markdown aside: it exits 2 with the
 reason on stderr, which Claude Code shows the session. Every other call passes with exit 0, and
 the usual permission rules decide it. A post whose text the hook cannot find is refused, so a
 command shape the hook does not know never lets an unattributed post through.
@@ -48,6 +49,12 @@ ARTIFACT_READS = frozenset({"read", "list", "open"})
 HEREDOC_START = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([\w.-]+)\"|\\?([\w.-]+))")
 # Where `_scan` took out a heredoc's text: the operator's place holds its number between two of these.
 HEREDOC_MARK = "\x00"
+# Where `_scan` took out an unquoted `$(...)` or backtick substitution: bash puts the commands' output in that place of
+# the word, as it does a variable's value (`gh api repos/o/r/issues/$(gh pr view --json number -q .number)/comments`).
+SUBSTITUTION = "$\x04"
+# A substitution inside double quotes, whose text `_scan` keeps; one that holds other parentheses, such as a jq call's,
+# matches once those are taken out.
+QUOTED_SUBSTITUTION = re.compile(r"\$?\([^()]*\)|`[^`]*`")
 # `$(cat <<'EOF' ... EOF)` as a --body value, its heredoc's text taken out.
 CAT_HEREDOC = re.compile(rf"\$\(\s*cat\s*<<{HEREDOC_MARK}(\d+){HEREDOC_MARK}\s*\)")
 # A comment starts at a `#` that starts a word.
@@ -59,13 +66,30 @@ ANSI_C_STRING = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.DOTALL)
 # The escapes of bash's `$'...'` strings that can change a text's first line; others stay as written.
 ANSI_C_ESCAPE = re.compile(r"\\(.)", re.DOTALL)
 ANSI_C_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", "'": "'", '"': '"'}
-# The gh commands that post text under the user's account.
-POSTS = (("pr", "comment"), ("pr", "review"), ("issue", "comment"))
+# The gh commands that post text under the user's account, each with its other short options that take a value, so a
+# value written against one (`-tTitle`) is not read as more options.
+POSTS = {
+    ("pr", "comment"): "", ("pr", "review"): "", ("issue", "comment"): "",
+    ("pr", "create"): "aBHlmprTt", ("pr", "new"): "aBHlmprTt", ("pr", "edit"): "Bmt",
+    ("issue", "create"): "almpTt", ("issue", "new"): "almpTt", ("issue", "edit"): "mt",
+}  # fmt: skip
+# The posts that may leave their text as it is: an edit without a body option changes only other fields (the title,
+# labels). A create without one fills its text from commits, a template or an editor, which the hook cannot read.
+EDITS = {("pr", "edit"), ("issue", "edit")}
 ASSIGNMENT = re.compile(r"\w+=.*", re.DOTALL)
 # The options of these gh commands that take a value: a body option gives the text (or the file that holds it), a
 # repo option the repository.
 BODY_OPTIONS = {"--body": "text", "--body-file": "file"}
 REPO_OPTIONS = {"--repo"}
+# The long options of gh's posts, other than the body's and the repository's, that take the next word as their value,
+# even one that starts with a dash (`--title -bug`).
+LONG_VALUES = {
+    "--title", "--base", "--head", "--milestone", "--template", "--recover",
+    "--label", "--add-label", "--remove-label", "--assignee", "--add-assignee", "--remove-assignee",
+    "--reviewer", "--add-reviewer", "--remove-reviewer", "--project", "--add-project", "--remove-project",
+}
+# gh's edit options that take no value.
+NO_VALUE = {"--remove-milestone", "--remove-parent", "--remove-type"}
 SHORT_BODY = {"b": "text", "F": "file"}
 SHORT_REPO = "R"
 GITHUB_URL = re.compile(r"^https://github\.com/([^/\s]+/[^/\s]+)")
@@ -78,23 +102,34 @@ API_OPTIONS = {
 }  # fmt: skip
 API_SHORT = {"f": "text", "F": "typed", "X": "method", "H": "", "q": "", "t": "", "p": ""}
 # The REST addresses a GitHub post goes to: an issue's, pull request's, commit's or gist's comments, a review comment's
-# replies, and a pull request's reviews.
-API_POSTS = re.compile(r"(?:^|/)(?:comments|replies|reviews)$")
+# replies, a pull request's reviews, and a repository's pull requests and issues (a new one, with its description).
+API_POSTS = re.compile(r"(?:^|/)(?:comments|replies|reviews|pulls|issues)$")
 # The REST addresses that change a post's text: one comment or review (`issues/comments/ID`, `pulls/comments/ID`,
 # `comments/ID`, `gists/GIST/comments/ID`, `pulls/N/reviews/ID`), and the submission of a pending review with its
 # text (`pulls/N/reviews/ID/events`). A DELETE to one removes the post and sends no text.
 API_EDITS = re.compile(r"(?:^|/)(?:comments/[^/]+|reviews/[^/]+(?:/events)?)$")
-# What a GraphQL mutation that posts text names: a `body`, or a mutation that adds or edits a comment or a review (its
-# text may come inside an input object, `addComment(input: $input)`, `updateIssueComment(input: $input)`).
-GRAPHQL_POST = re.compile(r"\bbody\b|\b(?:add|update)\w*(?:Comment|Review)\w*|\bsubmitPullRequestReview\b")
+# One pull request or issue, whose description a call changes only when it sends a body field or --input; others
+# change its title, state or labels.
+API_DESCRIPTIONS = re.compile(r"(?:^|/)(?:pulls|issues)/[^/]+$")
+# What a GraphQL mutation that posts text names: a `body`, a mutation that adds or edits a comment or a review, or
+# creates a pull request or an issue, or an edit of one whose input is a variable (its text may come inside that
+# input object, `addComment(input: $input)`, `updateIssueComment(input: $input)`, `updatePullRequest(input: $input)`).
+# An edit whose input the query writes out changes the description only through a `body` field.
+GRAPHQL_POST = re.compile(
+    r"\bbody\b|\b(?:add|update)\w*(?:Comment|Review)\w*|\bsubmitPullRequestReview\b|\bcreate(?:PullRequest|Issue)\b"
+    r"|\bupdate(?:PullRequest|Issue)[\s,]*\([\s,]*input[\s,]*:[\s,]*\$"
+)
 # A mutation's `body` argument fed by its $body variable, the one text of a mutation the hook reads, and a `body`
 # argument fed by anything else.
 BODY_VARIABLE = re.compile(r"(?<![$\w])body\s*:\s*\$body\b")
 OTHER_BODY = re.compile(r"(?<![$\w])body\s*:(?!\s*\$body\b)")
 # Text that may run a GitHub post, read loosely for a call the hook cannot split into words, once quotes and
-# backslashes are taken out: `gh`, then `comment` or `review` as words, or `api` and then a body field, a mutation or
-# --input; an API read of `/comments` or `reviewThreads` is none.
-GH_POST = re.compile(r"\bgh\b[\s\S]*(?:\b(?:comment|review)\b|\bapi\b[\s\S]*(?:\bbody=(?!=)|\bmutation\b|--input\b))")
+# backslashes are taken out: `gh`, then `comment` or `review` as words, `pr` or `issue` and then `create`, `new` or `edit`, or
+# `api` and then a body field, a mutation or --input; an API read of `/comments` or `reviewThreads` is none.
+GH_POST = re.compile(
+    r"\bgh\b[\s\S]*(?:\b(?:comment|review)\b|\b(?:pr|issue)\b[\s\S]*\b(?:create|new|edit)\b"
+    r"|\bapi\b[\s\S]*(?:\bbody=(?!=)|\bmutation\b|--input\b))"
+)
 # Outside quotes, bash expands a word that holds these (pathname and brace expansion); `_scan` puts GLOB_MARK before
 # each, so a word that holds one is no text or path the hook reads as written.
 GLOBS = "*?[{"
@@ -149,7 +184,7 @@ def refusal(call: dict[str, Any]) -> str | None:
 class Shell:
     """A shell call as bash reads its words: `text` without its heredocs' text, comments and line continuations, each
     heredoc's operator holding its number in `heredocs`; each heredoc's text, with whether bash expands it; and the
-    text of each command substitution inside double quotes or backticks, whose commands are no words of `text`."""
+    text of each `$(...)` or backtick substitution, whose commands are no words of `text`."""
 
     __slots__ = ("text", "heredocs", "substitutions")
 
@@ -161,12 +196,13 @@ class Shell:
 
 class Post:
     """A GitHub post's command as gh reads its arguments: the options that give its text, each as its kind ("text",
-    "file", or for gh api's --input the file of a JSON request, "json" or "graphql") and value, the repositories it
+    "file", or for gh api's --input the file of a JSON request, "json", "graphql", or "description" for an edit of a
+    pull request or issue) and value, the repositories it
     names, its stdin's sources, each as its kind ("heredoc", "file", "text" or "other") and value, a GraphQL call's
     queries, each as its kind (the query as "text", the "file" that holds it, or the "graphql" request file of
-    --input) and value, and whether it is a `gh api` call."""
+    --input) and value, whether it is a `gh api` call, and its arguments before any `--` that are no option or option's value."""
 
-    __slots__ = ("bodies", "repos", "stdin", "queries", "api")
+    __slots__ = ("bodies", "repos", "stdin", "queries", "api", "arguments")
 
     def __init__(
         self,
@@ -175,12 +211,14 @@ class Post:
         stdin: list[tuple[str, str]],
         queries: list[tuple[str, str]],
         api: bool,
+        arguments: list[str],
     ) -> None:
         self.bodies = bodies
         self.repos = repos
         self.stdin = stdin
         self.queries = queries
         self.api = api
+        self.arguments = arguments
 
 
 class Earlier:
@@ -231,7 +269,8 @@ def _check(text: str | None, what: str) -> str | None:
             " writes runs before the post in its call; write it in an earlier call otherwise."
         )
     first = next((line.strip() for line in text.splitlines() if line.strip()), "")
-    if MARK in first:
+    # Markdown may wrap the mark (`**[Claude Code]**`, `> [Claude Code]`); other text before it hides it.
+    if re.match(r"[\s*_>#]*" + re.escape(MARK), first):
         return None
     return (
         f"{what} goes out under {_user_name()}'s account, so its first line must say Claude Code wrote it "
@@ -442,11 +481,23 @@ def _gh_post(program: list[str]) -> tuple[list[str], Post, list[str]] | None:
                 names.append(word)
                 unknown = False
         words = moved + rest + redirected
-        if tuple(names) in POSTS:
-            return wrapper, _post(words), words
+        command = (names[0], names[1]) if len(names) == 2 else None
+        if command in POSTS:
+            post = _post(words, POSTS[command])
+            # An edit without a body leaves the description, unless a command's output beside the pull request or
+            # issue may hold one (`gh pr edit 10 $(cat options.txt)`).
+            if command in EDITS and not post.bodies and not _spliced(post):
+                continue
+            return wrapper, post, words
         if names == ["api"] and (post := _api_post(words)) is not None:
             return wrapper, post, words
     return None
+
+
+def _spliced(post: Post) -> bool:
+    """An unquoted substitution stands among the post's arguments after the first, the pull request or issue it
+    names, so gh may read the command's output as options."""
+    return any(SUBSTITUTION in word for word in post.arguments[1:])
 
 
 def _api_post(words: list[str]) -> Post | None:
@@ -511,7 +562,11 @@ def _api_post(words: list[str]) -> Post | None:
     ]
     stdin = _stdin(redirections)
     # The address's path, without its query string or `#` part, neither of which GitHub's routing reads.
-    endpoint = re.split("[?#]", (address or "").replace(GLOB_MARK, ""))[0].rstrip("/")
+    # A quoted substitution stands for one part of it, whatever slashes its command has.
+    address = (address or "").replace(GLOB_MARK, "")
+    while (shorter := QUOTED_SUBSTITUTION.sub("$", address)) != address:
+        address = shorter
+    endpoint = re.split("[?#]", address)[0].rstrip("/")
     if endpoint.split("/")[-1] == "graphql":
         requests = [("graphql", path) for path in inputs]
         queries = [
@@ -521,13 +576,16 @@ def _api_post(words: list[str]) -> Post | None:
         ]
         if all(kind == "text" and not _posts_text(query) for kind, query in queries + requests):
             return None
-        return Post(bodies=bodies + requests, repos=[], stdin=stdin, queries=queries + requests, api=True)
+        return Post(bodies=bodies + requests, repos=[], stdin=stdin, queries=queries + requests, api=True, arguments=[])
     # gh sends a GET unless told otherwise, or a POST when the call gives fields or --input.
     method = methods[-1] if methods else ("POST" if fields or inputs else "GET")
     if (method not in ("GET", "HEAD") and API_POSTS.search(endpoint)) or (
         method not in ("GET", "HEAD", "DELETE") and API_EDITS.search(endpoint)
-    ):
-        return Post(bodies=bodies + [("json", path) for path in inputs], repos=[], stdin=stdin, queries=[], api=True)
+    ) or (method not in ("GET", "HEAD", "DELETE") and API_DESCRIPTIONS.search(endpoint) and (bodies or inputs)):
+        kind = "json" if API_POSTS.search(endpoint) or API_EDITS.search(endpoint) else "description"
+        return Post(
+            bodies=bodies + [(kind, path) for path in inputs], repos=[], stdin=stdin, queries=[], api=True, arguments=[]
+        )
     return None
 
 
@@ -647,16 +705,17 @@ def _scan(command: str) -> Shell | None:
     quotes keep their text as written; a backslash at a line's end joins the lines outside them; a comment runs to
     its line's end, which still ends its command; a heredoc's text starts at the next line end outside quotes, inside
     a `$(...)` too, and is no word; digits against a redirection's operator get DESCRIPTOR_MARK; a `$'...'` string is
-    its text, quoted; a `$(...)` inside double quotes and a
-    backtick substitution keep their text as one word, the commands in it kept apart in `substitutions`; and outside
-    quotes, GLOB_MARK goes before each of GLOBS."""
+    its text, quoted; a `$(...)` or backtick substitution inside double quotes keeps its text as one word, and one
+    outside them becomes SUBSTITUTION, the commands in each kept apart in `substitutions`; and outside quotes,
+    GLOB_MARK goes before each of GLOBS."""
     out: list[str] = []
     heredocs: list[tuple[str, bool]] = []
     substitutions: list[str] = []
     pending: list[tuple[str, bool, bool]] = []
     # "" the shell, '"' double quotes, "(" a substitution or group, where quotes start anew; each with where a
-    # substitution inside double quotes starts, else -1.
-    stack: list[tuple[str, int]] = [("", -1)]
+    # substitution inside double quotes starts, else -1,
+    # and, for an unquoted `$(...)`, where its `$` stands in `out`, else -1.
+    stack: list[tuple[str, int, int]] = [("", -1, -1)]
     index, end = 0, len(command)
     while index < end:
         char = command[index]
@@ -672,12 +731,12 @@ def _scan(command: str) -> Shell | None:
             if close >= end:
                 return None
             substitutions.append(re.sub(r"\\([`$\\])", r"\1", command[index + 1 : close]))
-            out.append(command[index : close + 1])
+            out.append(command[index : close + 1] if stack[-1][0] == '"' else SUBSTITUTION)
             index = close + 1
             continue
         if stack[-1][0] == '"':
             if command.startswith("$(", index):
-                stack.append(("(", index + 2))
+                stack.append(("(", index + 2, -1))
                 out.append("$(")
                 index += 2
                 continue
@@ -700,7 +759,7 @@ def _scan(command: str) -> Shell | None:
             out.append(shlex.quote(ANSI_C_ESCAPE.sub(lambda escape: ANSI_C_ESCAPES[escape[1]], string[1])))
             index = string.end()
         elif char == '"':
-            stack.append(('"', -1))
+            stack.append(('"', -1, -1))
             out.append(char)
             index += 1
         # An escaped space or operator (`cd PR\\ #10`) is part of its word, so no comment starts after it.
@@ -733,7 +792,7 @@ def _scan(command: str) -> Shell | None:
                     if stripped == delimiter:
                         index = end if close < 0 else close + 1
                         break
-                    if stripped.startswith(delimiter + ")") and any(kind == "(" and at >= 0 for kind, at in stack):
+                    if stripped.startswith(delimiter + ")") and any(kind == "(" and at >= 0 for kind, at, _ in stack):
                         # Inside `$(...)` or `<(...)`, `EOF)` ends the heredoc, and the `)` the substitution.
                         index += len(line) - len(stripped) + len(delimiter)
                         break
@@ -747,11 +806,20 @@ def _scan(command: str) -> Shell | None:
         else:
             if char == "(":
                 # `$(...)`, `<(...)` and `>(...)` outside quotes run commands too.
-                stack.append(("(", index + 1 if "".join(out[-1:]).endswith(("$", "<", ">")) else -1))
+                stack.append((
+                    "(",
+                    index + 1 if "".join(out[-1:]).endswith(("$", "<", ">")) else -1,
+                    len(out) - 1 if out[-1:] == ["$"] else -1,
+                ))
             elif char == ")" and stack[-1][0] == "(":
                 if stack[-1][1] >= 0:
                     substitutions.append(command[stack[-1][1] : index])
-                stack.pop()
+                dollar = stack.pop()[2]
+                if dollar >= 0:
+                    del out[dollar:]
+                    out.append(SUBSTITUTION)
+                    index += 1
+                    continue
             out.append(GLOB_MARK + char if char in GLOBS else char)
             index += 1
     if pending or stack[-1][0] == '"':
@@ -807,6 +875,11 @@ def _post_refusal(post: Post, shell: Shell, earlier: Earlier) -> str | None:
         re.sub(r"^(?:https?://)?github\.com/", "", repo.casefold()).removesuffix("/").removesuffix(".git")
         for repo in post.repos
     ))
+    if _spliced(post):
+        return (
+            "This GitHub post takes words from a command's output (`$(...)` or backticks), which may be options that"
+            " give it other text. Write its options in the call, and any text as --body or --body-file."
+        )
     if len(post.bodies) > 1 and post.api:
         return f"This GitHub post gives its text {len(post.bodies)} times, in body fields or --input. Give it once."
     if len(post.bodies) > 1:
@@ -815,6 +888,11 @@ def _post_refusal(post: Post, shell: Shell, earlier: Earlier) -> str | None:
         return f"This GitHub post redirects its stdin {len(post.stdin)} times, and gh reads only the last. Give it once."
     if len(repos) > 1:
         return f"This GitHub post names its repository {len(repos)} times ({', '.join(repos)}). Name it once."
+    # --input to a pull request or issue changes its description only when the JSON has a body.
+    if post.bodies and post.bodies[0][0] == "description":
+        request = _request(post, post.bodies[0][1], shell, earlier)
+        if isinstance(request, dict) and "body" not in request:
+            return None
     # A GraphQL call posts nothing when the hook reads each of its queries and none posts text; one that posts gives
     # the hook its text only as the $body variable its `body` arguments take.
     queries = [_query(source, post, shell, earlier) for source in post.queries]
@@ -861,19 +939,26 @@ def _stdin(redirections: list[tuple[str, str, str]]) -> list[tuple[str, str]]:
     ]
 
 
-def _post(words: list[str]) -> Post:
-    """The post as gh reads its arguments, from its words after `gh pr comment`."""
+def _post(words: list[str], short_values: str) -> Post:
+    """The post as gh reads its arguments, from its words after `gh pr comment`; `short_values` are its short options
+    other than the body's and the repository's that take a value."""
     words, redirections = _redirections(words)
-    post = Post(bodies=[], repos=[], stdin=_stdin(redirections), queries=[], api=False)
+    post = Post(bodies=[], repos=[], stdin=_stdin(redirections), queries=[], api=False, arguments=[])
     options = True
+    # The word after a long option the hook does not know may be its value (`gh issue edit 40 --parent 12`).
+    unknown = False
     index = 0
     while index < len(words):
         word = words[index]
         index += 1
         value = words[index] if index < len(words) else ""
-        if word == "--":
+        if word == "--" and options:
             options = False
             continue
+        # After `--` gh reads no options, so a command's output there gives none.
+        if options and not unknown and not word.startswith("-"):
+            post.arguments.append(word)
+        unknown = False
         if not options:
             if match := GITHUB_URL.match(word):
                 post.repos.append(match.group(1))
@@ -886,9 +971,14 @@ def _post(words: list[str]) -> Post:
                 post.bodies.append((BODY_OPTIONS[name], value))
             else:
                 post.repos.append(value)
+        elif name in LONG_VALUES:
+            index += not equals
         elif word.startswith("-") and not word.startswith("--"):
             # Short options run together (`-cbTEXT`): the first that takes a value takes the rest, or the next word.
             for position, char in enumerate(word[1:], start=2):
+                if char in short_values:
+                    index += not word[position:]
+                    break
                 if char in SHORT_BODY.keys() | {SHORT_REPO}:
                     # gh drops an `=` between a short option and its value (`-F=body.md`).
                     value = word[position:].removeprefix("=") or value
@@ -900,6 +990,8 @@ def _post(words: list[str]) -> Post:
                     break
         elif match := GITHUB_URL.match(word):
             post.repos.append(match.group(1))
+        else:
+            unknown = word.startswith("--") and not equals and word not in NO_VALUE
     return post
 
 
@@ -915,20 +1007,26 @@ def _body(post: Post, shell: Shell, earlier: Earlier) -> tuple[str, bool] | None
         if cat := CAT_HEREDOC.fullmatch(value):
             return _heredoc(f"{HEREDOC_MARK}{cat[1]}{HEREDOC_MARK}", shell)
         return value, True
-    text = _stdin_text(post, shell, earlier) if value == "-" else _file(value, earlier)
-    if kind == "file" or text is None:
-        return text
-    # bash may change the `$`s, backticks and backslashes of a text it expands, and with them the JSON's text.
-    if text[1] and set("$`\\") & set(text[0]):
-        return None
-    try:
-        request = json.loads(text[0])
-    except ValueError:
-        return None
+    if kind == "file":
+        return _stdin_text(post, shell, earlier) if value == "-" else _file(value, earlier)
+    request = _request(post, value, shell, earlier)
     if kind == "graphql" and isinstance(request, dict):
         request = request.get("variables")
     body = request.get("body") if isinstance(request, dict) else None
     return (body, False) if isinstance(body, str) else None
+
+
+def _request(post: Post, value: str, shell: Shell, earlier: Earlier) -> object:
+    """The JSON request gh api's --input sends from `value`, a file or `-` for stdin; None for one the hook cannot
+    read."""
+    text = _stdin_text(post, shell, earlier) if value == "-" else _file(value, earlier)
+    # bash may change the `$`s, backticks and backslashes of a text it expands, and with them the JSON's text.
+    if text is None or (text[1] and set("$`\\") & set(text[0])):
+        return None
+    try:
+        return json.loads(text[0])
+    except ValueError:
+        return None
 
 
 def _stdin_text(post: Post, shell: Shell, earlier: Earlier) -> tuple[str, bool] | None:

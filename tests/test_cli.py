@@ -428,6 +428,7 @@ def test_feedback_mark_read_by_ids_leaves_the_rest_unread(world: World, monkeypa
     assert cli.main(["feedback", "--mark-read", "spec-example"]) == 1
 
 
+@pytest.mark.usefixtures("spec_repos")
 def test_spec_get_edit_and_put_go_through_the_server(world: World, tmp_path: Path, monkeypatch) -> None:
     route_cli_to(world, monkeypatch)
     out = tmp_path / "spec.md"
@@ -441,6 +442,7 @@ def test_spec_get_edit_and_put_go_through_the_server(world: World, tmp_path: Pat
     assert cli.main(["spec", "put", "--as", "spec-example", "--version", version, str(out)]) == 1
 
 
+@pytest.mark.usefixtures("spec_repos")
 def test_spec_edit_says_pushed_only_when_it_pushed(world: World, tmp_path: Path, monkeypatch, capsys) -> None:
     route_cli_to(world, monkeypatch)
     row = next(line for line in (world.spec_repo / "docs" / "SPEC.md").read_text().splitlines() if line.startswith("| ONE-1"))
@@ -938,14 +940,14 @@ def test_the_model_switch_hook_allows_only_the_switch_cockpit_makes(world: World
     allowed = {"hookSpecificOutput": {"hookEventName": "PreModelSwitch", "permissionDecision": "allow"}}
     monkeypatch.setattr(cli.time, "time", lambda: 1000)
     for session_id, model, expiry, printed in (
-        (SESSION_A, "claude-sonnet-5-5", ["--expires-at", "1001"], allowed),
-        (SESSION_B, "claude-sonnet-5-5", ["--expires-at", "1001"], None),
+        (SESSION_A, "claude-sonnet-5-6", ["--expires-at", "1001"], allowed),
+        (SESSION_B, "claude-sonnet-5-6", ["--expires-at", "1001"], None),
         (SESSION_A, "claude-haiku-5-5", ["--expires-at", "1001"], None),
-        (SESSION_A, "claude-sonnet-5-5", ["--expires-at", "1000"], None),
-        (SESSION_A, "claude-sonnet-5-5", [], None),
+        (SESSION_A, "claude-sonnet-5-6", ["--expires-at", "1000"], None),
+        (SESSION_A, "claude-sonnet-5-6", [], None),
     ):
         payload = {"session_id": session_id, "hook_event_name": "PreModelSwitch", "requested_model": model}
         monkeypatch.setattr(cli.sys, "stdin", io.StringIO(json.dumps(payload)))
-        assert cli.main(["allow-model-switch", SESSION_A, "claude-sonnet-5-5", *expiry]) == 0
+        assert cli.main(["allow-model-switch", SESSION_A, "claude-sonnet-5-6", *expiry]) == 0
         out = capsys.readouterr().out
         assert (json.loads(out) if out else None) == printed, (session_id, model)

@@ -123,7 +123,7 @@ async function desktop(browser) {
   if (fig) {
     await fig.getByLabel("Three columns").check();
     await d.wait(800);
-    await d.view.getByRole("button", { name: "Ship the one I picked" }).click();
+    await d.view.getByRole("button", { name: "Ship the one I picked", exact: true }).click();
     await d.wait(1500);
     pass("pick and ship", (await d.st()) !== start);
   }
@@ -336,7 +336,7 @@ async function phone(browser) {
     await d.wait(800);
     await d.view.getByRole("button", { name: "Close the page" }).tap();
     await d.wait(800);
-    const ship = d.view.getByRole("button", { name: "Ship the one I picked" });
+    const ship = d.view.getByRole("button", { name: "Ship the one I picked", exact: true });
     await ship.scrollIntoViewIfNeeded();
     await ship.tap();
     await d.wait(1500);

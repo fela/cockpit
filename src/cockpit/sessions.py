@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Container, Iterable, Iterator
 from concurrent.futures import Future
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
@@ -238,9 +238,9 @@ def _assistant_text(entry: Any) -> tuple[str, str]:
     return _text(entry["message"].get("id")), text
 
 
-def _transcript_files() -> list[Path]:
-    """Every PROJECTS_DIR/*/*.jsonl, as its glob finds them faster; both the session cache and each page build
-    search them."""
+def _transcript_files(session_ids: Container[str] | None) -> list[Path]:
+    """Every PROJECTS_DIR/*/*.jsonl, or only these sessions': the same files as their glob, found with one scandir per
+    folder, which takes less time; both the session cache and each page build search them."""
     files = []
     try:
         projects = list(os.scandir(PROJECTS_DIR))
@@ -251,7 +251,10 @@ def _transcript_files() -> list[Path]:
             if not project.is_dir():
                 continue
             with os.scandir(project.path) as entries:
-                files.extend(Path(entry.path) for entry in entries if entry.name.endswith(".jsonl"))
+                files.extend(
+                    Path(entry.path) for entry in entries if entry.name.endswith(".jsonl")
+                    and (session_ids is None or entry.name.removesuffix(".jsonl") in session_ids)
+                )
         except (FileNotFoundError, NotADirectoryError):
             continue  # Claude can remove or replace a project folder during the search.
         except PermissionError:
@@ -273,7 +276,7 @@ def _listing(max_age: float) -> dict[str, list[Path]]:
         folder, listed_at, found = _transcripts
         if folder != PROJECTS_DIR or time.monotonic() - listed_at >= max_age:
             listed_at, found = time.monotonic(), {}
-            for path in _transcript_files():
+            for path in _transcript_files(None):
                 found.setdefault(path.stem, []).append(path)
             _transcripts = (PROJECTS_DIR, listed_at, found)
         return found
@@ -1005,9 +1008,7 @@ def transcript_usages(session_ids: list[str]) -> dict[str, Usage]:
     """Read a listing's usage with one transcript search, including sessions without a transcript."""
     found: dict[str, list[tuple[Path, os.stat_result]]] = {session_id: [] for session_id in session_ids}
     if found:
-        for path in _transcript_files():
-            if path.stem not in found:
-                continue
+        for path in _transcript_files(found):
             try:
                 found[path.stem].append((path, path.stat()))
             except FileNotFoundError:

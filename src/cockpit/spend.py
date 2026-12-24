@@ -73,6 +73,8 @@ WRONG_MODEL_HOURS = 24
 # $ per million tokens, by a part of the model's name, tried in this order: (input, output, cache read). The part
 # also names the model on the Usage page.
 PRICES = {
+    "opus-5-6": (4.0, 20.0, 0.20),
+    "sonnet-5-6": (2.0, 10.0, 0.10),
     "opus-5-5": (4.0, 20.0, 0.20),
     "sonnet-5-5": (2.0, 10.0, 0.10),
     "haiku-5-5": (0.10, 0.50, 0.01),

@@ -60,7 +60,7 @@ def stand_in(monkeypatch, tmp_path: Path):
     use_hub(monkeypatch, config.HubSetup(url=found.url, key_file=key_file, sign_in={"codex": ("true",)}, restarts={},
                                          tunnel_state=None))
     yield found
-    found.server.shutdown()
+    found.close()
 
 
 def test_with_a_hub_table_the_part_loads_from_the_public_code(stand_in: FakeHub, world: World, tmp_path: Path) -> None:

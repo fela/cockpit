@@ -431,7 +431,7 @@ def one_event_loop(monkeypatch) -> Generator[None]:
 @pytest.fixture(scope="session")
 def spec_template(tmp_path_factory) -> Path:
     """The spec's checkout on the deploy branch and the bare remote that spec edits push to (SPEC CODE-7), made once
-    per test run; each `world` copies both, so a test pays for no git commands."""
+    per test run; `spec_repos` copies both for a test that needs them, so no test pays for git commands."""
     folder = tmp_path_factory.mktemp("spec-template")
     make_spec_template(folder)
     return folder
@@ -523,16 +523,30 @@ def build_every_route(app: FastAPI) -> set[str]:
 
 
 @pytest.fixture
-def world(tmp_path: Path, migrated_db: Path, spec_template: Path, app_parts) -> World:
-    checkouts = tmp_path / "checkouts"
-    checkout = checkouts / "app"
-    (checkout / ".git").mkdir(parents=True)
-    google = auth.GoogleClient(client_id="client-id", client_secret="s" * 24)
+def spec_repos(tmp_path: Path, spec_template: Path) -> None:
+    """A private checkout and remote for tests that read or edit the spec."""
     spec_repo = tmp_path / "spec-repo"
     shutil.copytree(spec_template / "spec-repo", spec_repo, symlinks=True)
     shutil.copytree(spec_template / "spec-remote.git", tmp_path / "spec-remote.git", symlinks=True)
     git_config = spec_repo / ".git" / "config"
     git_config.write_text(git_config.read_text().replace(str(spec_template), str(tmp_path)))
+
+
+@pytest.fixture
+def app_db(tmp_path: Path, migrated_db: Path) -> Path:
+    path = tmp_path / "cockpit.db"
+    shutil.copyfile(migrated_db, path)
+    path.chmod(0o600)
+    return path
+
+
+@pytest.fixture
+def world(tmp_path: Path, app_db: Path, app_parts) -> World:
+    checkouts = tmp_path / "checkouts"
+    checkout = checkouts / "app"
+    (checkout / ".git").mkdir(parents=True)
+    google = auth.GoogleClient(client_id="client-id", client_secret="s" * 24)
+    spec_repo = tmp_path / "spec-repo"
     claude_settings = tmp_path / "claude" / "settings.json"
     claude_settings.parent.mkdir()
     claude_settings.write_text(CLAUDE_SETTINGS_TEXT)
@@ -541,10 +555,8 @@ def world(tmp_path: Path, migrated_db: Path, spec_template: Path, app_parts) -> 
     claude_state.write_text(json.dumps({"projects": {}}))
     claude_state.chmod(0o600)
     exchange_result: dict[str, Any] = {}
-    shutil.copyfile(migrated_db, tmp_path / "cockpit.db")
-    (tmp_path / "cockpit.db").chmod(0o600)
     settings = Settings(
-        db_path=tmp_path / "cockpit.db",
+        db_path=app_db,
         token=TOKEN,
         cookie_key=COOKIE_KEY,
         google=google,

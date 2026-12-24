@@ -14,6 +14,7 @@ import threading
 import time
 from contextlib import closing
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -47,12 +48,8 @@ def wait_until(check, timeout: float = 10) -> None:
 
 
 @pytest.fixture
-def db_path(tmp_path: Path) -> Path:
-    path = tmp_path / "cockpit.db"
-    conn = db.connect(path)
-    db.migrate(conn)
-    conn.close()
-    return path
+def db_path(app_db: Path) -> Path:
+    return app_db
 
 
 @pytest.fixture
@@ -1479,7 +1476,7 @@ def test_each_antigravity_process_gets_its_own_temporary_folder(gemini: AcpAgent
     second.mkdir()
     for folder in (first, second):
         sid = start(gemini, folder, "Say hello", "default")
-        wait_until(lambda: idle(gemini, sid))
+        wait_until(partial(idle, gemini, sid))
     temps = [Path(each["tmpdir"]) for each in received(tmp_path) if "args" in each]
     assert len(set(temps)) == 2 and all(each.parent == tmp_path / "agy-tmp" and each.is_dir() for each in temps)
     gemini._connections[("agy acp", str(first))].close()

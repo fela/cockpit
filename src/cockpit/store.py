@@ -154,6 +154,7 @@ STEP_DEFAULTS: dict[str, Any] = {
     "closes": None,
     "core_links": [],
     "early": False,
+    "needs_mic": False,
     "expires_at": None,
     "signin": None,
 }
@@ -1286,7 +1287,7 @@ def add_item(
             )
             conn.execute("UPDATE items SET summary = ? WHERE id = ?", (summary + attached, item_id))
         patterns.record(conn, "item.added", "user", item_id, None, None, {})
-        item: dict[str, Any] = _on_board(get_item(conn, item_id), {}, set(), set(), set(), set(), set(), {}, untriaged_ids(conn), {}) | {"step_sessions": [], "related_sessions": [], "stalled_since": None, "ended": None}
+        item: dict[str, Any] = _on_board(get_item(conn, item_id), {}, set(), set(), set(), set(), set(), {}, untriaged_ids(conn), {}) | {"step_sessions": [], "related_sessions": [], "stalled_since": None, "ended": None, "off_all_work": False}
         item |= work_group(item, {}, {}, False, "", None, datetime.now(UTC), None, True)
         item["activity"] = "Agent starting"
         refs = mention_refs(conn)
@@ -1758,12 +1759,14 @@ def find_closed(conn: sqlite3.Connection, query: str, now: datetime) -> list[dic
 def all_pages(conn: sqlite3.Connection, now: datetime) -> list[dict[str, Any]]:
     """Every shared page with its item's title, stage and state, last changed first, for the Pages tab (SPEC API-4).
     `item_on_board` says whether All work shows the item, so the tab links to it only then; `item_has_session` whether
-    comments can go to the item's session. Metadata only, never the HTML."""
+    comments can go to the item's session; `answered_at` when a visitor last saved answers, or None. Metadata only,
+    never the HTML."""
     # Each table row holds its HTML before these columns, so reading them from the table walks every page's HTML.
     pages = db.rows(conn.execute(
         "SELECT p.id, p.title, p.size, p.created_at, p.updated_at, p.revision, p.added_by, p.public_token, p.access, p.item_id,"
         " i.title AS item_title, i.project AS item_project, i.stage AS item_stage, i.archived AS item_archived, i.sessions != '[]' AS item_has_session,"
-        " i.updated_at AS item_updated_at, i.done_at AS item_done_at, i.pinned_at AS item_pinned_at"
+        " i.updated_at AS item_updated_at, i.done_at AS item_done_at, i.pinned_at AS item_pinned_at,"
+        " (SELECT MAX(saved_at) FROM page_answers a WHERE a.page_id = p.id) AS answered_at"
         " FROM item_pages p INDEXED BY item_pages_metadata JOIN items i ON i.id = p.item_id ORDER BY p.updated_at DESC, p.id DESC"
     ).fetchall())
     people = _page_people(conn, [page["id"] for page in pages])
@@ -2853,6 +2856,8 @@ def upsert_step(conn: sqlite3.Connection, fields: dict[str, Any], actor: str) ->
         history.record_version(conn, step_id, actor, now)  # ty: ignore[invalid-argument-type]
         patterns.record_step(conn, event, actor, get_step(conn, step_id))  # ty: ignore[invalid-argument-type]
         now_moment = datetime.now(UTC)
+        if event == "created" or "needs_mic" in changed:
+            _hold_for_mic(conn, step_id, now_moment)  # ty: ignore[invalid-argument-type]
         fill_queue(conn, now_moment)
         _swap_places(conn, now_moment)
         if timed:
@@ -3028,6 +3033,7 @@ def sweep_board(conn: sqlite3.Connection, now: datetime) -> dict[str, Any]:
         return {
             "id": step["id"], "item_id": step["item_id"], "key": item["key"], "title": item["title"],
             "need": step["need"], "score": step["score"], "ask": step["ask"], "early": bool(step["early"]),
+            "needs_mic": bool(step["needs_mic"]), "snooze_reason": step["snooze_reason"],
             "expires_at": step["expires_at"], "snoozed_until": step["snoozed_until"], "user_on_it": step["id"] == on_it,
         }
 
@@ -3735,6 +3741,20 @@ def _unarchived_items(conn: sqlite3.Connection) -> dict[int, dict[str, Any]]:
     return {item["id"]: item for item in db.rows(conn.execute("SELECT * FROM items WHERE archived = 0").fetchall())}
 
 
+def _page_items(
+    conn: sqlite3.Connection, hidden: set[int], opened: set[int], now: datetime
+) -> dict[int, dict[str, Any]]:
+    """The unarchived items a page build reads: those on All work (`on_all_work`), those with an open step, those a
+    part hides (whose sessions stay off the page with them) and those opened by their id."""
+    kept = sorted(hidden | opened)
+    return {item["id"]: item for item in db.rows(conn.execute(
+        "SELECT * FROM items WHERE archived = 0 AND (stage IS NOT 'done'"
+        " OR COALESCE(NULLIF(done_at, ''), updated_at) >= ? OR COALESCE(pinned_at, '') != ''"
+        f" OR id IN (SELECT s.item_id FROM steps s WHERE {OPEN}) OR id IN ({', '.join('?' * len(kept))}))",
+        (_iso(now - timedelta(days=DONE_RECENT_DAYS)), *kept),
+    ).fetchall())}
+
+
 def _ordinary_first(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Ready-next steps in the order they take free places: an early look only after every other step (SPEC NEXT-42),
     so it shows while the user has room that no other step wants."""
@@ -4025,6 +4045,90 @@ def _snoozed(step: dict[str, Any], now: datetime) -> bool:
     return until is not None and until > now
 
 
+NO_MIC_KEY = "no_mic"
+NO_MIC = "no mic"
+
+
+def no_mic(conn: sqlite3.Connection, now: datetime) -> dict[str, Any] | None:
+    """The No mic hold that runs now (SPEC VIEW-38), or None: `until`, `since`, and `before`, the user's own snoozes
+    it replaced, by step id."""
+    hold = db.kv_get(conn, NO_MIC_KEY)
+    return hold if hold is not None and datetime.fromisoformat(hold["until"]) > now else None
+
+
+def _sleep_for_mic(conn: sqlite3.Connection, step_id: int, until: str, actor: str, now: datetime) -> None:
+    conn.execute(
+        "UPDATE steps SET snoozed_until = ?, snooze_reason = ?, held_at = NULL WHERE id = ?", (until, NO_MIC, step_id)
+    )
+    _stop_timer(conn, step_id, "snooze", _iso(now))
+    patterns.record_step(conn, "no_mic", actor, get_step(conn, step_id))
+
+
+def _hold_for_mic(conn: sqlite3.Connection, step_id: int, now: datetime) -> None:
+    """A step that just came to the user, or just got its mark, sleeps with the others while a No mic hold runs. As in
+    `set_no_mic`, the user's own longer snooze stays, and a shorter one comes back when the hold ends first."""
+    hold = no_mic(conn, now)
+    step = get_step(conn, step_id)
+    if hold is None or not step["needs_mic"] or step["handoff_message_id"] is not None:
+        return
+    before = {held_id: own for held_id, own in hold["before"].items() if held_id != str(step_id)}
+    if _snoozed(step, now):
+        own = step["snoozed_until"]
+        if step["snooze_reason"] == NO_MIC or datetime.fromisoformat(own) >= datetime.fromisoformat(hold["until"]):
+            return
+        before[str(step_id)] = own
+    db.kv_set(conn, NO_MIC_KEY, hold | {"before": before})
+    _sleep_for_mic(conn, step_id, hold["until"], "cockpit", now)
+
+
+def set_no_mic(
+    conn: sqlite3.Connection, until: str | None, step_id: int | None, needs_mic: bool, now: datetime
+) -> None:
+    """The user has no microphone until `until` (SPEC VIEW-38): every open step that needs one sleeps until then, and
+    so do those that come meanwhile (_hold_for_mic). None ends the hold and wakes them. `step_id` is a step whose
+    mark changes to `needs_mic` first: the user pressed No mic on an unmarked step, or Undo takes that back. A step the
+    user snoozed for longer keeps that snooze, and one snoozed for less has it back when the hold ends first."""
+    if until is not None and datetime.fromisoformat(until) <= now:
+        raise Invalid("No mic lasts until a time still to come")
+    with db.transaction(conn):
+        if step_id is not None:
+            step = get_step(conn, step_id)
+            if needs_mic and (step["status"] != "open" or step["handoff_message_id"] is not None):
+                raise Conflict(f"step {step_id} is no longer waiting for the user")
+            conn.execute("UPDATE steps SET needs_mic = ? WHERE id = ?", (needs_mic, step_id))
+        hold = no_mic(conn, now)
+        ranked = _ranked_open(conn, _items_with_open_steps(conn), now)
+        took_place = False
+        woken: list[int] = []
+        before: dict[str, str] = {}
+        for step in ranked["queue"] + ranked["ready_next"] + ranked["snoozed"]:
+            held = hold is not None and step["snooze_reason"] == NO_MIC and _snoozed(step, now)
+            target = until if step["needs_mic"] else None
+            if not held and target is None:
+                continue
+            own = hold["before"].get(str(step["id"])) if hold and held else step["snoozed_until"]
+            if own is not None and datetime.fromisoformat(own) <= now:
+                own = None
+            if target is not None and (own is None or datetime.fromisoformat(own) < datetime.fromisoformat(target)):
+                if own is not None:
+                    before[str(step["id"])] = own
+                took_place = took_place or _in_queue(step, now)
+                _sleep_for_mic(conn, step["id"], target, "user", now)
+            elif held:
+                conn.execute(
+                    "UPDATE steps SET snoozed_until = ?, snooze_reason = NULL WHERE id = ?", (own, step["id"])
+                )
+                if own is None:
+                    woken.append(step["id"])
+                    patterns.record_step(conn, "no_mic_ended", "user", get_step(conn, step["id"]))
+        since = hold["since"] if hold else _iso(now)
+        db.kv_set(conn, NO_MIC_KEY, None if until is None else {"until": until, "since": since, "before": before})
+        if woken:
+            _give_back_places(conn, woken, datetime.fromisoformat(since), now)
+        _resort_after_close(conn, now, took_place)
+    release_held(conn)
+
+
 def _set_aside_unsent(conn: sqlite3.Connection, message_id: int, now: str) -> bool:
     """The user took a step back before its hand-off message went out (it waited for Take back, SPEC MSG-8, or for
     the session's turn, SPEC MSG-3): the message is set aside unsent, as a dismissed failure (SPEC MSG-5).
@@ -4155,7 +4259,7 @@ def step_action(
         elif step["status"] != "open":
             raise Conflict(f"step {step_id} is {step['status']}")
         elif action == "withdraw":
-            if step["snoozed_until"]:
+            if _snoozed(step, now_moment):
                 raise Conflict(f"step {step_id} has {user_name()}'s snooze; update its text instead")
             conn.execute(
                 "UPDATE steps SET withdrawn_at = ?, queued_at = NULL, handoff_message_id = NULL, held_at = NULL WHERE id = ?",
@@ -4204,17 +4308,19 @@ def step_action(
             conn.execute("UPDATE steps SET handoff_message_id = NULL WHERE id = ?", (step_id,))
             if actor == "user":
                 _take_place(conn, step_id, now_moment)
-            elif rank.expiring(step, now_moment):
-                _place_expiring(conn, step_id, now_moment)
+            else:
+                _hold_for_mic(conn, step_id, now_moment)
+                if rank.expiring(step, now_moment):
+                    _place_expiring(conn, step_id, now_moment)
         elif action == "snooze":
             conn.execute(
-                "UPDATE steps SET snoozed_until = ?, held_at = CASE WHEN ? IS NULL THEN held_at END WHERE id = ?",
+                "UPDATE steps SET snoozed_until = ?, snooze_reason = NULL, held_at = CASE WHEN ? IS NULL THEN held_at END WHERE id = ?",
                 (body["until"], body["until"], step_id),
             )
             if body["until"] is None and _snoozed(step, now_moment):
                 # Woken early, as Undo after Snooze does: the step left the queue at its last snooze.
                 slept = conn.execute(
-                    "SELECT MAX(at) FROM events WHERE step_id = ? AND kind = 'step.snooze'", (step_id,)
+                    "SELECT MAX(at) FROM events WHERE step_id = ? AND kind IN ('step.snooze', 'step.no_mic')", (step_id,)
                 ).fetchone()[0]
                 if slept:
                     _give_back_places(conn, [step_id], rank.parse_time(slept), now_moment)  # ty: ignore[invalid-argument-type]
@@ -4407,6 +4513,7 @@ def hand_off(
     if choices:
         added += [f"{user_name()}'s choices {CHOICES_HEADER_END}", _choice_lines(conn, choices)]
     page_answers = "\n\n".join(added) or None
+    pick = _answer_pick(step, text) if author == "user" else None
     text = "\n\n".join(part for part in (text.strip(), page_answers) if part)
     message = create_message(conn, author, text, target | {"item_id": step["item_id"], "step_id": step_id}, checkouts_dir)
     conn.execute("UPDATE messages SET hands_off = 1, page_answers = ? WHERE id = ?", (page_answers, message["id"]))
@@ -4425,6 +4532,9 @@ def hand_off(
         (message["id"], _iso(now), step_id),
     )
     _stop_timer(conn, step_id, action, _iso(now))
+    if pick is not None:
+        pick["seconds"] = _timer_seconds(conn, step_id)
+        conn.execute("UPDATE messages SET answer_pick = ? WHERE id = ?", (json.dumps(pick), message["id"]))
     patterns.record_step(conn, action, "user", get_step(conn, step_id))
     # Task done resorts once, after the item's other steps close (`finish_item`), so the step listed second leads.
     if not completing:
@@ -4441,6 +4551,24 @@ def hand_off(
     baseline = conn.execute("SELECT MAX(id) FROM step_versions WHERE step_id = ?", (step_id,)).fetchone()[0]
     conn.execute("UPDATE messages SET return_baseline = ? WHERE id = ?", (baseline, message["id"]))
     return get_message(conn, message["id"])
+
+
+def _answer_pick(step: dict[str, Any], text: str) -> dict[str, Any] | None:
+    """The step's offered answer that the user's words are, word for word, such as a pressed answer button (SPEC
+    MSG-21): its number on the card and every answer offered; None for words of the user's own."""
+    offered = [answer["text"] for answer in step["answers"]]
+    if text.strip() not in offered:
+        return None
+    return {"number": offered.index(text.strip()) + 1, "offered": offered}
+
+
+def _timer_seconds(conn: sqlite3.Connection, step_id: int) -> int:
+    """The seconds the step's stopped timer spans add up to."""
+    return conn.execute(
+        "SELECT COALESCE(SUM(strftime('%s', ended_at) - strftime('%s', started_at)), 0) FROM time_spans"
+        " WHERE step_id = ? AND ended_at IS NOT NULL",
+        (step_id,),
+    ).fetchone()[0]
 
 
 # The user's Archive on a session's last open step (SPEC SESSION-4). Cockpit tells the session, which reads it
@@ -5115,7 +5243,11 @@ def shown_session_names(conn: sqlite3.Connection, sessions: list[Session]) -> di
     to-do has then, and `claude agents` keeps that name; once an agent gives the item its short title, the session
     shows that. A session renamed since keeps its own name. Only for showing: checks such as which session is the
     sweep go by `Session.name`."""
-    starts = session_starts(conn, {session.session_id for session in sessions}) if sessions else {}
+    names = {session.session_id: session.name for session in sessions}
+    starts = {
+        session_id: start for session_id, start in session_starts(conn, set(names)).items()
+        if start["new_name"] and start["new_name"] == names[session_id]
+    } if sessions else {}
     tasks = session_tasks(conn, set(starts)) if starts else {}
     for session_id, start in starts.items():
         tasks.setdefault(session_id, start["item_id"])
@@ -5124,16 +5256,10 @@ def shown_session_names(conn: sqlite3.Connection, sessions: list[Session]) -> di
         f"SELECT id, title FROM items WHERE id IN ({','.join('?' * len(item_ids))})", item_ids
     ).fetchall()) if item_ids else {}
 
-    def shown(session: Session) -> str:
-        start = starts.get(session.session_id)
-        if start is None:
-            return session.name
-        title = titles.get(tasks[session.session_id])
-        if not title or not start["new_name"] or session.name != start["new_name"]:
-            return session.name
-        return title[:NEW_SESSION_NAME_CHARS]
-
-    return {session.session_id: shown(session) for session in sessions}
+    for session_id in starts:
+        if title := titles.get(tasks[session_id]):
+            names[session_id] = title[:NEW_SESSION_NAME_CHARS]
+    return names
 
 
 def archive_states(conn: sqlite3.Connection, alive: set[str]) -> dict[str, dict[str, Any]]:
@@ -6601,10 +6727,12 @@ def messaged_item_ids(conn: sqlite3.Connection, now: datetime) -> set[int]:
     agents have that work from Send on, so the item shows in Busy (SPEC CONTROL-28), not as idle until the session
     starts."""
     goes_since = _iso(now - MESSAGE_GOES_WITHIN)
+    # `+` and INDEXED BY keep SQLite from reading every message the user ever wrote.
     return {row[0] for row in conn.execute(
-        "SELECT DISTINCT m.item_id FROM messages m JOIN items i ON i.id = m.item_id WHERE m.author = 'user'"
-        " AND ((m.state IN ('queued', 'sending') AND (m.created_at >= ? OR i.updated_at >= ?))"
-        " OR (m.state = 'sent' AND m.sent_at >= ?))",
+        "SELECT m.item_id FROM messages m JOIN items i ON i.id = m.item_id"
+        " WHERE +m.author = 'user' AND m.state IN ('queued', 'sending') AND (m.created_at >= ? OR i.updated_at >= ?)"
+        " UNION SELECT item_id FROM messages INDEXED BY messages_user_sent"
+        " WHERE author = 'user' AND state = 'sent' AND sent_at >= ? AND item_id IS NOT NULL",
         (goes_since, goes_since, _iso(now - MESSAGE_STARTS_WITHIN)),
     )}
 
@@ -7115,12 +7243,13 @@ def _last_sends(conn: sqlite3.Connection) -> tuple[dict[str, str], dict[int, str
 
 
 def _work_items(
-    conn: sqlite3.Connection, items: dict[int, dict[str, Any]], shown: dict[int, dict[str, Any]],
+    conn: sqlite3.Connection, items: dict[int, dict[str, Any]], shown: dict[int, dict[str, Any]], opened: set[int],
     ordered: dict[str, list[dict[str, Any]]], by_session: dict[str, Session], names: dict[str, str],
     timers: dict[int, dict[str, Any]], last_send_by_item: dict[int, str], now: datetime,
 ) -> list[dict[str, Any]]:
     """The items `state.items` lists, newest first, with who holds each and its group, before their attachments:
-    what the page and the sweep's board both read. `ordered` is `_ranked_open`'s, handed steps with their `handoff`."""
+    what the page and the sweep's board both read. `ordered` is `_ranked_open`'s, handed steps with their `handoff`;
+    `opened` as for `page_state`."""
     item_time: dict[int, dict[str, Any]] = {}
     for timer in timers.values():
         spent = item_time.setdefault(timer["item_id"], {"seconds": 0, "started_at": None})
@@ -7148,9 +7277,9 @@ def _work_items(
         _on_board(
             item, queued_by_item, asking_items, reading_items, working_items, handed_items, messaged_items, last_send_by_item,
             untriaged, item_time,
-        )
+        ) | {"off_all_work": not on_all_work(item, now)}
         for item in shown.values()
-        if on_all_work(item, now)
+        if on_all_work(item, now) or item["id"] in opened
     ]
     item_list.sort(key=lambda item: item["updated_at"], reverse=True)
     # A snoozed result to read keeps its item from stalling only when nothing else holds it (VIEW-2): an item
@@ -7190,18 +7319,20 @@ def _listed_sessions(
     hidden_sessions = {
         session_id for item_id, item in items.items() if item_id not in shown for session_id in item["sessions"]
     } - {session_id for item in item_list for session_id in item["sessions"]}
-    handover_sources = {row[0] for row in conn.execute(
-        "SELECT h.source_session_id FROM session_handovers h WHERE EXISTS ("
-        " SELECT 1 FROM items i, json_each(i.sessions) s WHERE s.value = h.source_session_id"
-        " AND i.archived = 0 AND COALESCE(i.stage, '') != 'done')"
-    )}
+    # Looked up once: the page passes every session Cockpit ever removed, and each lookup builds the session anew.
+    standing = parts.standing()
+    standing_id = standing.session_id if standing else None
+    # From the items already read: `_names_on_page` looked names up by them, and an item may have reopened since.
+    handover_sources = {
+        session_id for item in items.values() if item["stage"] != "done" for session_id in item["sessions"]
+    } & {row[0] for row in conn.execute("SELECT source_session_id FROM session_handovers")}
     return [
         session
         for session in sorted(sessions, key=lambda session: session.updated_at, reverse=True)
         # A session Cockpit took off `claude agents` is finished, whatever state its transcript last showed.
         if (
             session.alive or (session.state == "blocked" and not session.removed_at)
-            or session.updated_at >= recent_since or parts.is_standing(session.session_id)
+            or session.updated_at >= recent_since or session.session_id == standing_id
             or session.session_id in handover_sources
         )
         and archives.get(session.session_id, {}).get("state") != "archived"
@@ -7209,23 +7340,42 @@ def _listed_sessions(
     ]
 
 
+def _names_on_page(
+    conn: sqlite3.Connection, sessions: list[Session], items: dict[int, dict[str, Any]],
+    ordered: dict[str, list[dict[str, Any]]], messages: list[dict[str, Any]], recent_since: str,
+) -> dict[str, str]:
+    """`shown_session_names` for the sessions `page_state` or `sweep_state` can name: those `_listed_sessions` may list,
+    and those an item, a step or a failed message refers to. Most of `sessions` are ones Cockpit remembers after their
+    removal, which nothing on the page names, so looking all of them up would slow each page read."""
+    referred = {session_id for item in items.values() for session_id in item["sessions"]}
+    referred |= {entry["who"] for item in items.values() for entry in item["waiting_on"] if entry["kind"] == "agent"}
+    referred |= {step["session_id"] for steps in ordered.values() for step in steps}
+    referred |= {message["session_id"] for message in messages if message["state"] == "failed"}
+    if standing := parts.standing():
+        referred.add(standing.session_id)
+    return shown_session_names(conn, [
+        session for session in sessions
+        if not session.removed_at or session.updated_at >= recent_since or session.session_id in referred
+    ])
+
+
 def sweep_state(conn: sqlite3.Connection, sessions: list[Session], now: datetime) -> dict[str, Any]:
     """The part of `page_state` the sweep's board (`sweep_lists.board_part`) and its wake poll read, built by the same
     helpers without the rest of the page: its items and sessions lack the page's rendered and per-card fields."""
-    names = shown_session_names(conn, sessions)
-    items = _unarchived_items(conn)
     hidden = parts.hidden_items(conn)
+    items = _page_items(conn, hidden, set(), now)
     shown = {item_id: item for item_id, item in items.items() if item_id not in hidden}
     ordered = _ranked_open(conn, shown, now)
+    recent_since = _iso(now - timedelta(hours=SESSION_RECENT_HOURS))
+    names = _names_on_page(conn, sessions, items, ordered, [], recent_since)
     for step in ordered["with_agents"]:
         step["handoff"] = get_message(conn, step["handoff_message_id"])
     by_session = {session.session_id: session for session in sessions}
     _, last_send_by_item = _last_sends(conn)
     archives = archive_states(conn, {session.session_id for session in sessions if session.alive})
     item_list = _with_attachments(
-        conn, _work_items(conn, items, shown, ordered, by_session, names, _timers(conn), last_send_by_item, now)
+        conn, _work_items(conn, items, shown, set(), ordered, by_session, names, _timers(conn), last_send_by_item, now)
     )
-    recent_since = _iso(now - timedelta(hours=SESSION_RECENT_HOURS))
     return {
         "items": item_list,
         "sessions": [
@@ -7265,12 +7415,13 @@ def page_state(
     conn: sqlite3.Connection, me: str, sessions: list[Session], warnings: list[str], checkouts_dir: Path,
     opened: set[int],
 ) -> dict[str, Any]:
-    """Everything the page and `cockpit get` show, in one response. `opened`: the items a part keeps off the main
-    page that the page opened by their id, which it then shows like any other item."""
+    """Everything the page and `cockpit get` show, in one response. `opened`: the items the page opened by their id,
+    which it then shows like any other item: one a part keeps off the main page, or one done before All work's days
+    (SPEC UI-74), so its card holds its links and pages."""
     now = datetime.now(UTC)
-    names = shown_session_names(conn, sessions)
-    items = _unarchived_items(conn)
+    recent_since = _iso(now - timedelta(hours=SESSION_RECENT_HOURS))
     hidden = parts.hidden_items(conn)
+    items = _page_items(conn, hidden, opened, now)
     shown = {item_id: item for item_id, item in items.items() if item_id not in hidden or item_id in opened}
     revisions = dict(conn.execute("SELECT id, revision FROM item_pages").fetchall())
     verdicts = _writing_verdicts(conn)
@@ -7283,7 +7434,21 @@ def page_state(
     for steps in ordered.values():
         for step in steps:
             step["round_from"] = rounds.get(step["id"])
+    # Every failed message that is not dismissed stays listed with its Retry,
+    # and every one that waits for its session's turn or for a place, however
+    # many messages came after it; a dismissed one shows like any other message
+    # while it is among the newest, so the list does not grow.
+    # The user's own messages of the last day all stay, for the work list's
+    # Your latest message view.
+    messages = db.rows(conn.execute(
+        "SELECT * FROM messages WHERE (state = 'failed' AND dismissed_at IS NULL)"
+        " OR (state = 'queued' AND (waits_since IS NOT NULL OR capacity_since IS NOT NULL))"
+        " OR (author = 'user' AND created_at >= ?)"
+        " OR id IN (SELECT id FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id DESC",
+        (recent_since, RECENT_MESSAGES),
+    ).fetchall())
     by_session = {session.session_id: session for session in sessions}
+    names = _names_on_page(conn, sessions, items, ordered, messages, recent_since)
     session_names = {session_id: f'session "{name}"' for session_id, name in names.items() if name}
     dialogs = open_dialogs(sessions)
 
@@ -7337,11 +7502,10 @@ def page_state(
             "name": names[session.session_id], "last_message": text, "last_message_html": markdown_html(text, refs),
         })
     last_send_by_session, last_send_by_item = _last_sends(conn)
-    recent_since = _iso(now - timedelta(hours=SESSION_RECENT_HOURS))
     archives = archive_states(conn, {session.session_id for session in sessions if session.alive})
     move_waits = {row["session_id"]: row["account"] for row in conn.execute("SELECT session_id, account FROM session_move_waits")}
     queue = ordered["queue"]
-    item_list = _with_attachments(conn, _work_items(conn, items, shown, ordered, by_session, names, timers, last_send_by_item, now))
+    item_list = _with_attachments(conn, _work_items(conn, items, shown, opened, ordered, by_session, names, timers, last_send_by_item, now))
     listed_items = {item["id"] for item in item_list}
     listed_sessions = _listed_sessions(conn, sessions, items, shown, item_list, archives, recent_since)
     listed_session_ids = {session.session_id for session in listed_sessions}
@@ -7438,27 +7602,15 @@ def page_state(
         "background": background_work(listed_sessions, starts, item_list),
         # The user's archives of the last two days, for the sweep to check (SPEC SESSION-4).
         "recent_archives": recent_archives(conn, now),
-        "linked_sessions": sorted({sid for item in items.values() for sid in item["sessions"]}),
-        # Every failed message that is not dismissed stays listed with its Retry,
-        # and every one that waits for its session's turn or for a place, however
-        # many messages came after it; a dismissed one shows like any other message
-        # while it is among the newest, so the list does not grow.
-        # The user's own messages of the last day all stay, for the work list's
-        # Your latest message view.
+        "linked_sessions": [row[0] for row in conn.execute(
+            "SELECT DISTINCT s.value FROM items i, json_each(i.sessions) s WHERE i.archived = 0 ORDER BY s.value"
+        )],
         "messages": [
             message | {
                 "failure": failure_sentence(message, session_names) if message["state"] == "failed" else None,
                 "behind_dialog": behind_dialog(message, dialogs),
             }
-            for message in db.rows(
-                conn.execute(
-                    "SELECT * FROM messages WHERE (state = 'failed' AND dismissed_at IS NULL)"
-                    " OR (state = 'queued' AND (waits_since IS NOT NULL OR capacity_since IS NOT NULL))"
-                    " OR (author = 'user' AND created_at >= ?)"
-                    " OR id IN (SELECT id FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id DESC",
-                    (recent_since, RECENT_MESSAGES),
-                ).fetchall()
-            )
+            for message in messages
         ],
         "unread_feedback": conn.execute("SELECT COUNT(*) FROM feedback WHERE read_at IS NULL").fetchone()[0],
         "timer": _running_timer(conn, timers),

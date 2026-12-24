@@ -1996,6 +1996,23 @@ MIGRATIONS: list[str] = [
         PRIMARY KEY (page_id, email)
     );
     """,
+    # The offered answer a message of the user's is, word for word (SPEC MSG-21): {number, offered, seconds}, or null
+    # for words the user wrote.
+    """
+    ALTER TABLE messages ADD COLUMN answer_pick TEXT;
+    """,
+    # Each page build looks up the steps closed in the last day and the user's messages sent in the last minute. The
+    # usage reports kept by earlier versions of the cache go: nothing reads them.
+    """
+    CREATE INDEX steps_closed_at ON steps(closed_at);
+    CREATE INDEX messages_user_sent ON messages(sent_at) WHERE author = 'user' AND state = 'sent';
+    DELETE FROM kv WHERE key LIKE 'spend-report-v1:%' OR key LIKE 'spend-report-v2:%';
+    """,
+    # A step the user needs a microphone for, and why a step sleeps when a No mic hold set its snooze (SPEC VIEW-38).
+    """
+    ALTER TABLE steps ADD COLUMN needs_mic INTEGER NOT NULL DEFAULT 0 CHECK (needs_mic IN (0, 1));
+    ALTER TABLE steps ADD COLUMN snooze_reason TEXT;
+    """,
 ]
 
 JSON_COLUMNS = frozenset(
@@ -2003,7 +2020,7 @@ JSON_COLUMNS = frozenset(
         "waiting_on", "sessions", "links", "user_fields", "details", "reasons", "data", "tool_input", "answers",
         "command", "permission", "once_rules", "asked_by", "earlier_call", "explanation", "before_fields", "closed_steps",
         "usage", "skills", "anchor", "new_options", "start_options", "closes", "chosen", "moved_steps", "core_links", "images",
-        "signin", "files",
+        "signin", "files", "answer_pick",
     }
 )
 

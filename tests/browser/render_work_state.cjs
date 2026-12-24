@@ -81,6 +81,7 @@ function sidebarChecks() {
     itemSessions: () => [], raisedPriority: () => false, itemHasDraft: () => false, mergedSideMark: noop,
     Icons: { projectMark: (id) => { built.push(id); } }, icon: noop, age: () => "now", clip: (text) => text,
   });
+  w.run(part("app.js", "function finishStep(", "// Close these tasks"));
   w.run(part("sidebar.js", "function sidebarRow(", "// Another task merged"));
   w.run(part("sidebar.js", "function inboxEmptyRow()", "// The pulsing dot"));
   w.run(part("sidebar.js", "function moreRows(", "// The parts of Waiting"));
@@ -89,7 +90,7 @@ function sidebarChecks() {
   w.run(part("sidebar.js", "function renderSidebar(", "  // A handed step shows")
     + "return { mine, remaining: state.items.filter(item => take(item.id)) }; }");
   const items = Array.from({ length: 7 }, (_, index) => ({ id: index + 1, project: index + 1, title: `Item ${index + 1}` }));
-  const step = (id, item_id) => ({ id, item_id });
+  const step = (id, item_id) => ({ id, item_id, need: "decide", answers: [] });
   w.context.state = { items, queue: [step(10, 1)], ready_next: [step(11, 1), step(20, 2), step(30, 3),
     step(31, 3), step(40, 4), step(50, 5), { ...step(60, 6), left: true }] };
   let result = w.run("renderSidebar(state)");

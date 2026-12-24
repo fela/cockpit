@@ -26,8 +26,8 @@ REPEAT_AT = 3
 
 # Step event kinds as the summary labels them, in display order.
 STEP_OUTCOMES = (
-    "created", "done", "closed by agents", "dismissed", "withdrawn", "reopened", "snoozed", "taken to the top",
-    "handed off",
+    "created", "done", "closed by agents", "dismissed", "withdrawn", "reopened", "snoozed", "no mic",
+    "taken to the top", "handed off",
 )
 # The step actions the summary counts, by the outcome each counts as. The rest, such as an edit, a check, pressing
 # Run or Allow, or an agent giving a step back, have no column and are not counted.
@@ -38,9 +38,13 @@ _ACTION_OUTCOME = {
     "withdraw": "withdrawn",
     "reopen": "reopened",
     "snooze": "snoozed",
+    "no_mic": "no mic",
     "hand_off": "handed off",
     "take": "taken to the top",
 }
+# A No mic hold (SPEC VIEW-38) puts many steps to sleep, or wakes them, with one press: the user saw none of them, nor
+# put their work off.
+NO_MIC_KINDS = ("step.no_mic", "step.no_mic_ended")
 
 
 def record(
@@ -59,7 +63,7 @@ def record(
         "INSERT INTO events (at, actor, kind, item_id, step_id, need, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
         (at, actor, kind, item_id, step_id, need, json.dumps(data)),
     )
-    if actor == "user" and item_id is not None:
+    if actor == "user" and item_id is not None and kind not in NO_MIC_KINDS:
         mark_seen(conn, item_id, at, bool(data.get("aside")))
 
 

@@ -12,7 +12,7 @@ import pytest
 from cockpit import db, hub, hub_failing, store
 from tests.conftest import World
 from tests.fake_hub import FakeHub
-from tests.test_hub import CODEX, KEY, TUNNEL_ACTIVE, database
+from tests.test_hub import CODEX, KEY, TUNNEL_ACTIVE
 
 NOW = datetime(2026, 11, 18, 10, 0, tzinfo=UTC)
 # The test setup enables Claude alone.
@@ -126,7 +126,7 @@ def test_a_warning_the_user_handed_or_snoozed_starts_nothing(world: World):
     assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
 
 
-def test_each_read_the_hub_answers_is_handed_on_and_a_failure_acting_on_it_is_logged(tmp_path, caplog):
+def test_each_read_the_hub_answers_is_handed_on_and_a_failure_acting_on_it_is_logged(tmp_path, caplog, app_db):
     fake_hub = FakeHub(KEY)
     fake_hub.credentials = [CODEX]
     reads = []
@@ -138,9 +138,9 @@ def test_each_read_the_hub_answers_is_handed_on_and_a_failure_acting_on_it_is_lo
     path = tmp_path / "management-key"
     path.write_text(KEY + "\n")
     try:
-        found = hub.Hub(fake_hub.url, path, {}, TUNNEL_ACTIVE, {}, database(tmp_path), after_read).refresh(NOW)
+        found = hub.Hub(fake_hub.url, path, {}, TUNNEL_ACTIVE, {}, app_db, after_read).refresh(NOW)
     finally:
-        fake_hub.server.shutdown()
+        fake_hub.close()
     assert found["error"] is None
     assert reads == [(found["accounts"], NOW)]
     assert "acting on a read of the CLIProxyAPI hub failed" in caplog.text

@@ -62,9 +62,9 @@ def test_each_model_gets_its_own_to_do_with_the_note(world: World, all_agents: N
 
 
 def test_the_main_pick_left_to_the_default_is_named_by_the_default_model(world: World, all_agents: None) -> None:
-    main = _add(world, also=[{"provider": "claude", "model": "claude-sonnet-5-5"}]).json()
-    assert main["title"] == "Opus 5.5 · Make the export faster"
-    assert main["also"][0]["title"] == "Sonnet 5.5 · Make the export faster"
+    main = _add(world, also=[{"provider": "claude", "model": "claude-sonnet-5-6"}]).json()
+    assert main["title"] == "Opus 5.6 · Make the export faster"
+    assert main["also"][0]["title"] == "Sonnet 5.6 · Make the export faster"
 
 
 def test_a_plain_add_has_no_note_and_no_also(world: World) -> None:
@@ -83,7 +83,7 @@ def test_the_note_follows_an_attached_part(world: World, all_agents: None) -> No
 def test_refused_picks_add_nothing(world: World, all_agents: None) -> None:
     before = len(world.client.get("/api/state").json()["items"])
     refused = [
-        {"provider": "claude", "also": [{"provider": "claude", "model": "claude-opus-5-5"}]},  # the same model twice
+        {"provider": "claude", "also": [{"provider": "claude", "model": "claude-opus-5-6"}]},  # the same model twice
         {"also": [{"provider": "grok", "model": None}]},  # an agent that is off
         {"also": [{"provider": "codex", "model": "gpt-5"}]},  # a model Codex does not offer
         {"also": [{"provider": "gemini", "model": None}] * 4},  # more than ADD_ALSO_MAX
@@ -92,14 +92,14 @@ def test_refused_picks_add_nothing(world: World, all_agents: None) -> None:
     for fields in refused:
         response = _add(world, **fields)
         assert response.status_code in (400, 422), (fields, response.text)
-    assert _add(world, also=[{"provider": "claude", "model": "claude-opus-5-5"}]).json()["detail"] == (
+    assert _add(world, also=[{"provider": "claude", "model": "claude-opus-5-6"}]).json()["detail"] == (
         "the same model is picked twice"
     )
     assert len(world.client.get("/api/state").json()["items"]) == before
 
 
 def test_the_model_name_does_not_count_toward_the_title_limit(world: World, all_agents: None) -> None:
-    # "Opus 5.5 · Make the export faster" is seven words, past the five an agent's title may have; without its
+    # "Opus 5.6 · Make the export faster" is seven words, past the five an agent's title may have; without its
     # model's name it is four, so the session's first step goes through and the title keeps the model.
     main = _add(world, also=[{"provider": "gemini", "model": None}]).json()
     agent = TestClient(world.client.app, base_url=ORIGIN)
@@ -120,7 +120,7 @@ def test_words_added_later_keep_the_model_name_out_of_the_title_limit(world: Wor
                              headers=world.user())
     assert more.status_code == 200, more.text
     assert not more.json()["item"]["summary"].endswith(store.COMPARE_NOTE)
-    assert more.json()["item"]["compared_on"] == "Opus 5.5"
+    assert more.json()["item"]["compared_on"] == "Opus 5.6"
     agent = TestClient(world.client.app, base_url=ORIGIN)
     step = {"item_key": main["key"], "need": "read:export", "ask": "export now takes a second", "body": "Checks pass."}
     response = agent.post("/api/steps", json=step, headers=world.agent())

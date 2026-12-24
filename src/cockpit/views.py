@@ -10,7 +10,7 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from logging.handlers import QueueHandler
 from pathlib import Path
 from typing import Any
@@ -27,13 +27,15 @@ READ_SECONDS = 30
 class View:
     state: dict[str, Any]
     usages: dict[str, sessions.Usage]
+    # What each of the parts' page fields gave, in their order.
+    part_fields: list[dict[str, Any]]
 
 
 class ReadTimeout(Exception):
     """A page worker did not finish within the request's time limit."""
 
 
-Reader = Callable[[Path, str, list[sessions.Session], list[str], Path, set[int]], View]
+Reader = Callable[[Path, str, list[sessions.Session], list[str], Path, set[int], list[parts.PageFields]], View]
 
 
 BoardReader = Callable[[Path, list[sessions.Session], datetime], list[dict[str, Any]]]
@@ -48,25 +50,29 @@ def _read_only(db_path: Path) -> sqlite3.Connection:
 
 def read(
     db_path: Path, me: str, listing: list[sessions.Session], warnings: list[str], checkouts: Path, opened: set[int],
+    page_fields: list[parts.PageFields],
 ) -> View:
     conn = _read_only(db_path)
     try:
         state = store.page_state(conn, me, listing, warnings, checkouts, opened)
+        now = datetime.now(UTC)
+        part_fields = [fields(conn, now) for fields in page_fields]
     finally:
         conn.close()
     usages = sessions.transcript_usages(list(dict.fromkeys(
         [row["session_id"] for row in state["sessions"] if row.get("provider") != "codex"]
         + [target["session_id"] for target in store.step_targets(state) if target["provider"] != "codex"]
     )))
-    return View(state, usages)
+    return View(state, usages, part_fields)
 
 
 def _read_in_worker(
     db_path: Path, me: str, listing: list[sessions.Session], warnings: list[str], checkouts: Path, opened: set[int],
+    page_fields: list[parts.PageFields],
 ) -> View:
     # The server rewrites the setup when the user changes their time zone; reading it again costs about a millisecond.
     config.setup.cache_clear()
-    return read(db_path, me, listing, warnings, checkouts, opened)
+    return read(db_path, me, listing, warnings, checkouts, opened, page_fields)
 
 
 def board(db_path: Path, listing: list[sessions.Session], now: datetime) -> list[dict[str, Any]]:
@@ -139,19 +145,21 @@ class Pool:
 
     def read(
         self, db_path: Path, me: str, listing: list[sessions.Session], warnings: list[str], checkouts: Path,
-        opened: set[int],
+        opened: set[int], page_fields: list[parts.PageFields],
     ) -> View:
-        return self._wait(self.executor.submit(_read_in_worker, db_path, me, listing, warnings, checkouts, opened))
+        return self._wait(self.executor.submit(
+            _read_in_worker, db_path, me, listing, warnings, checkouts, opened, page_fields))
 
     def board(self, db_path: Path, listing: list[sessions.Session], now: datetime) -> list[dict[str, Any]]:
         """`board` in a worker: reading it holds the server's interpreter lock, which the wake poll would otherwise
         take from page refreshes every sweeper.WAKE_POLL_SECONDS."""
         return self._wait(self.executor.submit(_board_in_worker, db_path, listing, now))
 
-    def warm(self, db_path: Path, checkouts: Path) -> list[Future[Any]]:
+    def warm(self, db_path: Path, checkouts: Path, page_fields: list[parts.PageFields]) -> list[Future[Any]]:
         """Start both workers with a build each, so the first pages after a restart skip the workers' imports and
         first-build costs. Returns at once; a failed warm-up is logged."""
-        futures = [self.executor.submit(_read_in_worker, db_path, "cockpit", [], [], checkouts, set()) for _ in range(2)]
+        futures = [self.executor.submit(_read_in_worker, db_path, "cockpit", [], [], checkouts, set(), page_fields)
+                   for _ in range(2)]
         for future in futures:
             future.add_done_callback(_log_failed_warm_up)
         return futures

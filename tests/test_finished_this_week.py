@@ -6,9 +6,9 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from tests.conftest import World
+from tests.conftest import SESSION_A, SESSION_B, World
 from tests.test_api import run_sql
-from tests.test_complete_task import CLOSING, ITEM, _finish, _item, _step
+from tests.test_complete_task import CLOSING, ITEM, _agent, _finish, _item, _step
 from tests.test_only_user_closes import LOOK_AGAIN, _put
 
 
@@ -242,3 +242,41 @@ def test_a_put_on_old_done_work_does_not_bring_it_back_to_all_work(world: World)
     run_sql(world, "UPDATE items SET done_at = ? WHERE id = ?", (_ago(days=7, hours=1), item_id))
     _put(world, key="note:other", summary="Shipped long ago")
     assert item_id not in [item["id"] for item in _state(world)["items"]]
+
+
+def test_a_task_done_before_this_week_comes_whole_when_the_page_opens_it_by_id(world: World) -> None:
+    """A mention opens a task done weeks ago on the card (SPEC UI-74); the page's state then holds
+    the whole task, its links among it, so the files they lead to are a press away."""
+    link = {"label": "Download page for the files", "url": "https://example.com/files"}
+    response = world.client.put("/api/items", json={"key": "note:old-export", "title": "Old export", "links": [link]},
+                                headers=world.agent("helper"))
+    assert response.status_code == 200, response.text
+    item_id = response.json()["id"]
+    run_sql(world, "UPDATE items SET stage = 'done', done_at = ?, updated_at = ? WHERE id = ?",
+            (_ago(days=20), _ago(days=20), item_id))
+    assert item_id not in {item["id"] for item in _state(world)["items"]}
+    assert item_id not in world.client.get("/api/listed").json()["items"]
+    opened = world.client.get(f"/api/state?opened={item_id}").json()
+    [item] = [item for item in opened["items"] if item["id"] == item_id]
+    assert item["links"] == [link]
+    assert item["off_all_work"] is True
+    assert all(not other["off_all_work"] for other in opened["items"] if other["id"] != item_id)
+    assert item_id in world.client.get(f"/api/listed?opened={item_id}").json()["items"]
+
+
+def test_a_step_still_open_on_work_done_long_ago_stays_in_the_users_lists(world: World) -> None:
+    """A page build reads only the tasks All work shows, those with an open step and those opened by id; an ask left
+    open on a task done weeks ago still reaches the user, and the task's sessions stay among the linked ones."""
+    _put(world, key="note:old", title="Old work", sessions=[SESSION_A])
+    step = _agent(world).post("/api/steps", json={"item_key": "note:old", "need": "answer", "ask": "Still want this?"},
+                              headers=world.agent())
+    assert step.status_code == 200, step.text
+    quiet = _put(world, key="note:quiet", title="Quiet old work", sessions=[SESSION_B])["id"]
+    item_id = step.json()["step"]["item_id"]
+    run_sql(world, "UPDATE items SET stage = 'done', done_at = ?, updated_at = ? WHERE id IN (?, ?)",
+            (_ago(days=20), _ago(days=20), item_id, quiet))
+    state = _state(world)
+    shown_steps = {step["id"] for group in ("queue", "ready_next", "snoozed") for step in state[group]}
+    assert step.json()["step"]["id"] in shown_steps
+    assert {item["id"] for item in state["items"]} & {item_id, quiet} == set()
+    assert {SESSION_A, SESSION_B} <= set(state["linked_sessions"])

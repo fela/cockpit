@@ -167,6 +167,9 @@ async function main() {
       const text = box.querySelector(".goals-line");
       return { height: Math.round(box.getBoundingClientRect().height), cut: text.scrollWidth > text.clientWidth, title: box.dataset.tip || box.title };
     });
+    // Three priorities fill the row in a wide font, such as Linux's usual DejaVu Sans; two fit it in any font.
+    await putGoals(["Service first", "Ship A"]);
+    await waitFor(boxText, (text) => text === "Service first; Ship A");
     const fits = await measure();
     check("a list that is short for the row fits it whole", !fits.cut && fits.height <= 32, JSON.stringify(fits));
     const longText = "make weekly reminders easier to find";

@@ -11,6 +11,7 @@ session, the one on the setup's change_item, with the rating or on its own."""
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import re
@@ -23,17 +24,30 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Query, Request
-from fastapi.responses import HTMLResponse
 from markdown_it import MarkdownIt
-from pydantic import Field, StrictBool, StrictInt
 
-from cockpit import config, db, render, snooze_words, store
-from cockpit.app import Body, Conn, SnoozeWords
-from cockpit.parts import Context, Part, Tags, calendar
+from cockpit import config, db, render, store
+
+if TYPE_CHECKING:
+    from cockpit.flashcards_part import (
+        CardNoMic,
+        Change,
+        Drop,
+        EndHold,
+        Less,
+        NewToday,
+        Review,
+        Seed,
+        Settings,
+        Snooze,
+        SnoozeDeck,
+        SnoozeTag,
+        Status,
+        UndoReview,
+    )
 
 log = logging.getLogger(__name__)
 
@@ -133,6 +147,8 @@ def create_tables(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE flashcard_reviews ADD COLUMN answer TEXT")
 # When the steps the pace counts began: the last card's review or drop.
 COUNTED_KEY = "flashcard_counted_from"
+# The tag of a card the user can answer only with a microphone.
+MIC_TAG = "needs::audio-in"
 WOKEN_KEY = "flashcard_woken"
 BROUGHT_BACK_KEY = "flashcard_brought_back"
 # The cards snoozed in the user's own words in the last READ_KEPT, by card id: the words, the read's id, its status
@@ -143,11 +159,17 @@ READ_CUT = "Cockpit restarted before it read the time"
 CARD_ID = r"^[a-z0-9][a-z0-9-]{0,119}$"
 STATUSES = ("draft", "active", "suspended", "dropped")
 
-TAGS = Tags(styles=("flashcards.css",), scripts=("fsrs.js", "flashcards.js"))
-
 # HTML stays escaped and images embed nothing remote.
 _markdown = MarkdownIt("commonmark", {"html": False}).enable("table").disable("image")
 _markdown.validateLink = lambda url: url.strip().lower().startswith(render.ALLOWED_LINK_PREFIXES)  # ty: ignore[invalid-assignment]
+
+
+# The page asks for the board every few seconds and shows the same few cards each time.
+@functools.lru_cache(maxsize=2048)
+def _html(text: str) -> str:
+    return _markdown.render(text)
+
+
 _SECTION = re.compile(r"^## ((?:Front|Back)(?: [0-9]+)?|Explanation)[ \t]*$", re.MULTILINE)
 
 
@@ -249,7 +271,7 @@ def parse(repo: Path, path: Path) -> Card:
 
 
 class Deck:
-    """The cards repo's cards, each file read again only once it changes, so a bad file logs its error once."""
+    """The cards repo's cards, each file read again only once it changes, so a bad file normally logs its error once."""
 
     def __init__(self, repo: Path) -> None:
         self.repo = repo
@@ -309,7 +331,8 @@ def _git(repo: Path, *args: str) -> str:
 
 
 def set_field(repo: Path, card: Card, field: str, value: str, message: str) -> None:
-    """Rewrite one front-matter line of the card's file and commit only that file on main."""
+    """Rewrite one front-matter line of the card's file, or add the optional `tags` line to a file without one, and
+    commit only that file on main."""
     branch = _git(repo, "symbolic-ref", "--short", "HEAD").strip()
     if branch != "main":
         raise store.Conflict(f"the flashcards repo is on {branch}, not main; try again once it is back on main")
@@ -320,6 +343,9 @@ def set_field(repo: Path, card: Card, field: str, value: str, message: str) -> N
     lines = original.split("\n")
     end = lines.index("---", 1)
     found = [index for index in range(1, end) if lines[index].partition(":")[0].strip() == field]
+    if not found and field == "tags":
+        lines.insert(end, "tags:")
+        found = [end]
     if len(found) != 1:
         raise store.Conflict(f"{card.path} has {len(found)} {field} lines, not one")
     lines[found[0]] = f"{field}: {value}" if value else f"{field}:"
@@ -373,9 +399,9 @@ def _shown(conn: sqlite3.Connection, card: Card, state: dict[str, Any] | None) -
         "deck": card.deck,
         "new": card.confirmed is None,
         "version": version,
-        "front": _markdown.render(front),
-        "back": _markdown.render(back),
-        "explanation": _markdown.render(card.explanation),
+        "front": _html(front),
+        "back": _html(back),
+        "explanation": _html(card.explanation),
         "tags": list(card.tags),
         "state": state,
     }
@@ -433,6 +459,15 @@ def _snoozed_tags(conn: sqlite3.Connection, now: datetime) -> dict[str, datetime
     rows = ((row["tag"], _time(row["until"], "until"))
             for row in conn.execute("SELECT tag, until FROM flashcard_tag_snoozes"))
     return {tag: until for tag, until in rows if until > now}
+
+
+def _resting_tags(conn: sqlite3.Connection, now: datetime) -> dict[str, datetime]:
+    """The snoozed tags, and MIC_TAG while the user has no microphone (SPEC VIEW-38)."""
+    tags = _snoozed_tags(conn, now)
+    hold = store.no_mic(conn, now)
+    if hold is not None:
+        tags[MIC_TAG] = max(_time(hold["until"], "until"), tags.get(MIC_TAG, now))
+    return tags
 
 
 def under(tag: str, held: str) -> bool:
@@ -572,7 +607,7 @@ def board(conn: sqlite3.Connection, cards: dict[str, Card], now: datetime, zone:
     snoozed = _snoozed(conn, now)
     snoozed_decks = _snoozed_decks(conn, now)
     snoozed_tags = _snoozed_tags(conn, now)
-    resting = _resting(snoozed, snoozed_decks, snoozed_tags)
+    resting = _resting(snoozed, snoozed_decks, _resting_tags(conn, now))
     holds = _holds(conn)
     # Cards whose change request is still waiting for its edit, and cards edited since, which come back right after
     # the cards mid-session; an edited card mid-session goes among those.
@@ -769,113 +804,6 @@ def _send_change(
     return message["id"]
 
 
-class Review(Body):
-    nullable: ClassVar[frozenset[str]] = frozenset({"state_before", "comment", "answer"})
-    card_id: Annotated[str, Field(pattern=CARD_ID)]
-    rating: Annotated[StrictInt, Field(ge=1, le=4)]
-    reveal_ms: Annotated[StrictInt, Field(ge=0, le=86_400_000)]
-    rate_ms: Annotated[StrictInt, Field(ge=0, le=86_400_000)]
-    state_before: dict[str, Any] | None
-    state_after: dict[str, Any]
-    shown_in: Literal["between_steps", "back_to_back"]
-    # The card's version the page showed, 1 for the plain Front and Back. A rating a page queued before versions existed
-    # has none and is still saved, with the version unknown.
-    card_version: Annotated[StrictInt, Field(ge=1)] | None = None
-    looks_good: StrictBool
-    comment: Annotated[str, Field(min_length=1, max_length=4000)] | None
-    # What the user typed before the answer showed (FLASH-18), for a check of the cards. A rating a page queued
-    # before the answer box existed has none and is still saved.
-    answer: Annotated[str, Field(min_length=1, max_length=4000)] | None = None
-    reviewed_at: Annotated[str, Field(max_length=40)]
-
-
-class Change(Body):
-    card_id: Annotated[str, Field(pattern=CARD_ID)]
-    card_version: Annotated[StrictInt, Field(ge=1)]
-    comment: Annotated[str, Field(min_length=1, max_length=4000)]
-
-
-class EndHold(Body):
-    card_id: Annotated[str, Field(pattern=CARD_ID)]
-
-
-class UndoReview(Body):
-    card_id: Annotated[str, Field(pattern=CARD_ID)]
-    # The schedule the rating saved, so Undo leaves a rating made since on another page alone.
-    state_after: dict[str, Any]
-    # Whether the rating confirmed a new card, which Undo takes back.
-    looks_good: StrictBool
-
-
-class Seed(Body):
-    card_id: Annotated[str, Field(pattern=CARD_ID)]
-    state_after: dict[str, Any]
-    reviewed_at: Annotated[str, Field(max_length=40)]
-
-
-class Drop(Body):
-    card_id: Annotated[str, Field(pattern=CARD_ID)]
-    dropped: StrictBool
-
-
-class Status(Body):
-    card_id: Annotated[str, Field(pattern=CARD_ID)]
-    # The status the page showed, so a change made since on another page is not overwritten.
-    was: Literal["active", "suspended", "dropped"]
-    status: Literal["active", "suspended", "dropped"]
-
-
-class Less(Body):
-    kind: Literal["deck", "tag"]
-    # A deck folder name, or a tag such as "spanish::verbs", which holds the tags beneath it too.
-    name: Annotated[str, Field(min_length=1, max_length=200)]
-    less: StrictBool
-    # When the user pressed, in ms. Saves can arrive out of order on a slow connection or after a reload; the newest
-    # press stays.
-    at: Annotated[StrictInt, Field(gt=0)]
-
-
-class SnoozeTimes(Body):
-    nullable: ClassVar[frozenset[str]] = frozenset({"until", "ends"})
-    until: Annotated[str, Field(max_length=40)] | None
-    # The `until` of the snooze to end: Undo or a Waiting row ends only that snooze, not a later one.
-    ends: Annotated[str, Field(max_length=40)] | None
-
-
-class Snooze(SnoozeTimes):
-    card_id: Annotated[str, Field(pattern=CARD_ID)]
-    # The user's own words for when it comes back, with `until` the stand-in time while Claude reads them. Pages from
-    # before typed times send none.
-    words: SnoozeWords | None = None
-    # A wake of a typed snooze names its read: the read may have moved the snooze since the page last saw it, so
-    # `ends` alone would miss.
-    read_id: Annotated[str, Field(pattern=r"^[0-9a-f]{16}$")] | None = None
-
-
-class SnoozeDeck(SnoozeTimes):
-    # Any deck folder name; one with no cards is refused.
-    deck: Annotated[str, Field(min_length=1, max_length=200)]
-
-
-class SnoozeTag(SnoozeTimes):
-    # A tag such as "history::rome"; it holds the tags beneath it too. One no card has, itself or beneath it, is refused.
-    tag: Annotated[str, Field(min_length=1, max_length=200)]
-
-
-class NewToday(Body):
-    day: Annotated[str, Field(max_length=40)]
-    # Added to the stored count, so a page that read an older count adds its cards rather than setting fewer.
-    more: Annotated[StrictInt, Field(ge=0, le=1000)]
-    enough: StrictBool
-
-
-class Settings(Body):
-    nullable: ClassVar[frozenset[str]] = frozenset({"paused_until"})
-    shift: Annotated[StrictInt, Field(ge=-(len(NOTCHES) - 1), le=len(NOTCHES) - 1)]
-    back_to_back: StrictBool
-    paused_until: Annotated[str, Field(max_length=40)] | None
-
-
 def review(
     conn: sqlite3.Connection, deck: Deck, body: Review, checkouts_dir: Path, now: datetime, item_key: str,
 ) -> tuple[dict[str, Any], int | None]:
@@ -913,7 +841,7 @@ def review(
             message_id = _send_change(conn, card, body.card_version, body.rating, body.comment, item_id, checkouts_dir)
         if body.looks_good:
             set_field(deck.repo, card, "confirmed", now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                      f"Confirm {card.id} at its first review in Cockpit")
+                      f"Confirm {card.id} in Cockpit")
     return body.state_after, message_id
 
 
@@ -1028,6 +956,7 @@ def set_status(conn: sqlite3.Connection, deck: Deck, body: Status) -> None:
         if "dropped" in (body.was, body.status):
             kind = "drop" if body.status == "dropped" else "undrop"
             _log(conn, card.id, db.now_iso_ms(), kind, None, None, None, None, None, None, None)
+        _set_brought_back(conn, card.id, False)
         if body.status != "active":
             _clear_woken(conn, card.id)
             _set_brought_back(conn, card.id, False)
@@ -1063,7 +992,7 @@ def card_list(conn: sqlite3.Connection, cards: dict[str, Card], now: datetime, z
     stored = _stored(conn)
     snoozed = _snoozed(conn, now)
     snoozed_decks = _snoozed_decks(conn, now)
-    snoozed_tags = _snoozed_tags(conn, now)
+    snoozed_tags = _resting_tags(conn, now)
     resting = _resting(snoozed, snoozed_decks, snoozed_tags)
     started = _started_today(conn, cards, now, zone, unlimited)
     start = _review_day_start(now, zone)
@@ -1076,8 +1005,8 @@ def card_list(conn: sqlite3.Connection, cards: dict[str, Card], now: datetime, z
         listed.append({
             "id": card.id, "deck": card.deck, "status": card.status, "created": iso(card.created),
             "new": card.confirmed is None, "tags": list(card.tags),
-            "front": _markdown.render(front), "back": _markdown.render(back),
-            "explanation": _markdown.render(card.explanation),
+            "front": _html(front), "back": _html(back),
+            "explanation": _html(card.explanation),
             "state": stored.get(card.id), "snoozed_until": None if until is None else iso(until),
         })
     return {
@@ -1232,6 +1161,26 @@ def snooze_tag(conn: sqlite3.Connection, deck: Deck, body: SnoozeTag) -> None:
             _clear_woken(conn, woken.id)
 
 
+def no_mic(conn: sqlite3.Connection, deck: Deck, body: CardNoMic, now: datetime) -> None:
+    """The user pressed No mic on a card (SPEC VIEW-38), or Undo after it: the card's file gets or loses MIC_TAG, and
+    everything that needs a microphone rests until `until`."""
+    until = None if body.until is None else iso(_until(body.until, None))
+    card = deck.cards().get(body.card_id)
+    if card is None:
+        raise store.NotFound(f"no flashcard {body.card_id}")
+    with db.transaction(conn):
+        store.set_no_mic(conn, until, None, False, now)
+        if until is None:
+            conn.execute("DELETE FROM kv WHERE key = ?", (COUNTED_KEY,))
+        else:
+            db.kv_set(conn, COUNTED_KEY, db.now_iso())
+            _clear_woken(conn, body.card_id)
+        if (MIC_TAG in card.tags) != body.needs_mic:
+            tags = [*card.tags, MIC_TAG] if body.needs_mic else [tag for tag in card.tags if tag != MIC_TAG]
+            set_field(deck.repo, card, "tags", f"[{', '.join(tags)}]",
+                      f"{'Mark' if body.needs_mic else 'Undo marking'} {card.id} as needing a microphone in Cockpit")
+
+
 def snooze_deck(conn: sqlite3.Connection, deck: Deck, body: SnoozeDeck) -> None:
     """Keep every card of one deck out of reviews until `until`, or bring them back now with None."""
     at = _until(body.until, body.ends)
@@ -1319,137 +1268,12 @@ def save_new_today(conn: sqlite3.Connection, cards: dict[str, Card], unlimited: 
     return chosen
 
 
-def part(context: Context) -> Part:
-    """The flashcards part, for a setup with a [flashcards] table (parts.installed); a cards folder that is missing, or
-    is not the top folder of a git checkout, stops Cockpit at start."""
-    setup = config.setup().flashcards
-    if setup is None:
-        raise ValueError("the flashcards part needs a [flashcards] table in the setup")
-    if not setup.cards.is_dir():
-        raise config.SetupError(f"[flashcards].cards is {setup.cards}, which is not a folder; make it the cards' "
-                                "checkout, or leave the [flashcards] table out for no flashcards")
-    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=setup.cards, capture_output=True, text=True,
-                         timeout=30, check=False)
-    if top.returncode != 0 or Path(top.stdout.removesuffix("\n")).resolve() != setup.cards.resolve():
-        raise config.SetupError(f"[flashcards].cards is {setup.cards}, which is not the top folder of a git checkout; "
-                                "Cockpit commits the cards' changes there")
-    deck = Deck(setup.cards)
-    user = [Depends(context.user_only)]
-    conn = db.connect(context.db_path)
-    try:
-        create_tables(conn)
-        cut = cut_reads(conn)
-    finally:
-        conn.close()
-    if cut:
-        log.error("woke %d snoozed flashcards whose typed times a restart left unread", cut)
+@functools.cache
+def _page_deck(repo: Path) -> Deck:
+    return Deck(repo)
 
-    def read_words(card_id: str, read_id: str, words: SnoozeWords, started: datetime) -> None:
-        until, reason = None, ""
-        try:
-            until = snooze_words.read(words.text, ZoneInfo(words.tz), started, calendar(started))
-        except snooze_words.Unread as exc:
-            reason = str(exc)
-        except Exception:
-            log.exception("reading the flashcard snooze words %r failed", words.text)
-            reason = "Cockpit could not read the time"
-        conn = db.connect(context.db_path)
-        try:
-            settle_read(conn, card_id, read_id, until, reason)
-        finally:
-            conn.close()
 
-    def register(app: FastAPI) -> None:
-        @app.post("/api/flashcards/review", dependencies=user)
-        def post_review(body: Review, conn: Conn) -> dict[str, Any]:
-            state, message_id = review(conn, deck, body, context.checkouts_dir, datetime.now(UTC), setup.change_item)
-            if message_id is not None:
-                context.deliver(message_id)
-            return {"state": state}
-
-        @app.post("/api/flashcards/change", dependencies=user)
-        def post_change(body: Change, conn: Conn) -> dict[str, bool]:
-            context.deliver(send_change(conn, deck, body, context.checkouts_dir, setup.change_item))
-            return {"ok": True}
-
-        @app.post("/api/flashcards/end-hold", dependencies=user)
-        def post_end_hold(body: EndHold, conn: Conn) -> dict[str, bool]:
-            end_hold(conn, body)
-            return {"ok": True}
-
-        @app.post("/api/flashcards/undo-review", dependencies=user)
-        def post_undo_review(body: UndoReview, conn: Conn) -> dict[str, bool]:
-            undo_review(conn, deck, body)
-            return {"ok": True}
-
-        @app.post("/api/flashcards/seed", dependencies=user)
-        def post_seed(body: Seed, conn: Conn) -> dict[str, bool]:
-            seed(conn, deck, body)
-            return {"ok": True}
-
-        @app.post("/api/flashcards/drop", dependencies=user)
-        def post_drop(body: Drop, conn: Conn) -> dict[str, bool]:
-            drop(conn, deck, body)
-            return {"ok": True}
-
-        @app.post("/api/flashcards/snooze", dependencies=user)
-        def post_snooze(body: Snooze, background: BackgroundTasks, conn: Conn) -> dict[str, str | None]:
-            started = datetime.now(UTC)
-            read_id = snooze(conn, deck, body)
-            if read_id is not None and body.words is not None:
-                background.add_task(read_words, body.card_id, read_id, body.words, started)
-            # The page that sent the words knows its read by this id in the board's snooze_reads.
-            return {"read_id": read_id}
-
-        @app.post("/api/flashcards/snooze-deck", dependencies=user)
-        def post_snooze_deck(body: SnoozeDeck, conn: Conn) -> dict[str, bool]:
-            snooze_deck(conn, deck, body)
-            return {"ok": True}
-
-        @app.get("/api/flashcards/answers")
-        def get_answers(conn: Conn, since: Annotated[date, Query()]) -> list[dict[str, Any]]:
-            return answers(conn, deck.cards(), since)
-
-        @app.post("/api/flashcards/snooze-tag", dependencies=user)
-        def post_snooze_tag(body: SnoozeTag, conn: Conn) -> dict[str, bool]:
-            snooze_tag(conn, deck, body)
-            return {"ok": True}
-
-        @app.get("/cards")
-        def cards_page(request: Request) -> HTMLResponse:
-            return context.scoped_page(request, context.framed_page("cards.html"))
-
-        @app.get("/api/flashcards/cards", dependencies=user)
-        def get_cards(conn: Conn) -> dict[str, Any]:
-            return card_list(conn, deck.cards(), datetime.now(UTC), config.setup().timezone,
-                             setup.unlimited_decks)
-
-        @app.post("/api/flashcards/status", dependencies=user)
-        def post_status(body: Status, conn: Conn) -> dict[str, bool]:
-            set_status(conn, deck, body)
-            return {"ok": True}
-
-        @app.put("/api/flashcards/less", dependencies=user)
-        def put_less(body: Less, conn: Conn) -> dict[str, list[str]]:
-            return save_less(conn, deck.cards(), body)
-
-        @app.post("/api/flashcards/new-today", dependencies=user)
-        def post_new_today(body: NewToday, conn: Conn) -> dict[str, Any]:
-            return save_new_today(conn, deck.cards(), setup.unlimited_decks, body, datetime.now(UTC),
-                                  config.setup().timezone)
-
-        @app.put("/api/flashcards/settings", dependencies=user)
-        def put_settings(body: Settings, conn: Conn) -> dict[str, Any]:
-            return save_settings(conn, body)
-
-    def state(now: datetime, is_user: bool) -> dict[str, Any]:
-        if not is_user:
-            return {}
-        conn = db.connect(context.db_path)
-        try:
-            return {"flashcards": board(conn, deck.cards(), now, config.setup().timezone, setup.unlimited_decks)}
-        finally:
-            conn.close()
-
-    return Part(register=register, page_tags={"index.html": TAGS}, state=state,
-                first_scripts=("flashcards-first.js",))
+def page_fields(repo: Path, unlimited: frozenset[str], conn: sqlite3.Connection, now: datetime) -> dict[str, Any]:
+    """The part's fields of the user's /api/state. Each page worker keeps a deck of its own between reads, beside the
+    one the server's routes use, so a bad card file logs its error once in each."""
+    return {"flashcards": board(conn, _page_deck(repo).cards(), now, config.setup().timezone, unlimited)}

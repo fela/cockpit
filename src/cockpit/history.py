@@ -36,6 +36,7 @@ import re
 import signal
 import sqlite3
 import subprocess
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -62,6 +63,9 @@ STARTED_IDEA = "Started the sweeper's idea: "
 REPLY_CHARS = 20000
 # The background worker writes waiting summaries this often.
 PASS_SECONDS = 60
+# The backfill runs right after a start, beside the page's first builds, in the same interpreter: this pause after each
+# item leaves most of the time to them.
+BACKFILL_PAUSE_SECONDS = 0.01
 # Turns are read this often, on their own, so a session's reply reaches the user's page while summaries are being
 # written.
 TURNS_SECONDS = 10
@@ -416,11 +420,17 @@ def time_split(layers: dict[str, list[tuple[str, str]]], start: str, end: str) -
 def item_history(conn: sqlite3.Connection, item_id: int, now: datetime, working: set[str]) -> dict[str, Any]:
     """The item's history, oldest entry first. `working`: the sessions doing work now, whose turn under way
     counts as agent time. Asks for the summaries it lacks (`summaries`)."""
+    return _assembled(conn, item_id, now, working, store.mention_refs(conn))
+
+
+def _assembled(
+    conn: sqlite3.Connection, item_id: int, now: datetime, working: set[str], refs: render.Refs,
+) -> dict[str, Any]:
+    """item_history, with what the mentions in its replies link to (`refs`) already read."""
     item = db.row(conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone())
     if item is None:
         raise LookupError(f"item {item_id} does not exist")
     end_of_all = _iso(now)
-    refs = store.mention_refs(conn)
     steps = {
         record["id"]: dict(record)
         for record in conn.execute(
@@ -695,15 +705,17 @@ def _story(
     if len(entries) < 2 or not claude_writes():
         return None
     prefix = f"story:{item['id']}:"
+    # GLOB finds the prefix through the primary key; LIKE ignores case, so it would read every summary's text.
+    stories = prefix + "*"
     if not any(step["status"] == "open" and step["withdrawn_at"] is None for step in steps.values()):
         with db.transaction(conn):
             conn.execute(
-                "DELETE FROM summaries WHERE ref LIKE ? AND summary IS NULL AND failed IS NULL", (prefix + "%",)
+                "DELETE FROM summaries WHERE ref GLOB ? AND summary IS NULL AND failed IS NULL", (stories,)
             )
             written = conn.execute(
-                "SELECT summary, made_at FROM summaries WHERE ref LIKE ? AND summary IS NOT NULL"
+                "SELECT summary, made_at FROM summaries WHERE ref GLOB ? AND summary IS NOT NULL"
                 " ORDER BY at DESC, made_at DESC LIMIT 1",
-                (prefix + "%",),
+                (stories,),
             ).fetchone()
         if written is None:
             return None
@@ -719,14 +731,14 @@ def _story(
         if conn.execute("SELECT 1 FROM summaries WHERE ref = ?", (ref,)).fetchone() is None:
             # A story still waiting for an older history would only be replaced: drop it.
             conn.execute(
-                "DELETE FROM summaries WHERE ref LIKE ? AND summary IS NULL AND failed IS NULL", (prefix + "%",)
+                "DELETE FROM summaries WHERE ref GLOB ? AND summary IS NULL AND failed IS NULL", (stories,)
             )
         _ask(conn, ref, entries[-1]["at"], text)
         newest = conn.execute("SELECT summary, failed FROM summaries WHERE ref = ?", (ref,)).fetchone()
         written = conn.execute(
-            "SELECT summary, made_at FROM summaries WHERE ref LIKE ? AND summary IS NOT NULL"
+            "SELECT summary, made_at FROM summaries WHERE ref GLOB ? AND summary IS NOT NULL"
             " ORDER BY at DESC, made_at DESC LIMIT 1",
-            (prefix + "%",),
+            (stories,),
         ).fetchone()
     return {
         "summary": story_summary(written["summary"]) if written else None,
@@ -863,8 +875,10 @@ def backfill(conn: sqlite3.Connection, now: datetime) -> int:
         )
         if record["item_id"] is not None
     ]
+    refs = store.mention_refs(conn)
     for item_id in item_ids:
-        item_history(conn, item_id, now, set())
+        _assembled(conn, item_id, now, set(), refs)
+        time.sleep(BACKFILL_PAUSE_SECONDS)
     return len(item_ids)
 
 

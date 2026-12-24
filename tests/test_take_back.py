@@ -69,13 +69,13 @@ def test_take_back_says_where_the_unsent_words_were_going(world: World) -> None:
     # The page writes the box to that place again, also after a reload or in another tab.
     put_item(world, sessions=[SESSION_A])
     step = put_step(world)["step"]
-    target = {"new_cwd": str(world.checkout), "provider": "claude", "model": "claude-sonnet-5-5", "effort": "low"}
+    target = {"new_cwd": str(world.checkout), "provider": "claude", "model": "claude-sonnet-5-6", "effort": "low"}
     handed = world.client.post(f"/api/steps/{step['id']}/hand-off", json={"text": "Merge it"} | target, headers=world.user())
     assert handed.status_code == 200, handed.text
     returned = world.client.post(f"/api/steps/{step['id']}/return", json={}, headers=world.user()).json()
     assert returned["unsent_to"] == {
         "session_id": None, "new_cwd": str(world.checkout), "provider": "claude",
-        "options": {"model": "claude-sonnet-5-5", "effort": "low", "account": None},
+        "options": {"model": "claude-sonnet-5-6", "effort": "low", "account": None},
     }
 
 

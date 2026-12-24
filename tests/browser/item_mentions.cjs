@@ -5,8 +5,9 @@
 //   project's logo, or Cockpit's key on Cockpit's work;
 // - the step's mention names the item the step is on;
 // - pressing a mention opens that item on the card;
-// - a link to a task done before this week, opened in a tab of its own, shows that task on the card with no Search
-//   filter; so does a link to a task archived before this week, which the page does not hold, and a reload keeps it;
+// - a link to a task done before this week, opened in a tab of its own, shows that task's whole card, its links
+//   among it, with no Search filter; so does a press on its mention; a link to a task archived before this week,
+//   which the page does not hold, shows it on the card too, and a reload keeps it;
 // - at 1440 px, a pick in the sidebar or Your time made while the closed work answers a link wins; two quick presses
 //   on a task the page does not hold yet open it without "not on Cockpit"; Unarchive on a task done and archived
 //   before this week takes Unarchive off its card;
@@ -63,7 +64,8 @@ async function main() {
       { item_key: `note:mention-padding-${n}`, need: "read", ask: "Read the Tasks item" });
     const { step: stepped } = await call("POST", "/api/steps", AGENT,
       { item_key: steppedItem.key, need: "review", ask: "Check the export" });
-    const closed = await call("PUT", "/api/items", AGENT, { key: "note:mention-closed", title: "Fix list ordering" });
+    const closed = await call("PUT", "/api/items", AGENT, { key: "note:mention-closed", title: "Fix list ordering",
+      links: [{ label: "Download page for the files", url: "https://example.com/files" }] });
     await call("PUT", "/api/items", headers, { key: closed.key, stage: "done" });
     // Hide the finished fixture from the current week while retaining it for direct links.
     const { spawnSync } = require("node:child_process");
@@ -154,6 +156,26 @@ async function main() {
       };
       const done = await onCard(closedId, "Fix list ordering");
       check(`${width}px: a link to a task done earlier shows it on the card`, done.shown && !done.bar && !done.hash.startsWith("#find"), JSON.stringify(done));
+      // Its whole card, as Finished this week's tasks have, so the files its links lead to are a press away.
+      const whole = await page.locator("#next .item-card", { hasText: "Download page for the files" }).waitFor({ timeout: 15e3 })
+        .then(() => true, () => false);
+      check(`${width}px: the task done earlier shows its links on the card`, whole,
+        JSON.stringify(await page.evaluate(() => document.querySelector("#next")?.textContent.slice(0, 160))));
+      // A press on its mention opens the same whole card.
+      await page.goto(`${info.origin}/`);
+      await page.waitForFunction(() => ui.state);
+      const doneCount = () => page.evaluate(() => document.querySelector("#sidebar .sidebar-group.done .group-count")?.textContent || "none");
+      const countBefore = await doneCount();
+      await page.evaluate((id) => dispatchEvent(new CustomEvent("cockpit:open-item", { detail: id })), closedId);
+      const pressed = await page.locator("#next .item-card", { hasText: "Download page for the files" }).waitFor({ timeout: 15e3 })
+        .then(() => true, () => false);
+      check(`${width}px: a press on a task done earlier opens its whole card`, pressed,
+        JSON.stringify(await page.evaluate(() => document.querySelector("#next")?.textContent.slice(0, 160))));
+      // Finished this week counts only this week's tasks, also after the page opened an older one by its id.
+      const listed = { held: await page.evaluate((id) => ui.state.items.some((item) => item.id === id), closedId),
+        before: countBefore, after: await doneCount(), rows: await page.locator(`#sidebar li[data-item="${closedId}"]`).count() };
+      check(`${width}px: the task done earlier stays out of the list at the left`,
+        listed.held && listed.after === listed.before && listed.rows === 0, JSON.stringify(listed));
       await page.screenshot({ path: path.join(work, `item-mentions-done-${width}.png`) });
       const gone = await onCard(archived.id, "Drop the old export");
       check(`${width}px: a link to a task archived earlier shows it on the card`, gone.shown && !gone.bar && !gone.hash.startsWith("#find"), JSON.stringify(gone));

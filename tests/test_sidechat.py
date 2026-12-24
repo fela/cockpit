@@ -663,12 +663,12 @@ def test_last_model_skips_claude_codes_own_notes(transcripts) -> None:
     project = transcripts / "-p"
     project.mkdir(parents=True)
     entries = [
-        {"type": "assistant", "message": {"id": "m1", "model": "claude-sonnet-5-5", "content": []}},
+        {"type": "assistant", "message": {"id": "m1", "model": "claude-sonnet-5-6", "content": []}},
         {"type": "user", "message": {"content": "hi"}},
         {"type": "assistant", "message": {"id": "m2", "model": "<synthetic>", "content": []}},
     ]
     (project / f"{SESSION_B}.jsonl").write_text("".join(json.dumps(entry) + "\n" for entry in entries))
-    assert sessions.last_model(SESSION_B) == "claude-sonnet-5-5"
+    assert sessions.last_model(SESSION_B) == "claude-sonnet-5-6"
     assert sessions.last_model(SESSION_A) == ""
 
 

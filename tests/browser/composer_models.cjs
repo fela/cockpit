@@ -13,7 +13,7 @@ const ROOT = path.resolve(__dirname, "..", "..");
 const PYTHON = process.env.PYTHON || path.join(ROOT, ".venv", "bin", "python");
 const SOURCE = "22222222-2222-4222-8222-222222222222";
 const TARGET = "codex:33333333-3333-4333-8333-333333333333";
-const SETTINGS = { provider: "claude", model: "claude-sonnet-5-5", effort: "medium", speed: null };
+const SETTINGS = { provider: "claude", model: "claude-sonnet-5-6", effort: "medium", speed: null };
 const AGENT = { authorization: `Bearer ${"t".repeat(40)}`, "x-cockpit-as": "composer-models-browser", "content-type": "application/json" };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -63,7 +63,7 @@ async function main() {
         const resetAt = new Date(Date.now() + 3 * 3600e3).toISOString();
         const unavailable = { state: "limited", resets_at: resetAt, remaining_percent: 0, reason: "Synthetic usage limit" };
         const capacities = {
-          "claude-sonnet-5-5": { state: "available", resets_at: resetAt, remaining_percent: 80, reason: "Saved account has room" },
+          "claude-sonnet-5-6": { state: "available", resets_at: resetAt, remaining_percent: 80, reason: "Saved account has room" },
           "claude-opus-5-5": { state: "available", resets_at: resetAt, remaining_percent: 80, reason: "Another account has room" },
           "claude-haiku-5-5": { state: "available", resets_at: resetAt, remaining_percent: 80, reason: "Saved account has room" },
           "gpt-6.2-sol": { state: "low", resets_at: resetAt, remaining_percent: 5, reason: "Synthetic remaining usage" },
@@ -158,7 +158,7 @@ async function main() {
           if (kind === "session") {
             await area.waitFor();
             await area.focus();
-            await shown("Sonnet 5.5", "medium");
+            await shown("Sonnet 5.6", "medium");
             assert.equal(await page.evaluate(() => sessionView.id), SOURCE, "opening old source history does not follow a completed transfer");
             sourceSettings = { ...SETTINGS, model: "claude-opus-5-5", effort: "high", capacity: unavailable };
             await page.evaluate(async () => { await refresh(); });
@@ -171,7 +171,7 @@ async function main() {
             await pick("GPT-6.2 Sol", "high");
             await area.focus();
             await area.evaluate((el) => el.setSelectionRange(5, 12));
-            sourceSettings = { ...SETTINGS, capacity: capacities["claude-sonnet-5-5"] };
+            sourceSettings = { ...SETTINGS, capacity: capacities["claude-sonnet-5-6"] };
             await page.evaluate(async () => { await refresh(); });
             await shown("GPT-6.2 Sol", "high");
             assert.equal(await area.inputValue(), freshWords, "source settings refresh preserves a typed draft");
@@ -196,7 +196,7 @@ async function main() {
             assert.equal(await area.inputValue(), "", "capacity is visible before typing");
             const warning = composer.locator(".turn-capacity");
             await warning.waitFor({ state: "visible" });
-            assert.match(await warning.textContent(), /Sonnet 5\.5 is unavailable now.*(?:Change model to continue now|Choose another model), or wait/);
+            assert.match(await warning.textContent(), /Sonnet 5\.6 is unavailable now.*(?:Change model to continue now|Choose another model), or wait/);
             const resetWords = await page.evaluate((at) => when(new Date(at)), resetAt);
             assert((await warning.textContent()).includes(`Resets ${resetWords}.`), "warning shows the known local reset time");
             const red = await page.evaluate(() => {
@@ -210,7 +210,7 @@ async function main() {
             await page.screenshot({ path: path.join(shots, `composer-capacity-warning-${width}.png`) });
             await openPicker();
             await dialog.locator('[data-tab="claude"]').click();
-            const limited = choice("Sonnet 5.5");
+            const limited = choice("Sonnet 5.6");
             assert.equal(await limited.locator(".model-usage").textContent(), "Unavailable");
             await assertRed(limited.locator(".model-usage"), "a limited model says Unavailable in red");
             await dialog.locator('[data-tab="codex"]').click();
@@ -220,7 +220,7 @@ async function main() {
             await page.screenshot({ path: path.join(shots, `composer-capacity-menu-${width}.png`) });
             await page.keyboard.press("Escape");
             await dialog.waitFor({ state: "detached" });
-            await pick("Sonnet 5.5", null);
+            await pick("Sonnet 5.6", null);
             assert.equal(await warning.isVisible(), true, "choosing to wait on a limited model keeps the warning");
             const choose = (name) => pick(name, null);
             await choose("GPT-6.2 Sol");
@@ -246,12 +246,12 @@ async function main() {
           }
           const words = `Keep the weekly reminder context (${width} ${kind})`;
           await area.fill(words);
-          await shown(kind === "codex" ? "GPT-6.2 Sol" : "Sonnet 5.5", "medium");
+          await shown(kind === "codex" ? "GPT-6.2 Sol" : "Sonnet 5.6", "medium");
           assert.equal(await page.getByRole("menuitem", { name: "Hand to Codex", exact: true }).count(), 0);
           if (step) {
             const menu = page.locator(`#next > [data-step="${step.id}"]:not(.motion-ghost) .step-menu`);
             await menu.locator("summary").click();
-            assert.equal(await menu.locator(".menu-session .menu-name").first().textContent(), "Sonnet 5.5", "step menu leads with the current model");
+            assert.equal(await menu.locator(".menu-session .menu-name").first().textContent(), "Sonnet 5.6", "step menu leads with the current model");
             assert.equal(await menu.getByRole("menuitem", { name: "Hand to Codex", exact: true }).count(), 0);
             await menu.locator("summary").click();
           }
@@ -260,7 +260,7 @@ async function main() {
           assert.equal(await dialog.locator('[data-tab="claude"]').count(), 1);
           assert.equal(await dialog.locator('[data-tab="codex"]').count(), 1);
           await dialog.locator(`[data-tab="${kind === "codex" ? "codex" : "claude"}"]`).click();
-          assert.equal(await choice(kind === "codex" ? "GPT-6.2 Sol" : "Sonnet 5.5").getAttribute("aria-selected"), "true");
+          assert.equal(await choice(kind === "codex" ? "GPT-6.2 Sol" : "Sonnet 5.6").getAttribute("aria-selected"), "true");
           await page.screenshot({ path: path.join(shots, `composer-models-menu-${width}-${kind}.png`) });
           await page.keyboard.press("Escape");
           const cross = kind === "cross" || kind === "step";

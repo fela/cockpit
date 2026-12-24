@@ -157,7 +157,7 @@ login and managed restrictions, with the installed environment on PATH so agents
 can invoke `cockpit`. Cockpit explicitly starts and resumes threads with
 `workspace-write` and `on-request` approvals.
 
-New Claude sessions default to Opus 5.5 at high effort; new Codex sessions default
+New Claude sessions default to Opus 5.6 at high effort; new Codex sessions default
 to GPT-6.3 Astra at high effort. These defaults come from `MAIN_MODEL` and `SESSION_OPTIONS`
 in `config.py`, and `delivery.py` passes the selected model and effort explicitly.
 The new-session menu can override them. Registered Codex threads retain their

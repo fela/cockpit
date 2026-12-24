@@ -71,8 +71,8 @@ def test_steps_taken_to_the_top_count_in_the_table(world: World) -> None:
     assert (decide["created"], decide["taken to the top"]) == (5, 1)
     assert summary["by_source"][0]["taken to the top"] == 1
     text = cli.patterns_text(summary)
-    assert "withdrawn / reopened / snoozed / taken to the top / handed off" in text
-    assert "  decide: 5 / 0 / 0 / 0 / 0 / 0 / 0 / 1 / 0" in text
+    assert "withdrawn / reopened / snoozed / no mic / taken to the top / handed off" in text
+    assert "  decide: 5 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 1 / 0" in text
 
 
 def test_sweeps_carry_their_summary(world: World) -> None:

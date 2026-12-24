@@ -404,13 +404,16 @@
   else window.CockpitShell = api;
 })();
 
-// The board and every open view hold this key; it takes no room until a lasting state lights it.
+// The board and every open view hold this key; it takes no room until a lasting state lights it. Offline, its words
+// name the time on a phone, where the left bar and its offline band are out of view (SPEC UI-99).
 function offlineNoteKey() {
   const key = document.createElement("button");
   key.className = "button small ghost icon-only offline-note-key";
   key.type = "button";
   key.setAttribute("popovertarget", "offline-note");
-  key.append(Icons.icon("alert"));
+  const words = document.createElement("span");
+  words.className = "offline-key-words";
+  key.append(Icons.icon("alert"), words);
   key.addEventListener("click", () => {
     const note = document.getElementById("offline-note");
     const { left, bottom } = key.getBoundingClientRect();

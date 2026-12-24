@@ -4,14 +4,17 @@ import dataclasses
 import json
 import sqlite3
 import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+from fastapi.testclient import TestClient
 
-from cockpit import cli, config, db, flashcards, parts
-from tests.conftest import World, build_every_route
+from cockpit import cli, config, db, flashcards, flashcards_part, parts, sessions, snooze_words, views
+from cockpit.app import create_app
+from tests.conftest import ORIGIN, World, build_every_route
 from tests.test_api import put_item
 from tests.test_cli import route_cli_to
 from tests.test_parts import client
@@ -73,6 +76,37 @@ def board(world: World) -> dict:
     response = world.client.get("/api/state", headers=world.user())
     assert response.status_code == 200, response.text
     return response.json()["flashcards"]
+
+
+def test_the_page_worker_reads_the_flashcards_and_the_server_reads_no_card_file(fc_world: World, cards: Path,
+                                                                                monkeypatch) -> None:
+    write_card(cards, "founding-date", confirmed="2026-12-01T10:00:00Z")
+    inline = board(fc_world)
+    assert "founding-date" in json.dumps(inline)
+    pool = views.Pool(config.SETUP_PATH, parts.PACKAGE, sessions.PROJECTS_DIR)
+    try:
+        app = create_app(fc_world.settings, fc_world.deliverer, fc_world.cache, fc_world.spend_index,
+                         fc_world.codex_index, parts.installed(), pool.read)
+        browser = TestClient(app, base_url=ORIGIN)
+        browser.cookies = fc_world.client.cookies
+
+        def read_here(self: flashcards.Deck) -> dict:
+            raise AssertionError("the server's own thread read the card files")
+
+        monkeypatch.setattr(flashcards.Deck, "cards", read_here)
+        assert browser.get("/api/state", headers=fc_world.user()).json()["flashcards"] == inline
+        write_card(cards, "founding-date", confirmed="2026-12-01T10:00:00Z", status="suspended")
+        # Either worker may answer, and each keeps a deck of its own.
+        for _ in range(4):
+            assert "founding-date" not in json.dumps(browser.get("/api/state", headers=fc_world.user()).json()["flashcards"])
+        assert "flashcards" not in browser.get("/api/state", headers=fc_world.agent()).json()
+    finally:
+        pool.stop()
+
+
+def test_the_flashcards_module_imports_without_the_web_app() -> None:
+    code = "import sys, cockpit.flashcards; print(sorted({'cockpit.app', 'fastapi', 'pydantic'} & set(sys.modules)))"
+    assert subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True).stdout == "[]\n"
 
 
 def fsrs(state: int, due: datetime, last: datetime | None = None) -> dict:
@@ -284,6 +318,26 @@ def test_board_orders_due_cards_and_paces_them(cards: Path, tmp_path: Path) -> N
     assert flashcards.board(conn, deck.cards(), NOW, ZONE, UNLIMITED)["ready"] is True
 
 
+def test_board_renders_each_card_text_once_and_shows_an_edited_card_new(cards: Path, tmp_path: Path,
+                                                                        monkeypatch) -> None:
+    path = write_card(cards, "rome", why="Twins.")
+    conn = db.connect(tmp_path / "cockpit.db")
+    db.migrate(conn)
+    flashcards.create_tables(conn)
+    deck = flashcards.Deck(cards)
+    rendered: list[str] = []
+    render = flashcards._markdown.render
+    monkeypatch.setattr(flashcards._markdown, "render", lambda text: rendered.append(text) or render(text))
+    flashcards._html.cache_clear()
+    first = flashcards.board(conn, deck.cards(), NOW, ZONE, UNLIMITED)["cards"][0]
+    assert flashcards.board(conn, deck.cards(), NOW, ZONE, UNLIMITED)["cards"][0] == first
+    assert sorted(rendered) == ["Romulus.", "Twins.", "Who founded *Rome*?"]
+    path.write_text(card_text("rome", "history", why="Twins.", back="Romulus and Remus."), encoding="utf-8")
+    edited = flashcards.board(conn, deck.cards(), NOW, ZONE, UNLIMITED)["cards"][0]
+    assert (edited["front"], edited["back"]) == (first["front"], "<p>Romulus and Remus.</p>\n")
+    assert rendered[3:] == ["Romulus and Remus."]
+
+
 def test_a_learning_card_from_an_earlier_session_waits_for_the_pace(cards: Path, tmp_path: Path) -> None:
     # Rated Again last night and due a minute later: the morning after, it is a due card like any other. A card rated
     # minutes ago comes first, and it too waits for the pace, so Fewer holds right after cards back to back.
@@ -369,7 +423,7 @@ def test_a_deck_or_tag_set_to_less_often_gets_fewer_turns(cards: Path, tmp_path:
     assert shown_ids(conn, deck) == ["es-v1", "rome-a", "it-a", "es-g1", "rome-b", "es-v2", "es-g2"]
 
     def less(kind: str, name: str, on: bool, at: int) -> dict[str, list[str]]:
-        return flashcards.save_less(conn, deck.cards(), flashcards.Less(kind=kind, name=name, less=on, at=at))
+        return flashcards.save_less(conn, deck.cards(), flashcards_part.Less(kind=kind, name=name, less=on, at=at))
 
     assert less("deck", "spanish", True, 2000) == {"decks": ["spanish"], "tags": []}
     assert shown_ids(conn, deck) == ["rome-a", "it-a", "rome-b", "es-v1", "es-g1", "es-v2", "es-g2"]
@@ -405,7 +459,7 @@ def test_new_cards_take_their_slots_mixed_and_the_cards_page_has_their_order(car
 
     # history takes no slot, and a card made after now waits.
     assert new_order() == ["es-g1", "it-a", "es-v1", "it-b", "es-g2"]
-    flashcards.save_less(conn, deck.cards(), flashcards.Less(kind="deck", name="spanish", less=True, at=1000))
+    flashcards.save_less(conn, deck.cards(), flashcards_part.Less(kind="deck", name="spanish", less=True, at=1000))
     # Spanish waits three turns, so Italian's two go first.
     assert new_order() == ["it-a", "it-b", "es-g1", "es-v1", "es-g2"]
     # A card started today keeps the slots after it where they were.
@@ -447,7 +501,7 @@ def test_a_less_often_tag_keeps_its_turns_review_after_review(cards: Path, tmp_p
     for card_id in known:
         conn.execute("INSERT INTO flashcard_states VALUES (?, ?, '', '')", (card_id, flashcards.json.dumps(
             fsrs(2, NOW - timedelta(minutes=1), NOW - timedelta(days=5)))))
-    flashcards.save_less(conn, known, flashcards.Less(kind="tag", name="lang::es::grammar", less=True, at=1000))
+    flashcards.save_less(conn, known, flashcards_part.Less(kind="tag", name="lang::es::grammar", less=True, at=1000))
     turns = {tag: 0 for _, tag in groups}
     for _ in range(120):
         card = known[flashcards.board(conn, known, NOW, ZONE, UNLIMITED)["cards"][0]["id"]]
@@ -478,7 +532,7 @@ def test_a_less_often_tag_leaves_its_deck_its_share(cards: Path, tmp_path: Path)
     for card_id in known:
         conn.execute("INSERT INTO flashcard_states VALUES (?, ?, '', '')", (card_id, flashcards.json.dumps(
             fsrs(2, NOW - timedelta(minutes=1), NOW - timedelta(days=5)))))
-    flashcards.save_less(conn, known, flashcards.Less(kind="tag", name="lang::pt::grammar", less=True, at=1000))
+    flashcards.save_less(conn, known, flashcards_part.Less(kind="tag", name="lang::pt::grammar", less=True, at=1000))
     turns = {tag: 0 for _, tag in groups}
     for _ in range(100):
         card = known[flashcards.board(conn, known, NOW, ZONE, UNLIMITED)["cards"][0]["id"]]
@@ -727,7 +781,7 @@ def test_review_saves_state_logs_and_confirms_with_looks_good(fc_world: World, c
     body = review_body("fresh", looks_good=True)
     assert post(fc_world, "review", body) == {"state": body["state_after"]}
     assert flashcards.parse(cards, cards / "cards/history/fresh.md").confirmed is not None
-    assert "Confirm fresh at its first review in Cockpit" in git(cards, "log", "-1", "--format=%s")
+    assert "Confirm fresh in Cockpit" in git(cards, "log", "-1", "--format=%s")
     assert git(cards, "status", "--porcelain") == ""
     shown = board(fc_world)
     assert shown["cards"] == [] and shown["due"] == 0
@@ -955,6 +1009,8 @@ def test_a_card_waiting_for_its_change_comes_back_on_a_press_or_leaves_with_a_dr
 def test_a_new_card_brought_back_from_its_change_shows_past_the_day_s_limit(fc_world: World, cards: Path,
                                                                             monkeypatch) -> None:
     monkeypatch.setattr(flashcards, "NEW_PER_DAY", 1)
+    # Delivery moves the first request to a new session and refuses the second while it does; this test is on the cards.
+    monkeypatch.setattr(fc_world.deliverer, "start", lambda *_: None)
     put_item(fc_world, key=SESSION_KEY, title="Flashcards", sessions=["0b7a2c4e-1f3d-4e5a-9b6c-7d8e9f0a1b2c"])
     write_card(cards, "it-a", deck="italian", created="2026-12-01T10:00:00Z")
     write_card(cards, "it-b", deck="italian", created="2026-12-02T10:00:00Z")
@@ -1007,6 +1063,10 @@ def test_undo_brings_a_brought_back_card_back_past_the_day_s_limit(fc_world: Wor
     post(fc_world, "snooze", {"card_id": "it-a", "until": until, "ends": None})
     post(fc_world, "snooze", {"card_id": "it-a", "until": None, "ends": until})
     assert [{"id": card["id"]} for card in board(fc_world)["cards"]] == shown
+    # Bring back on the Cards page is a status change, which ends the pass.
+    post(fc_world, "drop", {"card_id": "it-a", "dropped": True})
+    post(fc_world, "status", {"card_id": "it-a", "was": "dropped", "status": "active"})
+    assert board(fc_world)["cards"] == []
 
 
 def test_the_ask_for_more_new_cards_leaves_out_a_brought_back_card(fc_world: World, cards: Path, monkeypatch) -> None:
@@ -1284,11 +1344,43 @@ def test_snooze_tag_keeps_the_tag_and_those_beneath_it_out(fc_world: World, card
     assert shown["cards"][0]["tags"] == ["history::rome::empire", "needs::text"] and shown["snoozed_tags"] == []
 
 
+def test_no_mic_rests_the_cards_that_need_one_and_marks_the_card_it_was_pressed_on(fc_world: World, cards: Path) -> None:
+    write_card(cards, "spoken", created="2026-11-01T10:00:00Z", tags="[history::rome, needs::text]")
+    write_card(cards, "dictation", created="2026-11-02T10:00:00Z", tags="[needs::audio-in]")
+    write_card(cards, "rome", created="2026-11-03T10:00:00Z", tags="[needs::text]")
+    until = flashcards.iso(datetime.now(UTC) + timedelta(hours=3))
+    path = next(cards.rglob("spoken.md"))
+    assert post(fc_world, "no-mic", {"card_id": "spoken", "until": until, "needs_mic": True}) == {"ok": True}
+    assert "tags: [history::rome, needs::text, needs::audio-in]" in path.read_text() and git(cards, "status", "--porcelain") == ""
+    shown = board(fc_world)
+    assert [card["id"] for card in shown["cards"]] == ["rome"] and shown["snoozed_tags"] == []
+    state = fc_world.client.get("/api/state", headers=fc_world.user()).json()
+    assert state["no_mic"]["until"] == until
+    # Undo ends the hold and takes the mark off again, and the card that had it keeps it.
+    post(fc_world, "no-mic", {"card_id": "spoken", "until": None, "needs_mic": False})
+    assert "tags: [history::rome, needs::text]" in path.read_text()
+    assert [card["id"] for card in board(fc_world)["cards"]] == ["spoken", "dictation", "rome"]
+    post(fc_world, "no-mic", {"card_id": "nobody", "until": until, "needs_mic": True}, 404)
+    assert fc_world.client.get("/api/state", headers=fc_world.user()).json()["no_mic"] is None
+
+
+def test_no_mic_marks_a_card_whose_file_has_no_tags_line(fc_world: World, cards: Path) -> None:
+    path = write_card(cards, "spoken")
+    path.write_text(path.read_text().replace("tags: []\n", ""))
+    git(cards, "commit", "-q", "-am", "Leave out the optional tags")
+    until = flashcards.iso(datetime.now(UTC) + timedelta(hours=3))
+    post(fc_world, "no-mic", {"card_id": "spoken", "until": until, "needs_mic": True})
+    assert "related: []\ntags: [needs::audio-in]\n---\n" in path.read_text() and git(cards, "status", "--porcelain") == ""
+    assert board(fc_world)["cards"] == []
+    post(fc_world, "no-mic", {"card_id": "spoken", "until": None, "needs_mic": False})
+    assert [(card["id"], card["tags"]) for card in board(fc_world)["cards"]] == [("spoken", [])]
+
+
 def test_a_typed_time_moves_the_snooze_once_read(fc_world: World, cards: Path, monkeypatch) -> None:
     write_card(cards, "first")
     stand_in = flashcards.iso(datetime.now(UTC) + timedelta(minutes=30))
     read_at = datetime.now(UTC).replace(microsecond=0) + timedelta(days=2)
-    monkeypatch.setattr(flashcards.snooze_words, "read", lambda text, zone, now, events: read_at)
+    monkeypatch.setattr(snooze_words, "read", lambda text, zone, now, events: read_at)
     words = {"text": "the day after tomorrow", "tz": "Europe/Amsterdam"}
     read_id = post(fc_world, "snooze", {"card_id": "first", "until": stand_in, "ends": None, "words": words})["read_id"]
     shown = board(fc_world)
@@ -1306,9 +1398,9 @@ def test_a_typed_time_moves_the_snooze_once_read(fc_world: World, cards: Path, m
     assert shown["snoozed"] == [] and shown["snooze_reads"] == {}
 
     def unread(text, zone, now, events):
-        raise flashcards.snooze_words.Unread("no time in that")
+        raise snooze_words.Unread("no time in that")
 
-    monkeypatch.setattr(flashcards.snooze_words, "read", unread)
+    monkeypatch.setattr(snooze_words, "read", unread)
     post(fc_world, "snooze", {"card_id": "first", "until": stand_in, "ends": None, "words": {"text": "soonish", "tz": "UTC"}})
     shown = board(fc_world)
     assert [card["id"] for card in shown["cards"]] == ["first"] and shown["snoozed"] == []
@@ -1323,19 +1415,19 @@ def test_a_read_the_user_overtook_or_a_restart_cut_changes_nothing_or_wakes(fc_w
     write_card(cards, "first")
     deck = flashcards.Deck(cards)
     stand_in = flashcards.iso(datetime.now(UTC) + timedelta(minutes=30))
-    words = flashcards.SnoozeWords(text="tonight", tz="UTC")
+    words = flashcards_part.SnoozeWords(text="tonight", tz="UTC")
     conn = db.connect(fc_world.db_path)
     try:
-        read_id = flashcards.snooze(conn, deck, flashcards.Snooze(card_id="first", until=stand_in, ends=None, words=words))
+        read_id = flashcards.snooze(conn, deck, flashcards_part.Snooze(card_id="first", until=stand_in, ends=None, words=words))
         assert read_id is not None
         assert board(fc_world)["snoozed"][0]["reading"] is True
         # The user snoozed it again meanwhile: that snooze stands.
         later_until = flashcards.iso(datetime.now(UTC) + timedelta(days=3))
-        flashcards.snooze(conn, deck, flashcards.Snooze(card_id="first", until=later_until, ends=None))
+        flashcards.snooze(conn, deck, flashcards_part.Snooze(card_id="first", until=later_until, ends=None))
         flashcards.settle_read(conn, "first", read_id, datetime.now(UTC) + timedelta(hours=5), "")
         assert board(fc_world)["snoozed"][0]["until"] == later_until
         # A restart while reading wakes the card, with the reason.
-        flashcards.snooze(conn, deck, flashcards.Snooze(card_id="first", until=stand_in, ends=None, words=words))
+        flashcards.snooze(conn, deck, flashcards_part.Snooze(card_id="first", until=stand_in, ends=None, words=words))
         assert flashcards.cut_reads(conn) == 1
         shown = board(fc_world)
         assert shown["snoozed"] == [] and shown["snooze_reads"]["first"]["reason"] == flashcards.READ_CUT
@@ -1414,7 +1506,7 @@ def test_without_a_flashcards_table_cockpit_has_no_flashcards(world: World, tmp_
 
 
 def test_with_a_flashcards_table_the_part_loads_and_tags_its_pages(fc_world: World) -> None:
-    assert flashcards.part in parts.installed()
+    assert flashcards_part.part in parts.installed()
     page = fc_world.client.get("/", headers=fc_world.user()).text
     for name in ("flashcards.css", "flashcards.js", "flashcards-first.js", "fsrs.js"):
         assert f"/static/{name}" in page, name

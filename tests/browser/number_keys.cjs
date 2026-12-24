@@ -215,6 +215,13 @@ async function main() {
       await page.locator("#next .secret-box .secret-value").press("Escape");
       await page.locator("#next .secret-box").waitFor({ state: "detached" });
       await page.locator("#next .ask, #next h1").first().click();
+      // A close reason that Cancel folded away is unsent too, also on a snoozed step opened from Waiting, where ui.next is null.
+      await page.evaluate((id) => { ui.drafts.set(`close:${id}`, "half a reason"); ui.next = null; }, step);
+      await page.keyboard.press("2");
+      await sleep(400);
+      const reason = await toastNow();
+      check(posts.length === 0 && reason.includes("Keys paused"), `${at}: with a close reason left, 2 presses nothing (${JSON.stringify(reason)} ${JSON.stringify(posts)})`);
+      await page.evaluate((id) => { ui.drafts.delete(`close:${id}`); render(false); }, step);
       const sent = page.waitForRequest((each) => each.method() === "POST" && (each.postData() || "").includes(ANSWERS[1]), { timeout: 10e3 })
         .then(() => true, () => false);
       await page.keyboard.press("2");

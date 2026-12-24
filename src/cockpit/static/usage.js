@@ -1222,7 +1222,7 @@ function draw() {
   if (document.getElementById("spend-more").open) renderTables();
   fill("spend-method",
     `Claude Code's and Codex's calls, read from their session files on the host; this week begins when the earlier of the Claude accounts' current weeks began. `
-    + `List prices per million tokens on Opus 5.5: $4 input, $20 output, $0.20 for a cache read. `
+    + `List prices per million tokens on Opus 5.6: $4 input, $20 output, $0.20 for a cache read. `
     + `The weekly share is an estimate using ${dollars(data.week_list_usd)} of list-price use as its reference budget. A turn runs from one prompt to the next; a subagent's calls count in the turn it started in, `
     + `and so does the work after a background command or subagent finished and woke the session.\n\n${MISS_DEFINITION}`);
   showBanners(data.unpriced_models.length > 0

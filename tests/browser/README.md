@@ -529,7 +529,9 @@ error. Every press on the page then waits for it and never reaches Cockpit.
 - once the start-up deadline of ten seconds passes, the store stops with one logged error, and the waiting edit and
   read go to Cockpit;
 - a storage that opens after the deadline is closed again, and nothing is read from it;
-- a storage that opens in time starts as before, and logs nothing when the deadline time comes.
+- a storage that opens in time starts as before, and logs nothing when the deadline time comes;
+- the Sign out button deletes the sign-in's storage on the device and signs out of Cockpit also when `localStorage` is
+  full. Pressed offline, it still keeps the mark that finishes the sign-out on the next visit.
 
 `offline_hung_storage.cjs` checks the step's action on the main page in Chromium, against `serve_keyboard.py`
 (needing the same things as above). It calls Cockpit's Done route through `api()`, the page's save call that asks
@@ -990,6 +992,20 @@ node tests/browser/cockpit_tag.cjs
 ```
 
 It prints one line per check, exits 0 when all passed, and saves a screenshot of the page's top per width and theme.
+
+## A closed step gives way to its task's open step
+
+`left_step_same_task.cjs` (SPEC NEXT-70) checks on `serve_preview.py`, at 1280 and 390 px, that a step an agent
+closes while the user has a draft and a file in its box shows on Next up as "Left your queue"; that once the session
+asks the task's next question, the card shows that open step with the draft and file moved into its box, and Send
+goes to it; and that when the step closes while the user is still typing in its box, Send there sends nothing, shows
+the task's open step with the words, and the next Send goes to that step. It saves `left-*.png` and `open-*.png`.
+`left_step_same_task_state.cjs` checks the same rules without a server, including a card showing another task and a box
+holding only files.
+
+```
+node tests/browser/left_step_same_task.cjs
+```
 
 ## Screenshots
 

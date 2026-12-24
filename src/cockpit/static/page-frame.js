@@ -423,6 +423,9 @@
       if (target) target.scrollIntoView({ block: "center", behavior: "smooth" });
     } else if (message.type === "unselect") {
       getSelection().removeAllRanges();
+    } else if (message.type === "rest") {
+      // The layer closed and keeps the page, hidden, to open again: its sound stops, as it would with the page gone.
+      for (const media of document.querySelectorAll("audio, video")) media.pause();
     }
   });
 

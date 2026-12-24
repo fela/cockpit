@@ -104,14 +104,14 @@ CLAUDE_COMMAND = HOME / ".local" / "bin" / "claude"
 # The model every Claude session's own conversation runs on: Cockpit starts sessions and explains calls with it, and
 # the page warns about a session that answers on any other (SPEC SESSION-20). A full name rather than an alias such
 # as `opus`, which Claude Code points at whichever model is newest, so a change of model is a change here.
-MAIN_MODEL = "claude-opus-5-5"
+MAIN_MODEL = "claude-opus-5-6"
 # What the user may pick for a new session (SPEC SESSION-22), per provider: its models as (full name, label), the
 # default first, and its reasoning efforts, the default named apart. Claude's default is MAIN_MODEL at high effort
 # (SESSION-2); Codex's is the first model listed below, also at high effort, at Standard speed.
 SESSION_OPTIONS: dict[str, dict[str, Any]] = {
     "claude": {
-        "models": [(MAIN_MODEL, "Opus 5.5"), ("claude-fable-5-2", "Fable 5.2"), ("claude-sonnet-5-5", "Sonnet 5.5"),
-                   ("claude-haiku-5-5", "Haiku 5.5")],
+        "models": [(MAIN_MODEL, "Opus 5.6"), ("claude-opus-5-5", "Opus 5.5"), ("claude-fable-5-2", "Fable 5.2"),
+                   ("claude-sonnet-5-6", "Sonnet 5.6"), ("claude-haiku-5-5", "Haiku 5.5")],
         "efforts": ["low", "medium", "high", "xhigh", "max"],
         "effort": "high",
     },
@@ -148,6 +148,8 @@ MODEL_RELEASED: dict[str, str] = {
     "claude-sonnet-5-5": "2026-09-28",
     "claude-haiku-5-5": "2026-10-07",
     "claude-fable-5-2": "2026-11-09",
+    "claude-opus-5-6": "2026-12-21",
+    "claude-sonnet-5-6": "2026-12-21",
     "gpt-6-luna": "2026-09-22",
     "gpt-6.1-terra": "2026-10-26",
     "gpt-6.2-sol": "2026-11-17",

@@ -26,7 +26,8 @@ function world({ online = true, values = new Map(), scoped = true, helper = fals
   } } };
   let uuid = 0;
   const context = vm.createContext({ document, navigator, TypeError, Error, AbortController, Headers,
-    BroadcastChannel: class { constructor() { channels.push(this); } postMessage(data) { for (const channel of channels) if (channel !== this) channel.onmessage?.({ data }); } },
+    BroadcastChannel: class { constructor() { channels.push(this); } postMessage(data) { for (const channel of channels) if (channel !== this) channel.onmessage?.({ data }); }
+      close() { channels.splice(channels.indexOf(this), 1); } },
     Date: class extends Date { static now() { return NOW; } }, performance, console: { error() {}, warn() {} },
     crypto: { randomUUID: () => `uuid-${++uuid}` }, location: { origin: "http://example.test", pathname: "/" },
     localStorage: { get length() { return values.size; }, key: (i) => [...values.keys()][i] ?? null,
@@ -50,6 +51,7 @@ function world({ online = true, values = new Map(), scoped = true, helper = fals
   return { context, values, calls, reports, document, navigator, events,
     start: () => document.dispatchEvent(new Event("DOMContentLoaded")),
     clear: () => events.dispatchEvent(new Event("cockpit:offline-cleared")),
+    cache: (type) => events.dispatchEvent(Object.assign(new Event(type), { persisted: true })),
     send: (url, method = "POST", body = "{}") => context.sendAction(url, { method, body, credentials: "same-origin", headers: { "content-type": "application/json" } }, 30000, null) };
 }
 async function until(check) { for (let n = 0; n < 30 && !check(); n++) await tick(); assert.ok(check()); }
@@ -266,6 +268,32 @@ async function until(check) { for (let n = 0; n < 30 && !check(); n++) await tic
   assert.equal(changedCookie.values.size, 0);
   console.log("pass: sign-out conceals helper text; each helper action verifies the lease before sending");
 
+  // A page in the back-forward cache stops listening, so a sign-out or another sign-in meanwhile reaches it only through
+  // the check it makes on coming back.
+  let signedIn = true;
+  const backHelper = world({ helper: true, session: () => signedIn ? reply({ user: USER, until: UNTIL }) : reply({}, 401) });
+  backHelper.cache("pagehide");
+  backHelper.cache("pageshow");
+  await tick();
+  assert.notEqual(backHelper.document.body.children[0].id, "offline-lock");
+  backHelper.cache("pagehide");
+  signedIn = false;
+  backHelper.cache("pageshow");
+  await until(() => backHelper.document.body.children[0].id === "offline-lock");
+  const ownedHelper = world({ helper: true, online: false, values: new Map([["cockpit.offline-owner", `${USER}-${UNTIL}`]]) });
+  ownedHelper.cache("pagehide");
+  ownedHelper.values.delete("cockpit.offline-owner");
+  ownedHelper.cache("pageshow");
+  assert.equal(ownedHelper.document.body.children[0].id, "offline-lock");
+  assert.equal(ownedHelper.calls.length, 0);
+  const keptOwner = world({ helper: true, online: false, values: new Map([["cockpit.offline-owner", `${USER}-${UNTIL}`]]) });
+  keptOwner.cache("pagehide");
+  keptOwner.values.set("cockpit.offline-ended", `${USER}-${UNTIL}`);
+  keptOwner.cache("pageshow");
+  assert.equal(keptOwner.document.body.children[0].id, "offline-lock", "a sign-out that left the device's owner in place did not conceal the helper");
+  assert.equal(keptOwner.calls.length, 0);
+  console.log("pass: back from the cache, a helper whose sign-in ended meanwhile conceals its writing at once");
+
   const delayedChannels = [];
   const currentHelper = world({ helper: true, channels: delayedChannels, lease: UNTIL + 1, session: { user: USER, until: UNTIL + 1 } });
   world({ helper: true, channels: delayedChannels, session: { user: USER, until: UNTIL + 1 } });
@@ -294,4 +322,18 @@ async function until(check) { for (let n = 0; n < 30 && !check(); n++) await tic
   cancelledReplay.clear(); await tick(); await tick();
   assert.equal(cancelledReplay.values.size, 0); assert.equal(restored, 0);
   console.log("pass: auth clearing during replay never resurrects its queue or restores another session's draft");
+
+  // One route refuses an action with a 403 while the sign-in holds, then again after it ended.
+  let ended = false;
+  const refusing = world({ values: new Map([[prefix() + "old", saved(1)]]),
+    session: () => ended ? reply({ detail: "sign in first" }, 401) : reply({ user: USER, until: UNTIL }),
+    fetchAction: async (url) => url === "/api/items/5" ? reply({ detail: "writes from the browser must come from Cockpit's own page" }, 403) : reply() });
+  assert.equal((await refusing.send("/api/items/5", "PATCH")).response.status, 403);
+  assert.ok(refusing.values.has(prefix() + "old"), "a refusal while the sign-in held erased the queued actions");
+  await refusing.send("/api/items/6", "PATCH");
+  ended = true;
+  assert.equal((await refusing.send("/api/items/5", "PATCH")).response.status, 403);
+  assert.equal(refusing.values.size, 0, "a refusal after the sign-in ended kept its queued actions");
+  await assert.rejects(refusing.send("/api/items/6", "PATCH"), /sign in again|sign-in ended/);
+  console.log("pass: a 403 clears the queued actions only once Cockpit says the sign-in ended");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

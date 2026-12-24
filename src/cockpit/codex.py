@@ -273,12 +273,24 @@ def refused_sign_in(answer: dict[str, Any] | None) -> bool:
 
 def parse_resets(block: dict[str, Any] | None, now: datetime) -> dict[str, Any] | None:
     """Codex's `rateLimitResetCredits` block in the shape resets.known gives, each credit one full reset of the week
-    that can be spent at any time. None when details are unavailable or the shape is invalid."""
+    that can be spent at any time. None when Codex gives no block or the shape is invalid."""
     try:
-        credits = None if block is None else block["credits"]
-        # Codex may report the available count without providing credit detail rows.
-        if credits is None:
+        if block is None:
             return None
+        credits = block["credits"]
+        # Null credits mean Codex knows only how many are left; the count still replaces a reading of a spent reset.
+        if credits is None:
+            count = block["availableCount"]
+            if not isinstance(count, int):
+                raise TypeError(f"availableCount is a {type(count).__name__}")
+            return {
+                "read_at": now.isoformat(),
+                "grants": [{
+                    "label": "Full reset", "left": count, "total": count, "ends_at": None,
+                    "usable_now": True, "needs_limit": False, "paused": False, "clears": ["seven_day"],
+                }] if count else [],
+                "cooldown_until": None,
+            }
         if not isinstance(credits, list):
             raise TypeError(f"credits is a {type(credits).__name__}")
         return {
@@ -286,7 +298,7 @@ def parse_resets(block: dict[str, Any] | None, now: datetime) -> dict[str, Any] 
             "grants": [
                 {
                     "label": credit["title"], "left": 1, "total": 1,
-                    "ends_at": datetime.fromtimestamp(credit["expiresAt"], UTC).isoformat(),
+                    "ends_at": None if credit["expiresAt"] is None else datetime.fromtimestamp(credit["expiresAt"], UTC).isoformat(),
                     "usable_now": True, "needs_limit": False, "paused": False, "clears": ["seven_day"],
                 }
                 for credit in credits

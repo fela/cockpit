@@ -3,7 +3,7 @@
 A live session (its process runs) gets the text over its messaging socket: an
 idle session starts a turn, a busy one reads it between tool calls. A stopped
 session is resumed in the background with the text as its prompt. A new
-session is started in the background in the chosen checkout, on Opus 5.5 at
+session is started in the background in the chosen checkout, on Opus 5.6 at
 NEW_SESSION_EFFORT. A session whose options say RETIRED_EFFORT moves to
 NEW_SESSION_EFFORT before Cockpit gives it a turn, once nothing runs in it
 (Deliverer._lower_effort).
@@ -307,6 +307,8 @@ def compose(conn: Any, message: dict[str, Any]) -> str:
     ]
     if step["ask"] != message["step_ask"]:
         lines.append(f"The step has changed since; it now asks: {step['ask']}")
+    if message["answer_pick"] is not None:
+        lines.append(_picked(message["answer_pick"]))
     if first:
         if gone is not None:
             lines += ["", *_taking_over(conn, gone, step["item_id"])]
@@ -395,6 +397,27 @@ def compose(conn: Any, message: dict[str, Any]) -> str:
             f"When the message settles that step, act on it, then close it: `cockpit step done {step['id']} --as <your name>`.",
         ]
     return text + "\n" + defused("\n".join(lines))
+
+
+def _picked(pick: dict[str, Any]) -> str:
+    """What a message whose words are one of the step's offered answers says about how the user chose it (SPEC
+    MSG-21): which answer, among which answers, after how long on the card by the step's timer. Words a follow-up
+    joins to the message stay the user's own."""
+    number = pick["number"]
+    offered = "; ".join(f'{n} "{text}"' for n, text in enumerate(pick["offered"], 1))
+    seconds = pick["seconds"]
+    spent = (
+        "with no time on the step's timer" if seconds == 0
+        else "after 1 second on the card by the step's timer" if seconds == 1
+        else f"after {seconds} seconds on the card by the step's timer" if seconds < 120
+        else f"after {round(seconds / 60)} minutes on the card by the step's timer"
+    )
+    return (
+        f'{user_name()}\'s reply "{pick["offered"][number - 1]}" is, word for word, answer {number} of the'
+        f" {len(pick['offered'])} the step offered ({offered}), so most likely a pressed answer button, sent {spent}."
+        f" Weigh that reply as a quick pick among your options, weaker than words {user_name()} came up with; any"
+        f" other words in this message are {user_name()}'s own."
+    )
 
 
 class SocketUnreachable(OSError):

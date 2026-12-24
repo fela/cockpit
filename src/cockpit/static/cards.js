@@ -94,7 +94,7 @@
     }
     return [...counts].sort((a, b) => tagWord(a[0]).localeCompare(tagWord(b[0])));
   }
-  const inGroup = (card, group) => card.tags.some((tag) => tag === group || tag.startsWith(`${group}::`));
+  const inGroup = (card, group) => card.allTags.some((tag) => tag === group || tag.startsWith(`${group}::`));
   const live = (at) => (at && Date.parse(at) > Date.now() ? at : null);
 
   // What a card is now, with every snooze over it counted.
@@ -515,7 +515,7 @@
     data = fresh;
     cards = fresh.cards.map((card) => {
       const front = textOf(card.front);
-      return { ...card, tags: card.tags.filter((tag) => !tag.startsWith("needs::")), frontText: front,
+      return { ...card, allTags: card.tags, tags: card.tags.filter((tag) => !tag.startsWith("needs::")), frontText: front,
         plain: [front, textOf(card.back), textOf(card.explanation)].join(" ").toLowerCase() };
     });
     roots = new Map([...new Set(cards.map((card) => card.deck))].map((deck) => [deck, rootOf(deck)]));

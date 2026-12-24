@@ -293,12 +293,84 @@ async function main() {
       // Add as new item from the Pages tab.
       const tab = await context.newPage();
       await tab.goto(`${info.origin}/pages?id=${report.id}`);
+      const loose = await frameOf(tab, report.id);
+      await sleep(500);
+      check(`${at}: the Pages tab shows the page without comments at first`, (await tab.locator(".pc-column").count()) === 0, "a column shows");
+      // Words selected while reading have the Comment button too, which opens the comments with a box on them.
+      const select = (words) => loose.evaluate((text) => {
+        const cell = [...document.querySelectorAll("td")].find((td) => td.textContent === text).firstChild;
+        const range = document.createRange();
+        range.selectNodeContents(cell);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+      }, words);
+      await select("March");
+      await tab.locator(".pc-float:not([hidden])").waitFor();
+      await tab.screenshot({ path: path.join(SHOTS, `${label}-${scheme}-5-reading-selected.png`) });
+      await tab.locator(".pc-float").click();
+      const onReading = async () => ({
+        on: await tab.locator(".pc-draft .pc-on").textContent(), text: await tab.locator(".pc-draft textarea").inputValue(),
+        focused: await tab.evaluate(() => document.activeElement?.matches(".pc-draft textarea") || false), buttons: await tab.locator(".pc-float").count(),
+      });
+      const first = await onReading();
+      await tab.screenshot({ path: path.join(SHOTS, `${label}-${scheme}-5-reading-commenting.png`) });
+      check(`${at}: Comment on words selected while reading opens a comment on them, ready to type`,
+        first.on.includes("March") && first.focused && first.buttons === 1, JSON.stringify(first));
+      // Pressed before the step has loaded, the comment opens once it has, still ready to type.
+      const pressedEarly = async (meanwhile) => {
+        const early = await context.newPage();
+        let letState;
+        const stateHeld = new Promise((resolve) => { letState = resolve; });
+        await early.route("**/api/state*", async (route) => { await stateHeld; await route.continue(); });
+        await early.goto(`${info.origin}/pages?id=${report.id}&step=${stepId}`);
+        const slow = await frameOf(early, report.id);
+        await sleep(900); // the version rebuilds itself after 300 ms, which would drop a selection made before
+        await slow.evaluate(() => {
+          const cell = [...document.querySelectorAll("td")].find((td) => td.textContent === "March").firstChild;
+          const range = document.createRange();
+          range.selectNodeContents(cell);
+          getSelection().removeAllRanges();
+          getSelection().addRange(range);
+        });
+        await early.locator(".pc-float:not([hidden])").click();
+        const waited = await early.locator(".pc-draft").count();
+        await meanwhile(early);
+        letState();
+        await early.locator(".pc-draft textarea").waitFor();
+        const opened = await early.evaluate(() => {
+          const box = document.querySelector(".pc-draft textarea");
+          const { top, bottom } = box.getBoundingClientRect();
+          return { focused: document.activeElement === box, seen: top >= 0 && bottom <= innerHeight, on: document.activeElement.id };
+        });
+        await early.close();
+        return { waited, ...opened };
+      };
+      const opened = await pressedEarly(async () => {});
+      check(`${at}: Comment pressed before the step has loaded is ready to type once it has`,
+        opened.waited === 0 && opened.focused && opened.seen, JSON.stringify(opened));
+      const elsewhere = await pressedEarly((early) => early.evaluate(() => {
+        const field = document.createElement("input");
+        field.id = "another-field";
+        document.body.append(field);
+        field.focus();
+      }));
+      check(`${at}: a field the user went to while the step loaded keeps the keyboard`,
+        elsewhere.waited === 0 && elsewhere.on === "another-field", JSON.stringify(elsewhere));
       if (width > 900) {
-        const loose = await frameOf(tab, report.id);
-        await sleep(500);
-        check(`${at}: the Pages tab shows the page without comments at first`, (await tab.locator(".pc-column").count()) === 0, "a column shows");
-        await tab.locator(".pages-preview-buttons button", { hasText: "Comment" }).click();
-        await tab.locator(".pc-head").waitFor();
+        // Left empty and hidden, it gives way to the next words; with words in it, it shows as it was.
+        await tab.locator(".pages-preview-buttons button", { hasText: "Hide comments" }).click();
+        await select("February");
+        await tab.locator(".pc-float:not([hidden])").click();
+        const second = await onReading();
+        check(`${at}: an empty hidden comment gives way to the words selected next`, second.on.includes("February"), JSON.stringify(second));
+        await tab.locator(".pc-draft textarea").fill("Written first");
+        await tab.locator(".pages-preview-buttons button", { hasText: "Hide comments" }).click();
+        await select("March");
+        await tab.locator(".pc-float:not([hidden])").click();
+        const third = await onReading();
+        check(`${at}: a hidden comment with words in it shows as it was`, third.on.includes("February") && third.text === "Written first", JSON.stringify(third));
+        await tab.locator(".pc-draft button", { hasText: "Cancel" }).click();
+        await tab.locator(".pc-draft").waitFor({ state: "detached" });
         await loose.evaluate(() => {
           const cell = [...document.querySelectorAll("td")].find((td) => td.textContent === "February").firstChild;
           const range = document.createRange();

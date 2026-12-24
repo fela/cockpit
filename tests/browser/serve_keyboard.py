@@ -24,7 +24,7 @@ from parent_watch import stop_with_parent, stopped
 from cockpit import auth, config, db, sessions
 from cockpit.app import create_app
 from cockpit.views import read as read_view
-from tests.conftest import COOKIE_KEY, EMAIL, SESSION_A, make_spec_template, migrated_db, world
+from tests.conftest import COOKIE_KEY, EMAIL, SESSION_A, app_db, make_spec_template, migrated_db, spec_repos, world
 
 
 def main(work: Path) -> None:
@@ -63,7 +63,9 @@ def serve(work: Path) -> None:
     sessions.PROJECTS_DIR = work / "projects"
     (work / "spec-template").mkdir()
     make_spec_template(work / "spec-template")
-    fixture = world.__wrapped__(work, migrated_db.__wrapped__(TempFolders(work)), work / "spec-template", app_parts)
+    spec_repos.__wrapped__(work, work / "spec-template")
+    database = app_db.__wrapped__(work, migrated_db.__wrapped__(TempFolders(work)))
+    fixture = world.__wrapped__(work, database, app_parts)
     # The first-use team question would sit on top of every screenshot, as in serve_slow.py.
     fixture.client.put("/api/team", json={"team": ""}, headers=fixture.user()).raise_for_status()
     for at, title in enumerate(("Alpha list reminders", "Beta CSV export", "Gamma list sharing")):

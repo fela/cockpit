@@ -59,6 +59,7 @@
     check: `<path d="M3 8.5l3.2 3.2L13 4.8"/>`,
     x: `<path d="M4 4l8 8M12 4l-8 8"/>`,
     clock: `${SOFT_RING}<path d="M8 4.8V8l2.2 1.6"/>`,
+    "mic-off": `${softRect(6, 1.8, 4, 7.4, 2)}<path d="M3.8 7.6a4.2 4.2 0 0 0 8.4 0M8 11.8v2.4M2.6 2.4l10.8 11.2"/>`,
     pause: `<path d="M5.5 3.5v9M10.5 3.5v9"/>`,
     play: `<path d="M5 3.3v9.4L12.5 8z" fill="currentColor"/>`,
     up: `<path d="M8 13V3M4 7l4-4 4 4"/>`,

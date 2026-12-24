@@ -3,7 +3,7 @@
 // serve_preview.py:
 // - ordinary and closing quick replies get an attached "+" (.answer-draft inside .answer-split); Task done and
 //   move/action answers (action: "move" / "dismiss") do not;
-// - number shortcuts (data-choice 1-9, when enabled) stay on the main answer and Done keys only, never on "+";
+// - with number keys on, the shortcuts (data-choice 1-9) go on the main answer and Done keys only, never on "+";
 // - clicking "+" fills and focuses the reply box with the caret at the end without sending, lets the user edit,
 //   appends after an existing draft with a blank line, and reveals "Task done + send" on a closing answer;
 // - clicking the main closing answer button closes the task and Undo restores it; with words in the reply box (put
@@ -136,7 +136,7 @@ async function main() {
         layout.splits === 3 && layout.pluses === 3 && !layout.taskDoneSplit, JSON.stringify(layout));
       check(`${at}: data-choice numbers only the main buttons, never +`,
         layout.choices.every((c) => !c.isPlus)
-        && (layout.choices.length === 0 || (layout.choices.length === 4 && layout.choices.every((c, idx) => c.digit === String(idx + 1)))),
+        && layout.choices.length === 4 && layout.choices.every((c, idx) => c.digit === String(idx + 1)),
         JSON.stringify(layout.choices));
       check(`${at}: + hover text is short and static`,
         layout.titles.every((t) => t === "Add to reply to edit"), JSON.stringify(layout.titles));
@@ -252,7 +252,7 @@ async function main() {
       });
       check(`${at}: closing answer wears split plum styling and hides Task done while empty`,
         before.hasSplit && before.doneHidden === true
-        && (before.choiceOnMain === null || before.choiceOnMain === "1") && before.choiceOnPlus === null,
+        && before.choiceOnMain === "1" && before.choiceOnPlus === null,
         JSON.stringify(before));
       await page.screenshot({ path: path.join(work, "answer-draft-closing-dark.png") });
 
@@ -445,6 +445,7 @@ async function main() {
 async function openPage(browser, info, { width, height, scheme, vim = false, patchState = null }) {
   const context = await browser.newContext({ viewport: { width, height }, colorScheme: scheme });
   await context.setExtraHTTPHeaders({ cookie: `${info.name}=${info.value}` });
+  await context.addInitScript(() => { localStorage.setItem("cockpit.number-keys", "true"); });
   if (vim) {
     await context.addInitScript(() => { localStorage.setItem("cockpit.vim", "true"); });
   }

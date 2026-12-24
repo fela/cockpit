@@ -231,7 +231,7 @@ def test_a_new_session_starts_on_the_picked_account_and_is_found_in_its_list(
     sent = send(world, {"item_id": item["id"], "new_cwd": str(world.checkout)})
     assert sent["session_id"] == SESSION_B
     assert world.runner.accounts == ["work"] and looked_up == ["work"]
-    assert sent["detail"].endswith("on the work account (more room per hour), claude-opus-5-5 at high effort")
+    assert sent["detail"].endswith("on the work account (more room per hour), claude-opus-5-6 at high effort")
 
 
 def test_a_new_session_starts_on_the_account_the_user_picked(
@@ -248,7 +248,7 @@ def test_a_new_session_starts_on_the_account_the_user_picked(
     sign_in(work, "sam@work.test")
     sent = send(world, {"new_cwd": str(world.checkout), "account": "work"})
     assert sent["state"] == "sent" and world.runner.accounts == ["work"]
-    assert sent["detail"].endswith("on the work account (you picked it), claude-opus-5-5 at high effort")
+    assert sent["detail"].endswith("on the work account (you picked it), claude-opus-5-6 at high effort")
 
 
 def test_trust_is_written_into_the_state_of_the_account_that_runs_the_session(

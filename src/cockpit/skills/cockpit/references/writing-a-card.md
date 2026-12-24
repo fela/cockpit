@@ -22,6 +22,8 @@ A ready step leaves only the user's part. Check these against live state immedia
 | Someone can continue | Name who acts on the answer and can start immediately. |
 | The facts will hold | Resolve moving state and dependencies before asking. |
 
+Check whether someone already answered the question, did the work or took it on.
+
 Hold work while CI runs, someone reviews, a session works on it, or a thread received a reply within an hour.
 Also hold steps whose answer depends on a step above, including overlapping PRs and dependent decisions.
 State the dependency in the summary. Use `waiting_on` while others work, apart from optional early looks.
@@ -126,8 +128,8 @@ Choose what goes on the card by asking what would change the user's answer:
 - **The one fact that settles the first likely worry,** when there is one, with its comparison.
 - **The recommendation and what the press does:** "Say yes and I merge, then check the live form."
 
-Everything else goes in a collapsed section: background, what happened since the user last looked,
-how the work was checked, mechanisms, further numbers, alternatives, follow-up lists and reviewer evidence.
+On decision cards, briefly recap the goal, what's happened so far and what's still open.
+Put longer history and supporting details in a collapsed section.
 The card already shows the user's last message and a line on earlier history, so leave those out of the body.
 Leave out what the ask or the answer buttons already say.
 

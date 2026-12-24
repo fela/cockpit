@@ -662,6 +662,8 @@ def test_server_start_tightens_only_its_private_data_directories(tmp_path, monke
         folder.chmod(0o755)
     monkeypatch.setattr(config, "DATA_DIR", data)
     monkeypatch.setattr(config, "BACKUP_DIR", backups)
+    monkeypatch.setattr(config, "SECRETS_DIR", tmp_path / "secrets")
+    monkeypatch.setattr(config, "SECRET_KEY_PATH", tmp_path / "secret-key")
 
     def stop_before_secrets(path):
         assert data.stat().st_mode & 0o777 == 0o700

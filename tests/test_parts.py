@@ -45,7 +45,7 @@ def stand_in(page_tags: dict[str, Tags], fields: dict[str, Any]) -> tuple[Factor
             assert now.tzinfo is not None
             return fields | {"stand_in_for_user": is_user}
 
-        return Part(register=register, page_tags=page_tags, state=state, first_scripts=())
+        return Part(register=register, page_tags=page_tags, state=state, page_fields=None, first_scripts=())
 
     return factory, handed
 
@@ -186,7 +186,7 @@ def test_a_part_s_route_with_its_own_key_takes_a_post_from_nobody_signed_in(worl
             app.add_api_route("/api/stand-in/report", report, methods=["POST"])
             app.add_api_route("/api/stand-in/other", report, methods=["POST"])
 
-        return Part(register=register, page_tags={}, state=lambda now, is_user: {}, first_scripts=())
+        return Part(register=register, page_tags={}, state=lambda now, is_user: {}, page_fields=None, first_scripts=())
 
     app = create_app(world.settings, world.deliverer, world.cache, world.spend_index, world.codex_index, [factory], read_view)
     nobody = TestClient(app, base_url=ORIGIN, follow_redirects=False)

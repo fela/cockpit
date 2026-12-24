@@ -904,7 +904,7 @@ def main() -> None:
     capture, capture_writer, capture_db = server_logs.install(config.DB_PATH, started_at)
     view_pool = views.Pool(config.SETUP_PATH, parts.PACKAGE, sessions.PROJECTS_DIR)
     app = create_app(settings, deliverer, session_cache, spend_index, codex_index, parts.installed(), view_pool.read)
-    view_pool.warm(settings.db_path, settings.checkouts_dir)
+    view_pool.warm(settings.db_path, settings.checkouts_dir, app.state.page_fields)
     for each in acp.values():
         for message_id in each.mark_interrupted(setup.checkouts):
             log.warning("a restart cut off a %s turn; continuing it with message %s", each.label, message_id)

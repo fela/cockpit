@@ -54,7 +54,7 @@ function buildRail() {
   const rail = document.querySelector(".layout > .rail");
   rail.querySelector(".rail-top").append(brand, div("rail-actions", byId("reload"), feedback, offlineNoteKey(), add));
   rail.querySelector(".rail-search").append(document.querySelector(".command-trigger"));
-  const foot = div("rail-foot", paused, div("rail-line", byId("usage"), div("rail-keys", byId("live"), byId("unsent"))));
+  const foot = div("rail-foot", div("rail-offline"), paused, div("rail-line", byId("usage"), div("rail-keys", byId("live"), byId("unsent"))));
   rail.append(foot);
   // The notices above the foot stand on its height, which grows when its line wraps.
   new ResizeObserver(() => document.body.style.setProperty("--rail-foot-h", `${foot.offsetHeight}px`)).observe(foot);
@@ -298,6 +298,7 @@ function showOnCard(itemId, warningKey, cardId, cardRow) {
   window.CockpitNavigation?.before();
   if (cardRow !== null) window.cockpitPart.pickCard(cardId, cardRow);
   ui.navigations++;
+  if (itemId !== null || warningKey !== null || cardId !== null) moveOnFromLeft();
   // Showing another item takes the timer along, however the user got there (a row, Search, the keyboard): the step
   // left stops without a notice and starts again when it shows once more (TRACK-8, leaveTimedStep). Each showing
   // ends the hold on the step left before, so coming back to it starts it, however quickly.
@@ -347,11 +348,17 @@ function closedEntry(state, itemId) {
 }
 
 // Asks the closed work for a picked task the page does not hold, then draws the card again: the task on it, or the
-// queue's first step when the closed work has no task by that id.
+// queue's first step when the closed work has no task by that id. A done one then comes whole in the next state,
+// opened by its id (`openMention`), so its card gains its links and pages.
 function lookUpClosed(itemId) {
   const asking = closedTask(itemId).then((entry) => {
     // An answer the page no longer waits for, such as one that comes after a state holding the task, changes nothing.
-    if (entry && ui.closedLookups.get(itemId) === asking) ui.mentionedClosed.set(itemId, entry);
+    if (!entry || ui.closedLookups.get(itemId) !== asking) return;
+    ui.mentionedClosed.set(itemId, entry);
+    if (entry.action === "stage done") {
+      ui.openedHidden.add(itemId);
+      refresh();
+    }
   }, (error) => {
     if (ui.closedLookups.get(itemId) === asking) toast(`Could not open task ${itemId}: ${error.message}`, true);
   }).finally(() => {
@@ -383,10 +390,10 @@ function dropWarning(key) {
 }
 
 // Resorted and Take it show the queue's first step on the card, whichever item the user picked in the list. The card
-// then follows the queue again, as after the user answers a step (followQueue). A step kept as "Left your queue" at the
-// top of that order moves below the first live step, keeping its draft, so it does not take the card. Both keys sit on
-// the card, so the card is already on screen. `warningKey` and `top` are the warning or the flashcard row heading Inbox
-// to show (`showInboxTop`), or null.
+// then follows the queue again, as after the user answers a step (followQueue). A step kept as "Left your queue" goes
+// (moveOnFromLeft), or, holding a draft, moves below the first live step, so it does not take the card. Both keys sit
+// on the card, so the card is already on screen. `warningKey` and `top` are the warning or the flashcard row heading
+// Inbox to show (`showInboxTop`), or null.
 function showQueueTop(warningKey, top) {
   window.CockpitNavigation?.before();
   const cardId = top && window.cockpitPart.pickCard(top.pick, top.row) ? top.pick : null;
@@ -396,6 +403,7 @@ function showQueueTop(warningKey, top) {
   ui.warningOpen = warningKey;
   if (cardId === null && ui.cardAsked !== null) window.cockpitPart.putBack();
   ui.cardAsked = cardId;
+  moveOnFromLeft();
   for (const place of ui.left.values()) if (place.list === "queue") place.index = Math.max(place.index, 1);
 }
 
@@ -636,6 +644,10 @@ function renderSidebar(state) {
         build: () => {
           const row = hand ? handHeldRow(items.get(step.item_id), hand) : sidebarRow(items.get(step.item_id), mark, sessions);
           row.dataset.step = step.id;
+          if (!hand && confirmsOnly(step) && (mark === "queue" || mark === "ready")) {
+            row.querySelector(".sidebar-title").after(
+              h("span", { class: "sidebar-finished", role: "img", "aria-label": "Finished", title: "Finished" }, icon("done")));
+          }
           if (!hand && step.expires_at && (mark === "queue" || mark === "ready")) markExpiry(row, step, items.get(step.item_id));
           return row;
         },
@@ -681,6 +693,7 @@ function renderSidebar(state) {
     ...snoozedWarnings(state).map((warning) => ({ until: warning.snoozedUntil, row: snoozedWarningRow(warning) })),
     ...(window.cockpitPart?.snoozedCards?.(state) || []).map((card) => ({ until: card.until, row: snoozedCardRow(card) })),
   ].sort((a, b) => a.until.localeCompare(b.until)).map((entry) => entry.row);
+  if (state.no_mic) snoozed.unshift(noMicRow(state.no_mic));
   snoozed.forEach((row) => { row.dataset.wait = "snoozed"; });
   // What runs without the user. A task with a step for the user shows in Inbox, which took it above; a
   // to-do held for Add's Undo stays in Busy, where that Undo is.
@@ -694,7 +707,7 @@ function renderSidebar(state) {
   const doneIds = new Set();
   const added = addedIds(state);
   const byGroup = GROUPS.filter(([group]) => group !== "you").map(([group, label]) => {
-    const entries = state.items.filter((item) => sidebarGroup(item, added) === group && !item.archived && take(item.id))
+    const entries = state.items.filter((item) => sidebarGroup(item, added) === group && !item.archived && !item.off_all_work && take(item.id))
       .map((item) => ({ id: item.id, at: endedAt(item), item }));
     if (group === "done") {
       for (const entry of state.closed_recently.items) {
@@ -1259,13 +1272,25 @@ function snoozedRow(step, item, sessions) {
   const reading = readingWords(ui.state, `step:${step.id}`);
   const wakes = reading
     ? `Cockpit is reading when it comes back; until then, snoozed until ${when(new Date(step.snoozed_until))}`
-    : `Snoozed until ${when(new Date(step.snoozed_until))}`;
+    : `Snoozed until ${when(new Date(step.snoozed_until))}${step.snooze_reason === NO_MIC ? ", no mic" : ""}`;
   const button = row.querySelector(".side-row");
   button.title = `${item.title}\n${wakes}`;
   const time = row.querySelector(".sidebar-age");
   time.textContent = reading ? "Reading" : untilWords(step.snoozed_until);
   time.before(h("span", { class: "sidebar-snoozed", role: "img", "aria-label": wakes }, icon("clock")));
   return row;
+}
+
+// The row that ends a No mic hold early (SPEC VIEW-38), first among the snoozed: a press wakes every card it put to sleep.
+function noMicRow(hold) {
+  const wakes = `No mic until ${when(new Date(hold.until))}`;
+  return h("li", { class: "side-item snoozed", "data-no-mic": "", "data-glide": "no mic" },
+    h("button", { class: "side-row", type: "button", title: `${wakes}; press once you have one again`,
+      onclick: () => setNoMic(null, null, null) },
+    h("span", { class: "sidebar-lead" }, icon("mic-off")),
+    h("span", { class: "sidebar-title", text: "No mic" }),
+    h("span", { class: "sidebar-snoozed", role: "img", "aria-label": wakes }, icon("clock")),
+    h("span", { class: "sidebar-age", text: untilWords(hold.until) })));
 }
 
 // The row of an item whose agent rests until a time the user chose, in Snoozed by you: like a snoozed
@@ -1594,7 +1619,10 @@ function openSessionView(sessionId, itemId) {
     const from = ui.next && ui.next.item_id === itemId && ui.next.target && ui.next.target.session_id === sessionId ? ui.next.id : null;
     Object.assign(sessionView, { id: sessionId, item: itemId, from, followFrom: null, turn: sessionView.turn + 1, log: null, error: "", printed: "", open: new Set() });
     document.body.classList.add("viewing-session");
-    if (itemId !== null && ui.shownItem !== itemId) keepSelected(itemId);
+    if (itemId !== null && ui.shownItem !== itemId) {
+      keepSelected(itemId);
+      moveOnFromLeft();
+    }
     drawSessionView();
     render(false);
     window.scrollTo({ top: 0 });

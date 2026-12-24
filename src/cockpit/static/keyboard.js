@@ -253,7 +253,8 @@
 
   function commands() {
     const state = bridge.state?.() || cachedState;
-    const liveItems = (state?.items || []).filter((item) => !item.archived);
+    // A task the page opened though All work leaves it out is found among the closed work, as Done.
+    const liveItems = (state?.items || []).filter((item) => !item.archived && !item.off_all_work);
     // A to-do's summary holds the user's own words, so either finds the work, and the sessions on it (SESSION-3).
     const itemWords = (item) => `${item.title} ${item.summary || ""} ${item.agent_summary || ""}`;
     const openWork = liveItems.filter((item) => item.stage !== "done");

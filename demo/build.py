@@ -628,7 +628,7 @@ VIEWS = {
 #     has a load to wait for, so there the bar is built once the page is read.
 REWRITES = [
     ("pages.js", "}, location.origin)", '}, "*")', 6),
-    ("page-overlay.js", "}, location.origin)", '}, "*")', 3),
+    ("page-overlay.js", "}, location.origin)", '}, "*")', 1),
     ("pages.js", "event.origin !== location.origin", "!__demo.ours(event.origin)", 2),
     ("page-overlay.js", "event.origin !== location.origin", "!__demo.ours(event.origin)", 1),
     ("page-overlay.js",
@@ -638,8 +638,10 @@ REWRITES = [
     # Another day's briefing takes the place of the one in the layer: the frame that holds it shows the new one.
     ("briefing.js", "    location.replace(link.href);", "    __demo.replaceFrame(link.href);", 1),
     ("pages.js", "const kept = parent.cockpitUnfinished;", "const kept = __demo.unfinished;", 1),
+    # The browser's Navigation API has no current entry in the demo's sandboxed frame, and the layer's entry is in the
+    # demo's own history (HISTORY below): the layer goes back there, as in a browser without that API.
+    ("page-overlay.js", "window.navigation", "undefined", 2),
     ("page-overlay.js", "frame.contentWindow?.cockpitPagesTake?.();", '__demo.reach(frame, "cockpitPagesTake");', 1),
-    ("page-overlay.js", "frame.contentWindow?.cockpitPagesLeaving?.();", '__demo.reach(frame, "cockpitPagesLeaving");', 1),
     ("app.js", "frame.src = frame.dataset.src;", "__demo.frame(frame, frame.dataset.src);", 1),
     # The center layer shows a helper page (Briefing, Pages, Usage, Spec) in a frame, and that page's Escape asks the
     # layer to close.

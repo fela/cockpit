@@ -217,6 +217,9 @@ JSON fields (left-out fields keep their value; a done or dismissed step stays cl
               session asks while it keeps working. It takes a place in ${user}'s queue only when no other
               step waits for one, and gives that place up when another step does. false makes it an
               ordinary step.
+  needs_mic   true when $user needs a microphone for the step, such as a video review they speak their
+              comments over or a voice recording. While they have none, one press puts every such step
+              to sleep.
   expires_at  the time after which the step is of no use to $user, such as when its sign-in link stops
               working, as a time with its UTC offset ("2026-01-15T10:10:00Z"). Until then the step
               leads ${user}'s queue and its card counts the time down. When the time passes with the
@@ -341,6 +344,10 @@ def _early_words(step: dict[str, Any]) -> str:
     return ", early look (takes a place only when no other step waits)" if step["early"] else ""
 
 
+def _reason_words(step: dict[str, Any]) -> str:
+    return f" ({step['snooze_reason']})" if step["snooze_reason"] else ""
+
+
 def _expiry_words(step: dict[str, Any], now: datetime) -> str:
     if not step["expires_at"]:
         return ""
@@ -360,10 +367,11 @@ def board_text(board: dict[str, Any]) -> str:
     def step_line(step: dict[str, Any]) -> str:
         marks = [f"{user.upper()} IS ON IT"] if step["user_on_it"] else []
         marks += ["early look"] if step["early"] else []
+        marks += ["needs a mic"] if step["needs_mic"] else []
         expires = rank.parse_time(step["expires_at"])
         marks += [f"{'expired at' if expires <= now else 'expires'} {step['expires_at']}"] if expires else []
         snoozed = rank.parse_time(step["snoozed_until"])
-        marks += [f"snoozed until {step['snoozed_until']}"] if snoozed and snoozed > now else []
+        marks += [f"snoozed until {step['snoozed_until']}{_reason_words(step)}"] if snoozed and snoozed > now else []
         return (
             f"step {step['id']}, score {step['score']}, item {step['item_id']} {step['key']}, need {one_line(step['need'])}"
             f"{''.join(f', {mark}' for mark in marks)}: {one_line(step['ask'])}"
@@ -700,7 +708,7 @@ def summary(state: dict[str, Any]) -> str:
     if state["snoozed"]:
         lines.append("Snoozed:")
         for step in state["snoozed"]:
-            lines.append(f"  step {step['id']} until {step['snoozed_until']}: {step['ask']}")
+            lines.append(f"  step {step['id']} until {step['snoozed_until']}{_reason_words(step)}: {step['ask']}")
             lines += _cache_lines(step, "    ")
             lines += _effort_lines(step, "    ")
     if state["with_agents"]:
@@ -757,12 +765,12 @@ def patterns_text(report: dict[str, Any]) -> str:
     lines += [f"  - {repeat}" for repeat in report["repeats"]]
     lines.append(
         f"Steps by kind of need. Columns: created / done by {user_name()} / closed by agents / dismissed by"
-        f" {user_name()} / withdrawn / reopened / snoozed / taken to the top / handed off"
+        f" {user_name()} / withdrawn / reopened / snoozed / no mic / taken to the top / handed off"
     )
     for row in report["by_kind"]:
         lines.append(
             f"  {row['name']}: {row['created']} / {row['done']} / {row['closed by agents']} / {row['dismissed']}"
-            f" / {row['withdrawn']} / {row['reopened']} / {row['snoozed']} / {row['taken to the top']}"
+            f" / {row['withdrawn']} / {row['reopened']} / {row['snoozed']} / {row['no mic']} / {row['taken to the top']}"
             f" / {row['handed off']}"
         )
     if report["median_minutes_to_done"] is not None:

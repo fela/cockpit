@@ -27,6 +27,13 @@ def parts_fixture(work: Path):
         signs_in = ("codex", "claude")
         # A stand-in's failing requests start no investigation, which would start a real session.
         hub_failing.investigate = lambda conn, accounts, read_at, spec_repo, checkouts_dir, providers: []
+        # An installed Claude Code, whose release names the limits requests (resets.headers): the machine that runs
+        # the check may have none.
+        release = work / "claude-code" / "versions" / "2.1.10"
+        release.parent.mkdir(parents=True)
+        release.write_text("")
+        (work / "claude-code" / "claude").symlink_to(release)
+        hub.resets.CLAUDE_COMMAND = work / "claude-code" / "claude"
         if hub_stand_in is not None:
             # `kept_limits` is what Cockpit's earlier reads of the hub kept: each account's limits, as hub.limits_now
             # gives them.

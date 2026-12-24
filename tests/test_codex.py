@@ -513,17 +513,29 @@ def test_banked_resets_are_read_from_codex_and_listed_with_the_week_they_add_no_
     week = account.week(NOW)
     assert (week["used"], week["pace"]) == (90.0, "over")
     assert len(week["resets"]["grants"]) == 2
+    # Codex gives no expiry for a credit that does not expire.
+    assert codex.parse_resets({"credits": [credit | {"expiresAt": None}]}, NOW)["grants"][0]["ends_at"] is None
     # A folder signed in to another account starts without the old account's resets.
     account.email = "other@example.com"
     assert account.week(NOW)["resets"] is None
 
 
-@pytest.mark.parametrize("block", [None, {"availableCount": 2, "credits": None}])
-def test_codex_may_return_no_reset_details(tmp_path, monkeypatch, caplog, block):
-    answer = {"result": {"rateLimitResetCredits": block}}
-    monkeypatch.setattr(codex, "ask_limits", lambda home, command: answer)
+def test_codex_may_return_no_reset_block(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(codex, "ask_limits", lambda home, command: {"result": {"rateLimitResetCredits": None}})
 
     assert codex.read_resets(tmp_path, "codex", NOW) is None
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("count", [2, 0])
+def test_a_reset_count_without_details_replaces_the_last_reading(tmp_path, monkeypatch, caplog, count):
+    """Null credits mean Codex knows only the count: a reset spent since the last detailed reading leaves the list."""
+    answer = {"result": {"rateLimitResetCredits": {"availableCount": count, "credits": None}}}
+    monkeypatch.setattr(codex, "ask_limits", lambda home, command: answer)
+
+    grants = codex.read_resets(tmp_path, "codex", NOW)["grants"]
+
+    assert [(grant["left"], grant["ends_at"]) for grant in grants] == ([(2, None)] if count else [])
     assert not caplog.records
 
 

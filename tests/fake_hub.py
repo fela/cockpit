@@ -143,6 +143,18 @@ class FakeHub:
                 fake.credentials = [each for each in fake.credentials if each["id"] != name]
                 return self.answer(200, {"status": "ok"})
 
+        self._existing_threads = set(threading.enumerate())
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def close(self) -> None:
+        # The page can return while its background read still needs the server and the test database.
+        try:
+            for thread in threading.enumerate():
+                if thread.name == "hub-read" and thread not in self._existing_threads:
+                    thread.join(10)
+                    assert not thread.is_alive()
+        finally:
+            self.server.shutdown()
+            self.server.server_close()

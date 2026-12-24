@@ -444,6 +444,29 @@ def test_an_item_with_an_open_step_and_an_earlier_exchange_gets_its_story_kept_u
     assert conn.execute("SELECT COUNT(*) FROM summaries WHERE ref LIKE ?", (f"story:{other['id']}:%",)).fetchone()[0] == 0
 
 
+def test_the_rebuild_after_a_start_finds_stories_through_the_index_and_reads_the_mentions_once(world: World) -> None:
+    conn = connect(world)
+    for number, status in ((10, "open"), (20, "done")):
+        item = put_item(world, key=f"session:{number}", title=f"PR {number}")
+        step = put_step(world, item_key=f"session:{number}")["step"]
+        backdate(conn, step["id"], "2026-01-15T08:00:00Z")
+        message(conn, item["id"], step["id"], "Why is this needed?", "2026-01-15T09:00:00Z")
+        message(conn, item["id"], step["id"], "Merge it", "2026-01-15T10:00:00Z")
+        conn.execute("UPDATE steps SET status = ? WHERE id = ?", (status, step["id"]))
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    assert history.backfill(conn, NOW) == 2
+    conn.set_trace_callback(None)
+
+    assert statements.count("SELECT id, title, project FROM items") == 1
+    # Four statements look an item's stories up by prefix: two for an item with an open step, two for one without.
+    lookups = [statement for statement in statements if "'story:" in statement and "*'" in statement]
+    assert len(lookups) == 4
+    for statement in lookups:
+        plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + statement)]
+        assert not any(line.startswith("SCAN") for line in plan), (statement, plan)
+
+
 def test_an_install_without_claude_asks_for_no_story_or_summary(world: World, monkeypatch) -> None:
     # on a Codex-only install nothing writes them, so the card waited on "Writing the history…" for ever.
     setup = config.setup()
@@ -687,11 +710,11 @@ def test_the_backfill_leaves_the_database_free_for_other_writers_while_it_assemb
     conn = connect(world)
     backdate(conn, step["id"], "2026-01-15T09:30:00Z")
     message(conn, item["id"], step["id"], "Merge it", "2026-01-15T09:00:00Z")
-    assembled = history.item_history
+    assembled = history._assembled
     writes: list[int] = []
 
-    def assemble_and_write_beside(conn: sqlite3.Connection, item_id: int, now: datetime, working: set[str]) -> Any:
-        found = assembled(conn, item_id, now, working)
+    def assemble_and_write_beside(conn: sqlite3.Connection, item_id: int, *rest: Any) -> Any:
+        found = assembled(conn, item_id, *rest)
         other = sqlite3.connect(world.db_path, timeout=0, isolation_level=None)
         other.execute("BEGIN IMMEDIATE")
         other.execute("COMMIT")
@@ -699,7 +722,7 @@ def test_the_backfill_leaves_the_database_free_for_other_writers_while_it_assemb
         writes.append(item_id)
         return found
 
-    monkeypatch.setattr(history, "item_history", assemble_and_write_beside)
+    monkeypatch.setattr(history, "_assembled", assemble_and_write_beside)
     assert history.backfill(conn, NOW) == 1
     assert writes == [item["id"]]
     assert conn.execute("SELECT COUNT(*) FROM summaries WHERE summary IS NULL").fetchone()[0] == 1

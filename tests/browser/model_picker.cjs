@@ -6,7 +6,9 @@
 // - a star saves to Cockpit and a double click makes the model the default, which a fresh box starts on; a slow save
 //   pulses the star, and a refused one puts the star back with a notice;
 // - Escape clears the search, then closes the picker and puts focus back on its button;
-// - at 390 px the picker is a sheet at the bottom, the first tap on a row shows its efforts and the second picks it.
+// - at 390 px the picker is a sheet at the bottom, the first tap on a row shows its efforts and the second picks it;
+// - a starred model Cockpit no longer offers shows after the favorites, cannot be picked, and its star comes off, at
+//   1440 and 390 px.
 //
 // Starts serve_preview.py (this checkout's Cockpit on a synthetic database, fake sessions; README.md says what
 // it needs) with Codex turned on, and drives a headless Chromium. Prints one line per check and exits 1 when one
@@ -16,7 +18,7 @@
 
 "use strict";
 
-const { spawn } = require("node:child_process");
+const { execFileSync, spawn } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const { workFolder } = require("./work.cjs");
@@ -28,12 +30,24 @@ const { chromium } = require("./playwright.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const PYTHON = path.join(__dirname, "..", "..", ".venv", "bin", "python");
+// Adds a star to the database's model picker, as one made before its model left Cockpit's list.
+const STAR_DIRECTLY = `
+import json, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+stars = json.loads(conn.execute("SELECT value FROM kv WHERE key = 'model_picker'").fetchone()[0])
+stars["favorites"].append(sys.argv[2])
+stars["at"] += 1
+conn.execute("UPDATE kv SET value = ? WHERE key = 'model_picker'", (json.dumps(stars),))
+conn.commit()
+`;
+
 async function main() {
   const shots = process.argv[2] || null;
   if (shots) fs.mkdirSync(shots, { recursive: true });
   const work = workFolder("cockpit-model-picker-");
   fs.writeFileSync(path.join(work, "providers.json"), JSON.stringify(["claude", "codex"]));
-  const server = spawn(path.join(__dirname, "..", "..", ".venv", "bin", "python"), [path.join(__dirname, "serve_preview.py"), work],
+  const server = spawn(PYTHON, [path.join(__dirname, "serve_preview.py"), work],
     { stdio: ["ignore", "inherit", "inherit"] });
   let browser = null;
   const results = [];
@@ -75,7 +89,7 @@ async function main() {
 
     let { context, page, posted } = await open({ viewport: { width: 1440, height: 900 }, colorScheme: "light" });
     await newBox(page, "Look into the slow page");
-    check("the New session box names its model and effort on one button", (await triggerText(page)) === "Opus 5.5 high",
+    check("the New session box names its model and effort on one button", (await triggerText(page)) === "Opus 5.6 high",
       await triggerText(page));
     await page.locator('#work textarea[data-key="msg:new-session"]').focus();
     await page.keyboard.press("Control+Shift+M");
@@ -85,13 +99,13 @@ async function main() {
     const first = await rows(page);
     check("with no stars, the first tab hints at starring and recommends the three newest models",
       await page.locator("dialog.model-picker .model-empty.start").isVisible()
-        && JSON.stringify(first) === '["GPT-6.3 Astra","GPT-6.2 Sol","GPT-6.2 Astra"]', JSON.stringify(first));
+        && JSON.stringify(first) === '["Opus 5.6","Sonnet 5.6","GPT-6.3 Astra"]', JSON.stringify(first));
     if (shots) { await sleep(300); await page.screenshot({ path: path.join(shots, "picker-first-1440-light.png") }); }
     await page.locator('dialog.model-picker [data-tab="claude"]').click();
     const claude = await rows(page);
     check("an agent's tab lists its models, newest first",
-      JSON.stringify(claude) === '["Fable 5.2","Haiku 5.5","Sonnet 5.5","Opus 5.5"]', JSON.stringify(claude));
-    check("the box's model is marked", (await page.locator("dialog.model-picker .model-row.picked .model-name").textContent()) === "Opus 5.5",
+      JSON.stringify(claude) === '["Opus 5.6","Sonnet 5.6","Fable 5.2","Haiku 5.5","Opus 5.5"]', JSON.stringify(claude));
+    check("the box's model is marked", (await page.locator("dialog.model-picker .model-row.picked .model-name").textContent()) === "Opus 5.6",
       "another row marked");
     await page.keyboard.type("sol");
     const found = await rows(page);
@@ -140,11 +154,11 @@ async function main() {
     await trigger(page).click();
     const sonnet = page.locator("dialog.model-picker [data-tab='claude']");
     await sonnet.click();
-    const sonnetRow = page.locator("dialog.model-picker .model-row", { hasText: "Sonnet 5.5" });
+    const sonnetRow = page.locator("dialog.model-picker .model-row", { hasText: "Sonnet 5.6" });
     await sonnetRow.locator(".model-star").click();
     await page.waitForFunction(() => document.querySelector("dialog.model-picker .model-star.on"));
     for (let tries = 0; tries < 30 && !(await picker()).favorites.length; tries += 1) await sleep(100);
-    check("a star saves the model as a favorite", JSON.stringify((await picker()).favorites) === '["claude/claude-sonnet-5-5"]',
+    check("a star saves the model as a favorite", JSON.stringify((await picker()).favorites) === '["claude/claude-sonnet-5-6"]',
       JSON.stringify(await picker()));
     const haiku = page.locator("dialog.model-picker .model-row", { hasText: "Haiku 5.5" });
     await haiku.locator(".model-star").dblclick();
@@ -160,8 +174,8 @@ async function main() {
     await trigger(page).click();
     const top = await rows(page);
     check("the first tab shows the favorites, newest first, then the recommended ones under a line",
-      top[0] === "Haiku 5.5" && top[1] === "Sonnet 5.5" && await page.locator("dialog.model-picker .model-divider").count() === 1
-        && !top.slice(2).includes("Haiku 5.5"), JSON.stringify(top));
+      top[0] === "Sonnet 5.6" && top[1] === "Haiku 5.5" && await page.locator("dialog.model-picker .model-divider").count() === 1
+        && !top.slice(2).some((name) => ["Haiku 5.5", "Sonnet 5.6"].includes(name)), JSON.stringify(top));
     if (shots) { await sleep(300); await page.screenshot({ path: path.join(shots, "picker-stars-1440-light.png") }); }
     await page.keyboard.press("Escape");
     await page.locator('#work textarea[data-key="msg:new-session"]').fill("");
@@ -197,10 +211,10 @@ async function main() {
     check("Enter on Try again saves the change and keeps the picker open", !(await picker()).favorites.includes("claude/claude-opus-5-5")
       && await error.count() === 0 && await pickerOpen(page), JSON.stringify(await picker()));
     // Two stars clicked quickly, one after the other, both count.
-    const sonnetStar = page.locator("dialog.model-picker .model-row", { hasText: "Sonnet 5.5" }).locator(".model-star");
+    const sonnetStar = page.locator("dialog.model-picker .model-row", { hasText: "Sonnet 5.6" }).locator(".model-star");
     await opus.locator(".model-star").click();
     await sonnetStar.click();
-    const bothSaved = (stars) => stars.favorites.includes("claude/claude-opus-5-5") && !stars.favorites.includes("claude/claude-sonnet-5-5");
+    const bothSaved = (stars) => stars.favorites.includes("claude/claude-opus-5-5") && !stars.favorites.includes("claude/claude-sonnet-5-6");
     for (let tries = 0; tries < 30 && !bothSaved(await picker()); tries += 1) await sleep(100);
     const both = await picker();
     check("two stars clicked quickly both change", bothSaved(both), JSON.stringify(both));
@@ -239,6 +253,7 @@ async function main() {
     const firstRow = page.locator("dialog.model-picker .model-row").first();
     await firstRow.locator(".model-name").tap();
     check("the first tap on the picked row also only shows its efforts", await pickerOpen(page), "the picker closed");
+    await page.locator('dialog.model-picker [data-tab="codex"]').tap();
     const sol = page.locator("dialog.model-picker .model-row", { hasText: "GPT-6.2 Sol" });
     await sol.tap();
     check("the first tap on a row shows its efforts and keeps the picker open",
@@ -259,6 +274,36 @@ async function main() {
       await triggerText(page));
     check("no sideways scroll at 390 px", (await wide(page)) <= 0, `${await wide(page)} px`);
     await context.close();
+
+    // A starred model Cockpit stopped offering. The server stars only offered models, so the star goes in directly.
+    const retiredId = "claude/claude-fable-5-1";
+    for (const [width, height, scheme, phone] of [[1440, 900, "light", false], [390, 844, "dark", true]]) {
+      execFileSync(PYTHON, ["-c", STAR_DIRECTLY, path.join(work, "cockpit.db"), retiredId]);
+      ({ context, page } = await open({ viewport: { width, height }, colorScheme: scheme, hasTouch: phone, isMobile: phone }));
+      await newBox(page, "Retired star");
+      const before = await triggerText(page);
+      await trigger(page).click();
+      const retired = page.locator("dialog.model-picker .model-row", { hasText: "claude-fable-5-1" });
+      check(`at ${width} px a starred model no longer offered shows after the favorites, marked so`,
+        await retired.count() === 1 && (await retired.textContent()).includes("No longer offered")
+          && await retired.evaluate((row) => row.nextElementSibling.matches(".model-divider")), await retired.count());
+      if (shots) { await sleep(300); await page.screenshot({ path: path.join(shots, `picker-retired-${width}-${scheme}.png`) }); }
+      if (await retired.count() === 1) {
+        await retired.locator(".model-name").click();
+        await retired.locator(".model-name").click();
+        check(`at ${width} px it cannot be picked`, await pickerOpen(page) && (await triggerText(page)) === before, await triggerText(page));
+        await retired.locator(".model-star").click();
+        for (let tries = 0; tries < 30 && (await picker()).favorites.includes(retiredId); tries += 1) await sleep(100);
+        check(`at ${width} px its star comes off and stays off until the picker closes`, !(await picker()).favorites.includes(retiredId)
+          && await retired.count() === 1 && !(await retired.locator(".model-star").isVisible()), JSON.stringify(await picker()));
+        if (shots) { await sleep(300); await page.screenshot({ path: path.join(shots, `picker-retired-unstarred-${width}-${scheme}.png`) }); }
+      }
+      await page.keyboard.press("Escape");
+      await trigger(page).click();
+      check(`at ${width} px once unstarred it is gone`, await retired.count() === 0, await retired.count());
+      await page.keyboard.press("Escape");
+      await context.close();
+    }
 
     check("no page errors", errors.length === 0, errors.join(" | "));
   } finally {

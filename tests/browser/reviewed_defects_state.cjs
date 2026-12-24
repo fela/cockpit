@@ -529,6 +529,18 @@ check("closed-work search retries a failed term and caches a successful empty re
   assert.equal(callback, null, "successful empty result was not cached");
 });
 
+check("the filter leaves a task opened by id off All work out of Finished this week", () => {
+  const w = world({});
+  w.run(part("app.js", "function holdsWords(", "// A session by its own words"));
+  w.run(part("app.js", "function sessionMatches(", "function foundWork("));
+  w.run(part("app.js", "function foundWork(", "let findTimer"));
+  w.run(part("app.js", "function itemSessions(", "// Where a session's composer lives"));
+  w.context.looseSessions = () => [];
+  const task = (id, more) => ({ id, title: "Fix list ordering", archived: false, sessions: [], step_sessions: [], ...more });
+  w.context.state = { sessions: [], items: [task(1, { group: "done" }), task(2, { group: "done", off_all_work: true })] };
+  assert.deepEqual(w.run('foundWork(state, ["list"]).items.map((item) => item.id)'), [1]);
+});
+
 (async () => {
   let failures = 0;
   for (const [name, body] of tests) {

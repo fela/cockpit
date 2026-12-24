@@ -83,10 +83,10 @@ def NO_ACTION(accounts: list[dict[str, Any]], now: datetime) -> None:
 
 
 @pytest.fixture
-def fake_hub(tmp_path: Path):
+def fake_hub(app_db: Path):
     found = FakeHub(KEY)
     yield found
-    found.server.shutdown()
+    found.close()
 
 
 @pytest.fixture(autouse=True)
@@ -99,20 +99,12 @@ def claude_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(hub.resets, "CLAUDE_COMMAND", tmp_path / "claude-code" / "claude")
 
 
-def database(tmp_path: Path) -> Path:
-    path = tmp_path / "cockpit.db"
-    conn = db.connect(path)
-    db.migrate(conn)
-    conn.close()
-    return path
-
-
 def reader(fake: FakeHub, tmp_path: Path, key: str = KEY) -> hub.Hub:
     path = tmp_path / "management-key"
     path.write_text(key + "\n")
     logins = {"codex": (sys.executable, str(FAKE_LOGIN), str(tmp_path)),
               "claude": (sys.executable, str(FAKE_CLAUDE_LOGIN), str(tmp_path))}
-    return hub.Hub(fake.url, path, logins, TUNNEL_ACTIVE, {}, database(tmp_path), NO_ACTION)
+    return hub.Hub(fake.url, path, logins, TUNNEL_ACTIVE, {}, tmp_path / "cockpit.db", NO_ACTION)
 
 
 def checks_kept(tmp_path: Path) -> Any:
@@ -124,8 +116,8 @@ def checks_kept(tmp_path: Path) -> Any:
         conn.close()
 
 
-def test_a_machine_without_the_key_file_has_no_hub(tmp_path):
-    found = hub.Hub(NOWHERE, tmp_path / "missing", {"codex": ("true",)}, TUNNEL_ACTIVE, {}, database(tmp_path), NO_ACTION)
+def test_a_machine_without_the_key_file_has_no_hub(app_db, tmp_path):
+    found = hub.Hub(NOWHERE, tmp_path / "missing", {"codex": ("true",)}, TUNNEL_ACTIVE, {}, app_db, NO_ACTION)
     assert found.read(NOW, True) is None
 
 
@@ -850,10 +842,10 @@ def test_a_wrong_key_shows_the_hubs_refusal_and_no_accounts(fake_hub, tmp_path, 
     assert "wrong" not in caplog.text and KEY not in caplog.text
 
 
-def test_an_unreachable_hub_says_so_with_the_tunnels_state(tmp_path):
+def test_an_unreachable_hub_says_so_with_the_tunnels_state(app_db, tmp_path):
     path = tmp_path / "key"
     path.write_text(KEY)
-    found = hub.Hub(NOWHERE, path, {"codex": ("true",)}, ("echo", "failed"), {}, database(tmp_path), NO_ACTION).refresh(NOW)
+    found = hub.Hub(NOWHERE, path, {"codex": ("true",)}, ("echo", "failed"), {}, app_db, NO_ACTION).refresh(NOW)
     assert found["accounts"] == [] and found["error"].startswith("the hub could not be reached")
     assert found["service"] is None and found["tunnel"] == "failed"
 
@@ -862,7 +854,7 @@ def test_a_tunnel_state_that_cannot_be_asked_is_unknown(fake_hub, tmp_path, capl
     path = tmp_path / "key"
     path.write_text(KEY)
     found = hub.Hub(fake_hub.url, path, {"codex": ("true",)}, (str(tmp_path / "no-such-command"),), {},
-                    database(tmp_path), NO_ACTION).refresh(NOW)
+                    tmp_path / "cockpit.db", NO_ACTION).refresh(NOW)
     assert found["tunnel"] == "unknown" and found["error"] is None
     assert "state of the tunnel" in caplog.text
 
@@ -1356,7 +1348,7 @@ def test_a_failed_requests_status_is_the_hubs_answer_not_a_heading_in_what_the_c
     assert hub.failed_request(text) == {"method": "POST", "path": "/v1/messages", "status": 502}
 
 
-def test_a_restart_gives_up_on_a_hub_that_takes_requests_and_never_answers(tmp_path, monkeypatch):
+def test_a_restart_gives_up_on_a_hub_that_takes_requests_and_never_answers(app_db, tmp_path, monkeypatch):
     monkeypatch.setattr(hub, "BACK_SECONDS", 1)
     monkeypatch.setattr(hub, "REQUEST_TIMEOUT_SECONDS", 1)
     key = tmp_path / "management-key"
@@ -1365,7 +1357,7 @@ def test_a_restart_gives_up_on_a_hub_that_takes_requests_and_never_answers(tmp_p
         silent.bind(("127.0.0.1", 0))
         silent.listen()
         url = f"http://127.0.0.1:{silent.getsockname()[1]}"
-        found = hub.Hub(url, key, {}, TUNNEL_ACTIVE, {"hub": ("true",)}, database(tmp_path), NO_ACTION)
+        found = hub.Hub(url, key, {}, TUNNEL_ACTIVE, {"hub": ("true",)}, app_db, NO_ACTION)
         began = time.monotonic()
         read = found.restart("hub")
         assert time.monotonic() - began < 15

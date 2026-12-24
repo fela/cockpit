@@ -237,10 +237,11 @@ def test_the_hook_settling_keeps_an_answer_user_gave_at_the_same_time(world: Wor
 
 
 def test_a_dialog_that_closes_in_its_session_stays_a_minute_marked_closed(world: World) -> None:
-    # PERM-23: Claude Code's removal safety check closes its dialog on its own after two minutes. The card
-    # stays, marked closed, so it does not go from under the user's eyes with a Restart card in its place.
-    removal = {"command": 'rm -rf "$CLAUDE_JOB_DIR/tmp/clone"'}
-    request = report(world, "asked", removal)
+    # PERM-23: Claude Code's removal safety check closes its dialog on its own after two minutes, also for a command
+    # with no rm in it whose script it cannot read. The card stays, marked closed, so it does not go from under the
+    # user's eyes with a Restart card in its place.
+    unread = {"command": "python3 - <<'EOF'\nprint('clone')\nEOF"}
+    request = report(world, "asked", unread)
     world.cache.sessions = [replace(at_dialog(SESSION_A), updated_at=request["created_at"])]
     assert [card["id"] for card in state(world)["permission_requests"]] == [request["id"]]
     settled = agent_client(world).post(
@@ -273,6 +274,105 @@ def test_a_dialog_that_closes_in_its_session_stays_a_minute_marked_closed(world:
     answered = report(world, "asked", {"command": "git push --tags"})
     answer(world, answered["id"], "allow", {"rule": None, "list": None})
     assert state(world)["settled_requests"] == []
+
+
+def age(world: World, request_id: int, seconds: int, resolved_after: int | None) -> datetime:
+    """Move a request's report `seconds` into the past, and its close `resolved_after` seconds after the report."""
+    now = datetime.now(UTC)
+    created = now - timedelta(seconds=seconds)
+    resolved = None if resolved_after is None else permissions._iso(created + timedelta(seconds=resolved_after))
+    conn = db.connect(world.db_path)
+    try:
+        conn.execute(
+            "UPDATE permission_requests SET created_at = ?, last_at = ?, resolved_at = IFNULL(?, resolved_at) WHERE id = ?",
+            (permissions._iso(created), permissions._iso(created), resolved, request_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return created
+
+
+def explained(world: World, request_id: int) -> None:
+    """Give a request the explanation its card would show."""
+    conn = db.connect(world.db_path)
+    try:
+        conn.execute(
+            "UPDATE permission_requests SET explanation = ? WHERE id = ?",
+            (json.dumps({"heading": "Deletes files", "plain": "It deletes a folder."}), request_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_a_delete_dialog_waits_out_claude_codes_own_countdown_off_the_page(world: World) -> None:
+    # PERM-34: in auto mode Claude Code's delete check closes its dialog itself after two minutes, and its request
+    # looks like any other dialog's. The card waits those two minutes off the page, with no Restart card meanwhile.
+    request = report(world, "asked", {"command": "cd /srv/app && r''m -rf build"})
+    world.cache.sessions = [replace(at_dialog(SESSION_A), updated_at=request["created_at"])]
+    page = state(world)
+    assert page["permission_requests"] == [] and page["counts"]["blocked"] == 0
+    assert [card["id"] for card in page["held_requests"]] == [request["id"]]
+    assert page["waiting_sessions"] == [] and page["counts"]["sessions_waiting"] == 0
+    # The check closed it at two minutes: the card never shows, closed or open.
+    settled = agent_client(world).post(
+        f"/api/permissions/requests/{request['id']}/settle", json={"state": "answered"}, headers=world.agent()
+    )
+    assert settled.json()["state"] == "answered"
+    created = age(world, request["id"], 121, 120)
+    # The session listing can still show the closed dialog for a while.
+    world.cache.sessions = [replace(at_dialog(SESSION_A), updated_at=permissions._iso(created))]
+    page = state(world)
+    assert page["permission_requests"] == page["settled_requests"] == page["held_requests"] == []
+    assert page["waiting_sessions"] == []
+    # The weekly review counts it as the check's, not as an answer in the terminal, with nothing the user read.
+    explained(world, request["id"])
+    reviewed = world.client.get("/api/patterns?days=1").json()["permissions"]["requests"]
+    assert [(row["id"], row["answered_by"], row["explanation_words"]) for row in reviewed] == [
+        (request["id"], "delete check", None)
+    ]
+
+
+def test_a_delete_dialog_still_open_after_the_countdown_shows_its_card(world: World) -> None:
+    # Outside auto mode, or with the user at the terminal, the dialog stays: its card comes once the wait is over.
+    request = report(world, "asked", {"command": "rmdir /srv/app/empty"})
+    created = age(world, request["id"], 131, None)
+    world.cache.sessions = [replace(at_dialog(SESSION_A), updated_at=permissions._iso(created))]
+    page = state(world)
+    assert [card["id"] for card in page["permission_requests"]] == [request["id"]] and page["held_requests"] == []
+    # Answered in the terminal later, it shows a minute marked closed, as any dialog (PERM-23), and counts as the
+    # terminal's answer.
+    agent_client(world).post(
+        f"/api/permissions/requests/{request['id']}/settle", json={"state": "answered"}, headers=world.agent()
+    )
+    age(world, request["id"], 140, 135)
+    assert [card["id"] for card in state(world)["settled_requests"]] == [request["id"]]
+    explained(world, request["id"])
+    reviewed = world.client.get("/api/patterns?days=1").json()["permissions"]["requests"]
+    assert [row["answered_by"] for row in reviewed] == ["terminal"]
+    assert reviewed[0]["explanation_words"] == 4
+
+
+@pytest.mark.parametrize(
+    ("command", "deletes"),
+    [
+        ("rm -rf build", True),
+        ("/bin/rm build", True),
+        ("rmdir build", True),
+        ('r"m" build', True),
+        ("git status; rm .venv", True),
+        ("npm run format", False),
+        ("cat rm.log", False),
+        ("ls ./rm-old", False),
+        ("python3 confirm.py", False),
+    ],
+)
+def test_which_dialogs_wait_for_the_delete_check(command: str, deletes: bool) -> None:
+    request = {"kind": "asked", "tool_name": "Bash", "tool_input": {"command": command}}
+    assert permissions.deletes(request) is deletes
+    assert permissions.deletes(request | {"kind": "denied"}) is False
+    assert permissions.deletes(request | {"tool_name": "Write", "tool_input": {"file_path": "/rm"}}) is False
 
 
 def test_an_answer_in_the_dialogs_own_second_keeps_its_restart_card_away(world: World) -> None:

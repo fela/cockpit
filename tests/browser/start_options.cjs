@@ -1,6 +1,6 @@
 // The settings a new session starts with (SPEC SESSION-22). With Claude and Codex both on, checks:
 // - the New session box shows a button per choice, the model with its effort and the account, each with its icon,
-//   starting on Claude Opus 5.5 at high effort with the account picked automatically;
+//   starting on Claude Opus 5.6 at high effort with the account picked automatically;
 // - the model button opens the model picker (model_picker.cjs checks it in full); the account list marks the default
 //   and shows each account's initial;
 // - picking a Codex model takes Codex's default effort and drops the account;
@@ -65,7 +65,7 @@ async function main() {
       return { context, page, posted };
     };
     const wide = (page) => page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-    // The start buttons under `scope` as they read, such as "Opus 5.5 high | Auto", and their icons; the Also pick (SPEC SESSION-31) is not one of them.
+    // The start buttons under `scope` as they read, such as "Opus 5.6 high | Auto", and their icons; the Also pick (SPEC SESSION-31) is not one of them.
     const line = (page, scope) => page.evaluate((scope) => [...document.querySelectorAll(`${scope} .start-options:not(.add-also) .start-button`)]
       .map((button) => button.textContent.trim()).join(" | "), scope);
     const buttonIcons = (page, scope) => page.evaluate((scope) => [...document.querySelectorAll(`${scope} .start-options:not(.add-also) .start-button`)]
@@ -106,7 +106,7 @@ async function main() {
     const box = page.locator("#work .composer:has(textarea[data-key='msg:new-session'])");
     await box.locator(".start-button").first().waitFor();
     check("the New session box shows a button per choice, each with its icon",
-      (await line(page, "#work")) === "Opus 5.5 high | Auto"
+      (await line(page, "#work")) === "Opus 5.6 high | Auto"
         && JSON.stringify(await buttonIcons(page, "#work")) === '[["claude"],["meter"]]',
       `${await line(page, "#work")} ${JSON.stringify(await buttonIcons(page, "#work"))}`);
     const keys = await box.locator(".start-button").evaluateAll((buttons) => buttons.map((button) => button.dataset.key.split(":").pop()));
@@ -121,11 +121,11 @@ async function main() {
       JSON.stringify(letters) === '["Automatic","Ppersonal","Wwork"]', JSON.stringify(letters));
     if (shots) await page.screenshot({ path: path.join(shots, "new-session-account-1440-light.png") });
     await box.locator('.start-pick:has(> [data-key="msg:new-session:account"]) .menu-list button[data-value="work"]').click();
-    check("a picked account shows its letter", (await line(page, "#work")) === "Opus 5.5 high | W", await line(page, "#work"));
+    check("a picked account shows its letter", (await line(page, "#work")) === "Opus 5.6 high | W", await line(page, "#work"));
     check("the list closes on a pick", await page.evaluate(() => !document.querySelector("#work .start-pick[open]")), "still open");
-    await chooseModel(page, "#work", "msg:new-session:model", "Opus 5.5", null);
+    await chooseModel(page, "#work", "msg:new-session:model", "Opus 5.6", null);
     check("picking the model already picked keeps the other picks and focus on its button",
-      (await line(page, "#work")) === "Opus 5.5 high | W"
+      (await line(page, "#work")) === "Opus 5.6 high | W"
         && await page.evaluate(() => document.activeElement.dataset.key === "msg:new-session:model"),
       await line(page, "#work"));
     await choose(page, "#work", "msg:new-session:account", "");
@@ -205,8 +205,8 @@ async function main() {
     await page.locator(".sidebar-add").click();
     const addArea = page.locator('#add-box textarea[data-key="add:new"]');
     await addArea.waitFor();
-    check("Add offers the start buttons too", (await line(page, "#add-box")) === "Opus 5.5 high | Auto", await line(page, "#add-box"));
-    await chooseModel(page, "#add-box", "add:new:model", "Sonnet 5.5", "low");
+    check("Add offers the start buttons too", (await line(page, "#add-box")) === "Opus 5.6 high | Auto", await line(page, "#add-box"));
+    await chooseModel(page, "#add-box", "add:new:model", "Sonnet 5.6", "low");
     await choose(page, "#add-box", "add:new:account", "work");
     const account = "work";
     await page.locator('#add-box .start-button[data-key="add:new:account"]').click();
@@ -232,14 +232,14 @@ async function main() {
     for (let waited = 0; waited < 120 && !posted.some((entry) => entry.path === "/api/items/add"); waited += 1) await sleep(100);
     const added = posted.find((entry) => entry.path === "/api/items/add");
     check("the item Add makes carries the picks",
-      added && added.status === 200 && added.body.model === "claude-sonnet-5-5" && added.body.effort === "low" && added.body.account === account
+      added && added.status === 200 && added.body.model === "claude-sonnet-5-6" && added.body.effort === "low" && added.body.account === account
         && added.body.provider === "claude", JSON.stringify(added && added.body));
 
     // A refused Add keeps its picks with its words, also after a reload.
     await page.route("**/api/items/add", (route) => route.fulfill({ status: 400, contentType: "application/json",
       body: JSON.stringify({ detail: "refused for the check" }) }));
     await page.locator(".sidebar-add").click();
-    await chooseModel(page, "#add-box", "add:new:model", "Sonnet 5.5", "low");
+    await chooseModel(page, "#add-box", "add:new:model", "Sonnet 5.6", "low");
     await addArea.fill("Refused add");
     await addArea.press("Enter");
     await page.waitForFunction(() => ui.drafts.get("add:new") === "Refused add", null, { timeout: 15000 });
@@ -249,7 +249,7 @@ async function main() {
     // The reload's notice of the refusal may cover the button.
     await page.evaluate(() => { if (!ui.adding) openAddBox(); });
     await addArea.waitFor();
-    check("a refused Add keeps its picks after a reload", (await line(page, "#add-box")) === "Sonnet 5.5 low | Auto",
+    check("a refused Add keeps its picks after a reload", (await line(page, "#add-box")) === "Sonnet 5.6 low | Auto",
       await line(page, "#add-box"));
     await page.keyboard.press("Escape");
 
@@ -291,7 +291,7 @@ async function main() {
       line: [...document.querySelectorAll("#work .start-options .start-button")].map((button) => button.textContent.trim()).join(" | "), sends: startPicks("msg:new-session", null).model,
       focused: document.activeElement.dataset.key }));
     check("in the tab where the user types in that box, the line shows what Send would start, and focus stays",
-      typed.line === "Opus 5.5 high | Auto" && typed.sends === null && typed.focused === "msg:new-session", JSON.stringify(typed));
+      typed.line === "Opus 5.6 high | Auto" && typed.sends === null && typed.focused === "msg:new-session", JSON.stringify(typed));
 
     // Another tab's switch to Codex takes the Account button away from under the user's focus; focus stays on the line.
     await box.locator('.start-button[data-key="msg:new-session:account"]').focus();
@@ -315,14 +315,14 @@ async function main() {
       document.body.append(document.querySelector("#add-box .start-options").cloneNode(true));
     });
     await sender.evaluate(() => {
-      ui.starts.set("add:new", { provider: null, model: "claude-sonnet-5-5", effort: "low", account: null });
+      ui.starts.set("add:new", { provider: null, model: "claude-sonnet-5-6", effort: "low", account: null });
       saveDrafts();
     });
     await idle.waitForFunction(() => document.querySelector("#add-box .start-options")?.textContent.includes("Sonnet")).catch(() => {});
     const sends = await idle.evaluate(() => ({ model: startPicks("add:new", null).model,
       focused: document.activeElement.classList.contains("start-button") }));
     check("an open Add box shows another tab's picks, the ones Add sends, with focus kept",
-      (await line(idle, "#add-box")) === "Sonnet 5.5 low | Auto" && sends.model === "claude-sonnet-5-5" && sends.focused,
+      (await line(idle, "#add-box")) === "Sonnet 5.6 low | Auto" && sends.model === "claude-sonnet-5-6" && sends.focused,
       `${await line(idle, "#add-box")} / ${JSON.stringify(sends)}`);
     await sender.evaluate(() => { ui.starts.delete("add:new"); saveDrafts(); });
     await idle.waitForFunction(() => !ui.starts.has("add:new"));
@@ -363,7 +363,7 @@ async function main() {
       return { before, after, focused };
     });
     check("an open Add box redraws when the setup stops offering its picks, with focus kept",
-      followed.before === "GPT-6.1 Terra extra high | Standard" && followed.after === "Opus 5.5 high | Auto" && followed.focused,
+      followed.before === "GPT-6.1 Terra extra high | Standard" && followed.after === "Opus 5.6 high | Auto" && followed.focused,
       JSON.stringify(followed));
 
     // Picks put back for an agent no longer enabled count as the defaults: the line shows them, Add sends them, and
@@ -380,7 +380,7 @@ async function main() {
     });
     check("picks for an agent no longer enabled count as the defaults, and the refused words still come back",
       disabled.thrown === null && (disabled.words || "").includes("Words for a disabled agent")
-        && Object.values(disabled.sends).every((value) => value === null) && disabled.line === "Opus 5.5 high | Auto",
+        && Object.values(disabled.sends).every((value) => value === null) && disabled.line === "Opus 5.6 high | Auto",
       JSON.stringify(disabled));
     await idle.evaluate(() => { ui.starts.delete("add:new"); ui.drafts.delete("add:new"); saveDrafts(); });
     // The tab sends its drafts to Cockpit a moment after the last change; closed before then, it would leave the Codex

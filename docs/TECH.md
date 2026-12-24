@@ -346,7 +346,8 @@ draft reply, answer buttons and optional command or permission request. Core lin
 are at most three `{label, url}` links the step is about, each label 1–40 characters
 and each address distinct; omitting them on an update keeps them. Ranking fields describe
 its score and reasons. Queue, focus, snooze, withdrawal and closure timestamps
-record its lifecycle. An early-look step can ask a question while its session keeps
+record its lifecycle. `needs_mic` marks a step the user can do only with a microphone,
+and `snooze_reason` is `no mic` while a No mic hold keeps it asleep. An early-look step can ask a question while its session keeps
 working, yielding its queue place to ordinary steps.
 
 The queue has four places. Further prepared steps wait in Ready next. The user's
@@ -513,7 +514,7 @@ Codex threads use one private `codex app-server` subprocess. Cockpit initializes
 its newline-delimited JSON protocol, correlates requests and receives notifications
 on a reader thread. It uses the CLI's existing sign-in and managed restrictions,
 and explicitly starts and resumes threads with `workspace-write` and `on-request`
-approvals. New Claude sessions use Opus 5.5 at high effort; new Codex sessions use
+approvals. New Claude sessions use Opus 5.6 at high effort; new Codex sessions use
 GPT-6.3 Astra at high effort. `config.MAIN_MODEL` and `config.SESSION_OPTIONS` define these
 defaults; `delivery.py` passes the selected model and effort explicitly. The
 new-session menu can override them, and saved Codex threads retain those choices.
@@ -691,7 +692,14 @@ response retains serialized bytes only for changed fields while building its bod
 Full bootstrap and recovery responses reuse all the
 encoded fields too, avoiding a second serialization of the complete state.
 
-Markdown HTML is reused in a 512-entry process cache. Keys contain the source,
+The page worker also reads the parts' page fields (`parts.Part.page_fields`), such as
+the flashcards that are due. These make many small reads, and in the server each one
+can wait up to 5 ms for the interpreter while another thread computes. Each worker keeps
+a deck of its own, whose card files it reads again once they change.
+
+Each page worker keeps up to 1,024 Markdown fragments and up to 1,024 lists of
+reference numbers parsed from the text. Each read resolves those numbers against
+the current board. The HTML cache keys contain the source,
 rendering mode, and only the item, step and figure references used by that source.
 Renamed mentions and updated page figures therefore render again. Documents over
 32,768 characters render directly. Empty or whitespace-only Markdown returns an
@@ -778,7 +786,8 @@ it, the test files a change can affect before pushing it, and every test file.
 Once the scheduled full run is set up (see "The scheduled full run" below),
 every test file runs once a day, so the third line is for a change to the test
 setup itself.
-The Python fixtures create temporary databases, repositories, provider settings
+Tests that read or edit the spec use the `spec_repos` fixture for their own
+checkout and remote. The Python fixtures create temporary databases, provider settings
 and fake agent processes. `tests/test_spec.py` checks Markdown block parsing and
 spec editing. Provider tests use fake protocol requests rather than live model
 calls. See [browser test instructions](../tests/browser/README.md) for separate
