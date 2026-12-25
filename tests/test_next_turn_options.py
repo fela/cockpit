@@ -173,7 +173,7 @@ def test_claude_changes_use_commands_without_copy_or_model_turn(world, agent):
                 [entry] = hooks["PreModelSwitch"]
                 [hook] = entry["hooks"]
                 command, expires_at = hook["command"].rsplit(" --expires-at ", 1)
-                assert command == f"cockpit allow-model-switch {SESSION_A} claude-sonnet-5-5"
+                assert command == f"cockpit allow-model-switch {SESSION_A} claude-sonnet-5-6"
                 assert expires_at.isdecimal() and hook["timeout"] == 30
             else:
                 assert hooks == {}
@@ -193,16 +193,16 @@ def test_claude_changes_use_commands_without_copy_or_model_turn(world, agent):
     account.folder.mkdir(parents=True, exist_ok=True)
     (account.folder / "settings.json").write_text(json.dumps({"model": "opus"}))
     sent = post(world, "The actual requested work", {"item_id": item["id"], "session_id": SESSION_A,
-                                                   "provider": "claude", "model": "claude-sonnet-5-5", "effort": "max"})
+                                                   "provider": "claude", "model": "claude-sonnet-5-6", "effort": "max"})
     assert sent["state"] == "sent" and sent["session_id"] == SESSION_A
     # Neither command changed the user's defaults for new sessions.
     assert json.loads((account.folder / "settings.json").read_text()) == {"model": "opus", "theme": "dark"}
     prompts = [args[-1] for args, _ in world.runner.calls if args[:2] == ["claude", "--bg"]]
-    assert prompts[:2] == ["/model claude-sonnet-5-5", "/effort max"]
+    assert prompts[:2] == ["/model claude-sonnet-5-6", "/effort max"]
     assert len(prompts) == 3 and prompts[-1].count("The actual requested work") == 1
     conn = db.connect(world.db_path)
     assert store.chosen_effort(conn, SESSION_A) == "max"
-    assert store.started_models(conn, [SESSION_A])[SESSION_A] == "claude-sonnet-5-5"
+    assert store.started_models(conn, [SESSION_A])[SESSION_A] == "claude-sonnet-5-6"
     conn.close()
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from cockpit import render
 from cockpit.render import (
     NO_REFS,
     DocLinks,
@@ -24,6 +25,22 @@ def test_empty_and_whitespace_markdown_renders_empty_in_every_mode(text):
     assert markdown_html(text, refs) == ""
     assert markdown_inline_html(text, refs) == ""
     assert step_markdown_html(text, {12: 1}, refs) == ""
+
+
+def test_a_second_pass_over_a_large_board_reuses_the_text_and_html():
+    def draw():
+        for number in range(130):
+            markdown_inline_html(f"Ask {number}", NO_REFS)
+            markdown_inline_html(f"Why {number}", NO_REFS)
+            step_markdown_html(f"Body {number}", {}, NO_REFS)
+            step_markdown_html(f"Details for item {number}", {}, NO_REFS)
+
+    draw()
+    scans = render._references.cache_info().hits
+    renders = render._cached_html.cache_info().hits
+    draw()
+    assert render._references.cache_info().hits == scans + 4 * 130
+    assert render._cached_html.cache_info().hits == renders + 4 * 130
 
 
 def test_reused_html_tracks_renames_projects_moves_and_new_mentions():
@@ -227,6 +244,17 @@ def test_a_documents_relative_links_open_the_pages_of_its_other_files() -> None:
     )
     # Elsewhere a relative link stays text, as before.
     assert markdown_html("[Sweeps](references/sweep.md)", NO_REFS) == "<p>[Sweeps](references/sweep.md)</p>\n"
+
+
+def test_a_summary_is_kept_until_an_item_it_mentions_changes() -> None:
+    summary = "waits on item 10 &amp; item_20"
+    first = mentions_html(summary, REFS)
+    hits = render._cached_html.cache_info().hits
+    assert mentions_html(summary, Refs({**REFS.items, 30: ("Renamed", "")}, REFS.steps)) == first
+    assert render._cached_html.cache_info().hits == hits + 1
+    assert 'title="New title"' in mentions_html(summary, Refs({**REFS.items, 10: ("New title", "")}, REFS.steps))
+    assert mentions_html(summary, NO_REFS) == "waits on item 10 &amp;amp; item_20"
+    assert mentions_html(" ", REFS) == " "
 
 
 def test_a_summary_and_a_short_line_link_their_mentions() -> None:

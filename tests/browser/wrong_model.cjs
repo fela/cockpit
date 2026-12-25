@@ -31,8 +31,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const LAST = new Date(Date.now() - 20 * 60e3).toISOString();
 const ROWS = [
   {
-    session_id: "33333333-3333-4333-8333-333333333333", name: "Reminder fix", model: "claude-sonnet-5-5", intended: "claude-opus-5-5",
-    claude: true, latest: "claude-sonnet-5-5", first: new Date(Date.now() - 40 * 60e3).toISOString(), last: LAST, calls: 10, back: false,
+    session_id: "33333333-3333-4333-8333-333333333333", name: "Reminder fix", model: "claude-sonnet-5-6", intended: "claude-opus-5-5",
+    claude: true, latest: "claude-sonnet-5-6", first: new Date(Date.now() - 40 * 60e3).toISOString(), last: LAST, calls: 10, back: false,
   },
   {
     session_id: "44444444-4444-4444-8444-444444444444",
@@ -119,7 +119,7 @@ async function main() {
       const second = await opened(ROWS[1]);
       const first = await opened(ROWS[0]);
       const mine = [first.text, second.text];
-      check(mine[0].startsWith("Session “Reminder fix” ran on claude-sonnet-5-5 instead of claude-opus-5-5: 10 calls, the last at"),
+      check(mine[0].startsWith("Session “Reminder fix” ran on claude-sonnet-5-6 instead of claude-opus-5-5: 10 calls, the last at"),
         `${at}: the first names the session, both models and the calls (${mine[0]})`);
       check(mine[0].includes("/model claude-opus-5-5 in that session moves it back."), `${at}: one still off says how to move it back`);
       check(mine[1].includes("1 call,") && mine[1].includes("It is back on claude-fable-5-2."), `${at}: one back names the model it is back on, a restart's here`);

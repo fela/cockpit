@@ -29,7 +29,7 @@ A check and a sweep give each step they re-check one verdict and act on it.
 | Verdict | Action |
 | --- | --- |
 | Valid | Record `cockpit step checked ID --as sweep --note "what was checked"`. |
-| Need gone | Close the ordinary need with a reason. Apply finish-step rules to completion asks. |
+| Request already handled or no longer needed | Close the ordinary need with a reason. Apply finish-step rules to completion asks. |
 | Ready with a stale fact | Record the change and ask the owner to update the same need in place. |
 | Fails readiness | Withdraw it and ask the owner to prepare it. |
 | User snoozed it | Preserve it and request any necessary update. |
@@ -39,7 +39,7 @@ Leave active work, and a session the user used within 30 minutes, to continue.
 
 ## Check
 
-A check names the top one or two steps. Check only those; leave sweep registration, collection and ranking for sweeps.
+A check names steps among the four places of the user's queue. Check only those; leave sweep registration, collection and ranking for sweeps.
 Read `.queue` and each item. Verify CI, conflicts, threads, owner updates, newer replies, body, ask, draft and inline screenshots.
 Use the verdicts above. A finish step closes by the user's press; rewrite or withdraw when it no longer holds.
 Preserve user snoozes and edits. If ranking needs attention, use `cockpit sweep request --as check --reason "what changed"`.
@@ -52,6 +52,7 @@ User messages, hand-offs, to-dos, goals, feedback, Update and Restart can resume
 Choose the quickest step that will stay valid while the user is away, preferably finishable in a minute or two.
 Use a prepared decision, own-PR merge, to-do or personal review. Pass over moving CI, active reviews and threads.
 Among quick stable steps choose the highest score; otherwise choose the highest stable step. Keep the queue if none will hold.
+Before pausing, check any card you move to the top.
 Raise that step's score above others, leaving quick finish steps above it when appropriate.
 Use reasons "quick to start with" and "stays valid while you are away".
 If needed, yield the lowest unprotected queue place so the highest ready-next step enters. Respect user controls and timers.
@@ -64,6 +65,7 @@ Run `cockpit sweep start --as sweep --reorder`, then read state, goals and Inbox
 A 409 means another run owns the sweep; stop and report it. When rescoring fails, finish with `--error`.
 Rescore from existing item and step text. Put only item identifier, need, score and reasons for changed scores.
 When the user is still away, keep a quick stable step first under Pause. Sweeps remain paused.
+Cockpit then sends a check of the four places, so leave live checks to it.
 Finish with `cockpit sweep finish ID --as sweep --summary "Reorder: what moved; what is first"`.
 
 ## Score and reasons

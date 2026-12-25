@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -103,6 +105,17 @@ def database_at(path: Path, version: int) -> sqlite3.Connection:
     for number, script in enumerate(db.MIGRATIONS[:version], start=1):
         conn.executescript(f"BEGIN; {script}; PRAGMA user_version = {number}; COMMIT;")
     return conn
+
+
+@contextmanager
+def readable_page(conn: sqlite3.Connection) -> Iterator[None]:
+    """Lets `store.page_state` read a database from before migration 150, which adds an index it names. The index
+    stands in until the block ends, so the migration afterwards builds the real one."""
+    conn.execute("CREATE INDEX messages_user_sent ON messages(sent_at) WHERE author = 'user' AND state = 'sent'")
+    try:
+        yield
+    finally:
+        conn.execute("DROP INDEX messages_user_sent")
 
 
 def fill_version_8(conn: sqlite3.Connection, guidance: str) -> None:
@@ -1122,7 +1135,7 @@ def test_migration_97_names_opus_5_5_for_claude_sessions_started_on_the_default(
     conn = database_at(tmp_path / "old.db", 96)
     insert = ("INSERT INTO messages (id, author, text, state, created_at, via, session_id, new_options)"
               " VALUES (?, 'user', 'go', 'sent', '2026-11-09T00:00:00Z', ?, ?, ?)")
-    picked = json.dumps({"model": "claude-sonnet-5-5", "effort": None, "account": None})
+    picked = json.dumps({"model": "claude-sonnet-5-6", "effort": None, "account": None})
     conn.execute(insert, (1, "new", "s-default", None))
     conn.execute(insert, (2, "new", "s-effort", json.dumps({"model": None, "effort": "low", "account": "work"})))
     conn.execute(insert, (3, "new", "s-picked", picked))
@@ -1242,7 +1255,8 @@ def test_page_agent_activity_skips_message_bodies_after_upgrade(tmp_path):
                 ("cockpit", "first", "2026-11-16T04:00:00Z"),
             ]],
         )
-        before = store.page_state(conn, "user", [], [], tmp_path, set())
+        with readable_page(conn):
+            before = store.page_state(conn, "user", [], [], tmp_path, set())
         assert before["items"][0]["last_agent_message_at"] == "2026-11-16T02:00:00Z"
         db.migrate(conn)
         queries = []
@@ -1258,7 +1272,7 @@ def test_page_agent_activity_skips_message_bodies_after_upgrade(tmp_path):
             for column in ("compared_on", "cover_image_id", "cover_hidden"):  # columns later migrations add to items
                 each.pop(column)
         for each in after["messages"]:
-            for column in ("return_baseline", "files"):  # columns later migrations add to messages
+            for column in ("return_baseline", "files", "answer_pick"):  # columns later migrations add to messages
                 each.pop(column)
         assert after == before
         query = next(query for query in queries if "MAX(created_at) AS at FROM messages" in query)
@@ -1298,7 +1312,8 @@ def test_page_reads_sends_failures_and_sweeps_by_index_after_upgrade(tmp_path):
             return (store.page_state(conn, "user", [], [], tmp_path, set()), store.session_tasks(conn, {"first"}),
                     patterns.sweep_times(conn, 7, now))
 
-        before = read()
+        with readable_page(conn):
+            before = read()
         assert before[1] == {"first": item["id"]}
         assert before[2]["full"] is not None
         db.migrate(conn)
@@ -1315,12 +1330,14 @@ def test_page_reads_sends_failures_and_sweeps_by_index_after_upgrade(tmp_path):
             for column in ("compared_on", "cover_image_id", "cover_hidden"):  # columns later migrations add to items
                 each.pop(column)
         for each in after[0]["messages"]:
-            for column in ("return_baseline", "files"):  # columns later migrations add to messages
+            for column in ("return_baseline", "files", "answer_pick"):  # columns later migrations add to messages
                 each.pop(column)
         assert after == before
         for marker, index in (("state = 'sent' AND item_id IS NOT NULL", "messages_sent_session"),
                               ("(state = 'failed' AND dismissed_at IS NULL)", "messages_state"),
-                              ("'sweep.started', 'sweep.finished'", "events_kind_at")):
+                              ("'sweep.started', 'sweep.finished'", "events_kind_at"),
+                              ("sent_at >= ", "messages_user_sent"),
+                              ("status != 'open' AND s.closed_at >= ", "steps_closed_at")):
             query = next(query for query in queries if marker in query)
             plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
             assert any(index in line for line in plan), (index, plan)
@@ -1332,6 +1349,18 @@ def test_page_reads_sends_failures_and_sweeps_by_index_after_upgrade(tmp_path):
             conn.set_trace_callback(None)
         plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + queries[0])]
         assert plan[0] == "SCAN messages USING INDEX messages_model_choice", plan
+    finally:
+        conn.close()
+
+
+def test_version_150_drops_the_usage_reports_of_earlier_cache_versions(tmp_path: Path) -> None:
+    conn = database_at(tmp_path / "old.db", 149)
+    try:
+        conn.executemany("INSERT INTO kv (key, value) VALUES (?, '1')",
+                         [("spend-report-v1:a",), ("spend-report-v2:a",), ("spend-report-v3:a",), ("other",)])
+        db.migrate(conn)
+        kept = {row[0] for row in conn.execute("SELECT key FROM kv WHERE key LIKE 'spend%' OR key = 'other'")}
+        assert kept == {"spend-report-v3:a", "other"}
     finally:
         conn.close()
 

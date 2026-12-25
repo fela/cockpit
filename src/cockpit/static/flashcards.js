@@ -30,6 +30,8 @@
   // Decks and tags snoozed here, by name, hidden the same way.
   const heldDecks = new Map();
   const heldTags = new Map();
+  // The tag of a card the user can answer only with a microphone (flashcards.py), held while a No mic hold runs.
+  const MIC_TAG = "needs::audio-in";
   // Whether `tag` is `held` or a tag beneath it, as on Cockpit (flashcards.py `under`).
   const under = (tag, held) => tag === held || tag.startsWith(`${held}::`);
   // A board saved on the device before cards had tags lists none.
@@ -640,7 +642,7 @@
   }
 
   // The card's ⋯, as a step's (app.js `stepMenu`, VIEW-29): Snooze this card, to a time or in the user's words, its
-  // deck, one of its tags or all cards, and Drop. While all cards are snoozed, the settings row below the card has
+  // deck, one of its tags or all cards, No mic, and Drop. While all cards are snoozed, the settings row below the card has
   // Resume, so the menu holds no Snooze all cards.
   function cardMenu(board) {
     const { card } = shown;
@@ -648,9 +650,10 @@
     const deckKey = `${MENU_KEY}:deck`;
     const tagKey = `${MENU_KEY}:tag`;
     const allKey = `${MENU_KEY}:all`;
+    const micKey = `${MENU_KEY}:mic`;
     const el = h("details", { class: "menu step-menu fc-menu" });
     el.open = ui.open.has(MENU_KEY);
-    const forget = () => { for (const key of [MENU_KEY, snoozeKey, deckKey, tagKey, allKey]) ui.open.delete(key); };
+    const forget = () => { for (const key of [MENU_KEY, snoozeKey, deckKey, tagKey, allKey, micKey]) ui.open.delete(key); };
     rememberOpen(el, (open) => { if (open) ui.open.add(MENU_KEY); else forget(); });
     const close = () => {
       forget();
@@ -726,8 +729,12 @@
       h("span", { class: "menu-label", text: "Other time…" }));
     // A tag snoozes for three review days, the middle of a deck's choices, so its list names only the tags.
     const tags = snoozableTags(card);
+    const noMicMenu = opens(micKey, icon("mic-off"), "No mic",
+      noMicTimes().map(([label], index) => [label, () => noMicTimes()[index][1]]), noMic, null);
+    noMicMenu[0].title = NO_MIC_TIP;
     const groups = [
       [...opens(snoozeKey, icon("clock"), "Snooze", times, (until) => snoozeCard(card, until, null), otherTime),
+        ...noMicMenu,
         ...(deckTimes.length ? opens(deckKey, svg(MARK), `Snooze ${deckName(card.deck)} cards`, deckTimes, snoozeDeck, null) : []),
         ...(tags.length && board.day_ends?.[2] ? opens(tagKey, svg(TAG), "Snooze a tag for 3 days",
           tags.map((tag) => [tagName(tag), () => new Date(board.day_ends[2])]),
@@ -976,6 +983,49 @@
     return read.id && entry?.id === read.id && entry.status === "read" ? entry.until : standIn;
   }
 
+  // The cards that need a microphone leave at once with a No mic hold and may come back once it ends; `saved` says
+  // Cockpit took the press. With no such card due nothing is held: a held tag starts the count to the next card again.
+  function micHeld(held, saved) {
+    const due = (ui.state.flashcards?.cards || []).some((card) => (card.tags || []).some((tag) => under(tag, MIC_TAG)));
+    if (held && due) heldTags.set(MIC_TAG, saved ? Date.now() : null);
+    else heldTags.delete(MIC_TAG);
+  }
+
+  // The user has no microphone until `until` (SPEC VIEW-38). A card not marked as needing one gets the mark.
+  async function noMic(until) {
+    const was = shown;
+    if (!was) return;
+    const { card } = was;
+    const marked = (card.tags || []).includes(MIC_TAG);
+    const earlier = drawn(ui.state).no_mic?.until || null;
+    if (wanted === card.id) wanted = null;
+    micHeld(true, false);
+    settled.set(card.id, null);
+    was.leftAt = Date.now();
+    shown = null;
+    Motion.fromTop();
+    const send = (iso, needs_mic) => optimistic(noMicChange(iso, null, null),
+      () => sendNoMic("/api/flashcards/no-mic", { card_id: card.id, until: iso, needs_mic }), null);
+    try {
+      await send(isoUtc(until), true);
+      micHeld(true, true);
+      settled.set(card.id, Date.now());
+      keep(was);
+      toast(`No mic until ${when(until)}`, false, { label: "Undo", run: () => {
+        const back = stillAhead(earlier);
+        micHeld(back !== null, false);
+        return bringBack(card.id, was.behind, was, () => send(back, marked).then(() => micHeld(back !== null, true)), {});
+      } });
+    } catch (error) {
+      micHeld(false, true);
+      settled.delete(card.id);
+      if (!shown) shown = was;
+      else keep(was);
+      toast(`No mic not set: ${error.message}`, true);
+      safeRender();
+    }
+  }
+
   async function snoozeTag(tag, until) {
     const was = shown;
     if (!was) return;
@@ -1123,12 +1173,13 @@
   // Undo of a rating, a Drop or a snooze, and a snoozed card's, deck's or tag's row in Waiting. `behind` is the step the
   // card stood in front of, whose timer started when the card left. `was` is the card as it left Next up: Undo in a
   // notice shows it again at once, its answer showing if it did, while Cockpit saves the Undo. A row in Waiting passes
-  // null, and its card shows once Cockpit took it. Whether Cockpit took it.
+  // null, and its card shows once Cockpit took it. `path` is where `body` goes, or a function that saves the Undo.
+  // Whether Cockpit took it.
   function bringBack(id, behind, was, path, body) {
     const back = was && { ...was, look: null, leftAt: null, shownAt: was.shownAt + Date.now() - was.leftAt,
       revealedAt: was.revealedAt === null ? null : was.revealedAt + Date.now() - was.leftAt };
     if (back) placeBack(id, behind, body, back);
-    const saving = api("POST", path, body).then(() => {
+    const saving = (typeof path === "function" ? path() : api("POST", path, body)).then(() => {
       if (back) wantedAt = Date.now();
       else placeBack(id, behind, body, null);
       refresh();
@@ -1279,6 +1330,6 @@
   }, true);
 
   const before = window.cockpitPart || {};
-  window.cockpitPart = { ...before, nextCard, inboxCards, pickCard, pickedRow, putBack, cardComing, snoozedCards,
+  window.cockpitPart = { ...before, nextCard, inboxCards, pickCard, pickedRow, putBack, cardComing, snoozedCards, micHeld,
     notice: (state) => { before.notice?.(state); noticeReads(state); } };
 })();

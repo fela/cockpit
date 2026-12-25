@@ -61,8 +61,15 @@
     const delays = new Map();
     // Per page and name, the save that failed last, to try again, and why; a later save that works clears it.
     const failed = new Map();
+    // Per page and name, the newest choice until its save works: it waits, saves or failed.
+    const unsaved = new Map();
+    let ended = 0;
     return {
       save,
+      // By name, what the user chose on the page that is not saved yet.
+      unsaved: (pageId) => Object.fromEntries([...unsaved.values()].filter((each) => each.pageId === pageId).map(({ body }) => [body.name, body.chosen])),
+      // How many saves have ended so far.
+      ended: () => ended,
       flush(pageId, name) {
         const key = `${pageId} ${name}`;
         const next = waiting.get(key);
@@ -81,6 +88,8 @@
     };
     function save(pageId, body, done, typing) {
       const key = `${pageId} ${body.name}`;
+      dispatchEvent(new CustomEvent("cockpit:choice-made", { detail: { pageId } }));
+      unsaved.set(key, { pageId, body });
       const queued = waiting.has(key);
       waiting.set(key, { body, done, typing });
       // A blur or explicit choice flushes the text that was waiting. More typing restarts its quiet interval.
@@ -103,7 +112,11 @@
           waiting.set(key, null);
           const error = await saveOne(pageId, next.body, next.done);
           if (error) failed.set(key, { pageId, ...next, error });
-          else failed.delete(key);
+          else {
+            failed.delete(key);
+            if (unsaved.get(key)?.body === next.body) unsaved.delete(key);
+          }
+          ended++;
         }
         waiting.delete(key);
       })();
@@ -163,10 +176,25 @@
     }
   }
 
+  // Sends the frame the saved choices, with those not saved yet over them. A save that ends during the read may be
+  // missing in it, so the read starts again. The main page of a tab opened before an update of Cockpit may hold a queue
+  // that lacks `unsaved` and `ended`; the frame then gets the saved choices alone.
+  // Two reads for one frame can come back out of order: an answer older than the one the frame shows is dropped.
+  let reads = 0;
+  const shows = new WeakMap();
   async function restore(frame, pageId) {
     try {
-      const data = replyData(await readThroughRestart(`/api/item-pages/${pageId}/choices`, { credentials: "same-origin" }));
-      const choices = Object.fromEntries(data.choices.map((choice) => [choice.name, choice.chosen]));
+      let data;
+      let turn;
+      let ended;
+      do {
+        turn = ++reads;
+        ended = queue.ended?.();
+        data = replyData(await readThroughRestart(`/api/item-pages/${pageId}/choices`, { credentials: "same-origin" }));
+      } while (queue.ended?.() !== ended);
+      if (shows.get(frame) > turn) return;
+      shows.set(frame, turn);
+      const choices = { ...Object.fromEntries(data.choices.map((choice) => [choice.name, choice.chosen])), ...queue.unsaved?.(pageId) };
       frame.contentWindow?.postMessage({ cockpitChoices: { type: "set", choices } }, "*");
     } catch (error) {
       logError("reading a page's choices", error);
@@ -182,6 +210,14 @@
     if (message.type === "ready") restore(frame, pageId);
     else if (message.type === "chose") choose(frame, pageId, message);
     else if (message.type === "flush" && typeof message.name === "string") queue.flush(pageId, message.name);
+  });
+
+  // A page that waited hidden (pages.js) shows the choices made meanwhile, on another device say.
+  document.addEventListener("cockpit:shown", () => {
+    for (const frame of document.querySelectorAll("#pages-preview iframe")) {
+      const pageId = pageOf(frame);
+      if (pageId) restore(frame, pageId);
+    }
   });
 
 })();

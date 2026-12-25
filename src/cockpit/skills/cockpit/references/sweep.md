@@ -242,6 +242,7 @@ Keep release follow-up on an open item, with every relevant PR linked and a wake
 
 ### 6. Rank steps and preserve places
 
+Rank cards using what you learned about who's still waiting and why.
 Score ready steps under [Score and reasons](short-runs.md#score-and-reasons). Preserve user controls and update ready steps in place.
 Withdraw only work that is no longer ready. Restore a withdrawn step with its full text and fields.
 

@@ -8,12 +8,14 @@ const folder = process.argv[2] || path.resolve(__dirname, "../../src/cockpit/sta
 const source = (name) => fs.readFileSync(path.join(folder, name), "utf8");
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const noop = () => {};
-function world() {
-  const handlers = new Map(), timers = new Map(), sent = [], held = new Set(), notes = [];
+function world(top) {
+  const handlers = new Map(), timers = new Map(), sent = [], held = new Set(), notes = [], shown = [], errors = [], reads = [];
   let timerId = 0;
-  const frame = { contentWindow: {}, getAttribute: () => "/pages/3/figure", dataset: { step: "7" } };
+  let show;
+  const frame = { contentWindow: { postMessage: (data) => shown.push({ ...data.cockpitChoices.choices }) }, getAttribute: () => "/pages/3/figure", dataset: { step: "7" } };
   const context = vm.createContext({ CustomEvent, TRY_MS: 30000,
-    document: { querySelectorAll: () => [frame] }, logError: noop,
+    document: { querySelectorAll: () => [frame], addEventListener: (_name, fn) => { show = fn; } }, logError: (_where, error) => errors.push(error),
+    readThroughRestart: () => new Promise((resolve) => reads.push((chosen) => resolve({ data: { choices: [{ name: "field", chosen }] } }))),
     setTimeout: (fn) => { const id = ++timerId; timers.set(id, fn); return id; },
     clearTimeout: (id) => timers.delete(id),
     addEventListener: (name, fn) => handlers.set(name, fn),
@@ -26,11 +28,12 @@ function world() {
     },
   });
   context.window = context;
+  if (top) context.top = top;
   vm.runInContext(source("page-choices.js"), context);
   const message = (body) => handlers.get("message")({ source: frame.contentWindow, data: { cockpitChoices: body } });
   const choose = (chosen, typing) => message({ type: "chose", name: "field", chosen, label: "", typing });
   const settle = () => context.CockpitChoices.settled(7);
-  return { context, message, choose, sent, held, timers, notes, settle };
+  return { context, message, choose, sent, held, timers, notes, settle, shown, errors, reads, show: () => show() };
 }
 (async () => {
   {
@@ -86,6 +89,79 @@ function world() {
     assert.deepEqual(w.sent.map((body) => body.chosen), ["first", "last"]);
     assert.equal(w.held.size, 0);
     console.log("PASS slow saves retain the newest queued text and hold the answer");
+  }
+  {
+    // Each save waits for its own `answer`.
+    const slow = (top) => {
+      const w = world(top), answers = [];
+      w.context.sendAction = (_url, options) => {
+        w.sent.push(JSON.parse(options.body));
+        return new Promise((resolve, reject) => answers.push({ works: () => resolve({ data: {} }), fails: () => reject(new Error("offline")) }));
+      };
+      return { ...w, answers };
+    };
+
+    const during = slow();
+    during.show();
+    during.choose("b", false);
+    await tick();
+    during.reads.shift()("a");
+    await tick();
+    assert.deepEqual(during.shown, [{ field: "b" }], "a read from before the choice puts the old one back while the new one saves");
+    during.show();
+    during.answers.shift().works();
+    await tick();
+    during.reads.shift()("a");
+    await tick();
+    assert.equal(during.shown.length, 1, "a read that a save overtook reaches the page");
+    during.reads.shift()("b");
+    await tick();
+    assert.deepEqual(during.shown.at(-1), { field: "b" });
+    during.show();
+    during.reads.shift()("c");
+    await tick();
+    assert.deepEqual(during.shown.at(-1), { field: "c" }, "a saved choice hides a later one from another device");
+
+    const loaded = slow();
+    loaded.choose(null, false);
+    await tick();
+    loaded.message({ type: "ready" });
+    loaded.reads.shift()("a");
+    await tick();
+    assert.deepEqual(loaded.shown, [{ field: null }], "a page that loads while a cleared choice saves shows the old choice");
+    loaded.answers.shift().fails();
+    await tick();
+    loaded.message({ type: "ready" });
+    loaded.reads.shift()("a");
+    await tick();
+    assert.deepEqual(loaded.shown.at(-1), { field: null }, "a page hides the choice that failed to save and goes with the next Send");
+
+    loaded.message({ type: "chose", name: "other", chosen: "x", label: "", typing: false });
+    const sends = [loaded.settle(), loaded.settle()];
+    while (loaded.answers.length) {
+      loaded.answers.shift().works();
+      await tick();
+    }
+    await Promise.all(sends);
+    assert.equal(loaded.held.size, 0, "two Sends that wait for one save, then both retry a failed choice, leave it unfinished");
+
+    const twice = slow();
+    twice.message({ type: "ready" });
+    twice.message({ type: "ready" });
+    const [first, second] = twice.reads.splice(0);
+    second("b");
+    await tick();
+    first("a");
+    await tick();
+    assert.deepEqual(twice.shown, [{ field: "b" }], "a read overtaken by a newer one puts the older choice back");
+
+    const old = slow({ CockpitChoices: { save: noop, flush: noop, settled: async () => {} } });
+    old.show();
+    old.reads.shift()("a");
+    await tick();
+    assert.deepEqual(old.shown, [{ field: "a" }], "a page in a tab from before an update misses the saved choices");
+    assert.deepEqual(old.errors, []);
+    console.log("PASS a page shows the newest choice through slow reads and saves, also in a tab from before an update");
   }
   {
     const pending = [], errors = [];

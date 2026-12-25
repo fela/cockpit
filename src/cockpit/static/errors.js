@@ -132,7 +132,8 @@
   const scopeKey = scoped ? `${scope}.${scopeUntil}` : "unscoped";
   const OUTBOX = `cockpit.outbox.${scopeKey}.`;
   const PUT_BACK = "cockpit.put-back";
-  // A Take back's images and files, applied by a page without the board's reply boxes, wait here for the board.
+  // A Take back's images and files, applied by a page without the board's reply boxes, wait for the board under names
+  // starting with this.
   const UNSENT_FILES = "cockpit.unsent-files";
   const PAGE_LOCK = `cockpit-page:${scopeKey}:`;
   const PAGE_ID = crypto.randomUUID();
@@ -169,7 +170,7 @@
       || /^\/api\/messages(?:\/\d+\/(?:hold|release|follow-up|retry))?$/.test(path)
       || /^\/api\/item-pages\/\d+\/comments(?:\/(?:item|send))?$/.test(path)
       || /^\/api\/(?:spec\/part|skills\/[^/]+\/part|timezone\/(?:report|keep)|briefings\/\d+\/read|accounts\/prefer)$/.test(path)
-      || /^\/api\/(?:items\/add|feedback|writing|warnings\/(?:snooze|message))$/.test(path);
+      || /^\/api\/(?:items\/add|feedback|writing|no-mic|warnings\/(?:snooze|message))$/.test(path);
   }
   // The parts' actions that wait in the outbox like Cockpit's own: a part's first script (Part.first_scripts) lists
   // them in `cockpitPartActions` before this file runs, each a method, a RegExp for its path, and the resource its
@@ -242,15 +243,40 @@
     clearScope();
   });
   addEventListener("offline", () => { checkSession = true; });
-  const scopeChannel = scoped && "BroadcastChannel" in window ? new BroadcastChannel("cockpit-offline") : null;
-  if (scopeChannel) scopeChannel.onmessage = ({ data }) => {
+  function endScope() {
+    clearScope();
+    dispatchEvent(new CustomEvent("cockpit:offline-cleared", { detail: { user: scope, until: scopeUntil, scope: `${scope}-${scopeUntil}` } }));
+  }
+  // A message that reaches a page in the back-forward cache makes Chrome drop it, so the page stops listening while it
+  // is there, and back from it checks the sign-in at once: the device's owner, set by offline.js, changes when another
+  // tab signs out or in, and Cockpit answers for the sign-in itself.
+  const OWNER = "cockpit.offline-owner", ENDED = "cockpit.offline-ended";
+  let ownedAtLoad = false;
+  try { ownedAtLoad = scoped && localStorage.getItem(OWNER) === `${scope}-${scopeUntil}`; } catch { /* Storage blocked: Cockpit's answer still holds. */ }
+  let scopeChannel = null;
+  function listenForScope() {
+    if (!scoped || !("BroadcastChannel" in window)) return;
+    scopeChannel = new BroadcastChannel("cockpit-offline");
+    scopeChannel.onmessage = ({ data }) => {
+      if (window.CockpitOffline || revoked) return;
+      const same = data?.user === scope && Number(data?.until) === scopeUntil;
+      if ((data?.kind === "switch" && !same) || (data?.kind === "forget" && same)) endScope();
+    };
+  }
+  listenForScope();
+  addEventListener("pagehide", (event) => { if (event.persisted && scopeChannel) { scopeChannel.close(); scopeChannel = null; } });
+  addEventListener("pageshow", (event) => {
+    if (!event.persisted || !scoped) return;
+    if (!scopeChannel) listenForScope();
     if (window.CockpitOffline || revoked) return;
-    const same = data?.user === scope && Number(data?.until) === scopeUntil;
-    if ((data?.kind === "switch" && !same) || (data?.kind === "forget" && same)) {
-      clearScope();
-      dispatchEvent(new CustomEvent("cockpit:offline-cleared", { detail: { user: scope, until: scopeUntil, scope: `${scope}-${scopeUntil}` } }));
-    }
-  };
+    checkSession = true;
+    let ended = false;
+    try {
+      ended = (ownedAtLoad && localStorage.getItem(OWNER) !== `${scope}-${scopeUntil}`) || localStorage.getItem(ENDED) === `${scope}-${scopeUntil}`;
+    } catch { /* Storage blocked: Cockpit's answer still holds. */ }
+    if (ended) { endScope(); return; }
+    if (navigator.onLine) verifySession().catch((error) => { if (!revoked) logError("checking this sign-in after going back", error); });
+  });
   async function verifySession() {
     if (!scoped) return;
     requireConnection();
@@ -274,6 +300,13 @@
       } finally { activeActions.delete(attempt); attempt.end(); }
     })().finally(() => { sessionCheck = null; });
     return sessionCheck;
+  }
+  // A 401 or 403 can be one route's refusal, such as a write without Cockpit's own origin, while the sign-in still
+  // holds. On a page with a sign-in of its own, only Cockpit's answer about that sign-in clears its queued actions.
+  async function clearIfSignedOut() {
+    if (!scoped) { clearScope(); return; }
+    try { await verifySession(); }
+    catch (error) { if (!revoked) logError("checking this sign-in after a refusal", error); }
   }
   // Actions of this page kept in storage, which leaving the page does not drop.
   const stored = new Set();
@@ -336,7 +369,7 @@
           tried = true;
           heardAtTry = lastAnswer;
           const response = await fetch(path, { ...options, body, signal: attempt.signal });
-          if (action !== null && (response.status === 401 || response.status === 403)) clearScope();
+          if (action !== null && (response.status === 401 || response.status === 403)) await clearIfSignedOut();
           noteAnswered();
           if (!AWAY.includes(response.status)) {
             if (awaySince !== null) {
@@ -488,12 +521,15 @@
   // for this device's storage (offline.js) or a press queued behind an earlier one (app.js `inTurn`): nothing keeps it
   // for a later try yet, so leaving the page asks first. Still held up after SLOW_MS, it counts in "N waiting to send"
   // like an action with no answer, and is logged once with `what` it sends and the browser: a press stuck in the page
-  // is the page's fault, which the user may never notice (CODE-5).
+  // is the page's fault, which the user may never notice (CODE-5). One held while the device was offline, or behind a
+  // press that met no connection, is the connection's doing and is not logged (UI-99).
   function beforeSend(what, work) {
     const press = crypto.randomUUID();
+    const pressed = reading();
     heldUp.add(press);
     const slow = setTimeout(() => {
       markUnsent(press, true);
+      if (reading().offline > pressed.offline || metAwaySince(pressed.at)) return;
       logError("a press held up before it was sent",
         new Error(`${what} was still not sent ${SLOW_MS / 1000} s after the press, in ${navigator.userAgent}`));
     }, SLOW_MS);
@@ -566,7 +602,7 @@
       requireConnection();
       const response = await fetch(path, { ...options, signal: attempt.signal });
       noteAnswered();
-      if (response.status === 401 || response.status === 403) clearScope();
+      if (response.status === 401 || response.status === 403) await clearIfSignedOut();
       return await withJson(response);
     } catch (error) {
       if (lostConnection(error, attempt.signal)) error.unreached = true;
@@ -793,9 +829,11 @@
       return true;
     }
     if (answer.response.status === 401) return false;
-    forget(action);
+    // The action stays kept until what its answer gives back is stored, in the same turn, so a page closed between
+    // the two loses neither.
     if (!answer.response.ok) notSent(entry, answer.data.detail || `Cockpit answered ${answer.response.status}`);
-    else await answered(entry, answer.data);
+    else answered(entry, answer.data);
+    forget(action);
     return true;
   }
 
@@ -873,10 +911,10 @@
     const back = [data.unsent, words && words.back && words.text].filter(Boolean).join("\n\n");
     if (!words || !(back || data.unsent_to)) return;
     const event = new CustomEvent("cockpit:left-answered", { cancelable: true, detail: { path: entry.path, data, words, back } });
-    if (!dispatchEvent(event)) return event.detail.writing;
+    if (!dispatchEvent(event)) return;
     if (!writesElsewhere(words)) {
       putBack(words, back);
-      if (data.unsent_images) return putBackFiles(words.key, data);
+      if (data.unsent_images) putBackFiles(words.key, data);
       return;
     }
     // A box that writes to another To since keeps its words, To and picks; the words taken back stay in the
@@ -928,20 +966,17 @@
   }
 
   // A Take back's images and files go back above the box `key` too. The board holds the files above a box only in its
-  // memory, so they wait in storage (UNSENT_FILES) until a board tab takes them (app.js `takeUnsentFiles`). Both add
-  // and take under the lock named after that storage: a board tab that empties it between this read and this write
-  // would drop these files. Resolves once they are in storage.
+  // memory, so they wait in storage until a board tab takes them (app.js `takeUnsentFiles`). Each write gets a name of
+  // its own under UNSENT_FILES, so a board tab taking the others cannot drop it, and it needs no lock: it lands at
+  // once, before the replay forgets its action (`sendOne`).
   function putBackFiles(key, data) {
-    if (!data.unsent_images.length && !data.unsent_files.length) return Promise.resolve();
-    return navigator.locks.request(UNSENT_FILES, () => {
-      try {
-        const waiting = JSON.parse(localStorage.getItem(UNSENT_FILES) || "[]");
-        const files = { key, item_id: data.item_id, unsent_images: data.unsent_images, unsent_files: data.unsent_files };
-        localStorage.setItem(UNSENT_FILES, JSON.stringify([...waiting, files]));
-      } catch (failure) {
-        logError("putting back the files of a Take back left by a closed page", failure);
-      }
-    });
+    if (!data.unsent_images.length && !data.unsent_files.length) return;
+    try {
+      const files = { key, item_id: data.item_id, unsent_images: data.unsent_images, unsent_files: data.unsent_files };
+      localStorage.setItem(`${UNSENT_FILES}:${crypto.randomUUID()}`, JSON.stringify([files]));
+    } catch (failure) {
+      logError("putting back the files of a Take back left by a closed page", failure);
+    }
   }
 
   // Tells the other tabs that words went back into the draft `key` (PUT_BACK), so one where the user types in that

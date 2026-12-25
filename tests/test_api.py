@@ -810,6 +810,12 @@ def test_withdraw_frees_the_need_and_leaves_user_controls_alone(world: World) ->
     refused = agent_client(world).post(f"/api/steps/{again['step']['id']}/withdraw", json={}, headers=world.agent())
     assert refused.status_code == 409
 
+    run_sql(world, "UPDATE steps SET snoozed_until = '2020-01-01T08:00:00Z' WHERE id = ?", (step["id"],))
+    assert step["id"] in queue_ids(world)[0]
+    withdrawn = agent_client(world).post(f"/api/steps/{step['id']}/withdraw", json={}, headers=world.agent())
+    assert withdrawn.status_code == 200 and withdrawn.json()["withdrawn_at"]
+    assert step["id"] not in queue_ids(world)[0]
+
 
 def test_done_then_reopen(world: World) -> None:
     put_item(world)

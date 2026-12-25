@@ -142,6 +142,7 @@ def test_a_closing_answer_completes_the_item_and_tells_the_session(world: World,
     finally:
         conn.close()
     assert "Sam completed this item with that message" in text
+    assert 'is, word for word, answer 2 of the 2 the step offered (1 "Not yet"; 2 "I\'ve sent it myself; close")' in text
     # Cockpit refuses a reopen of a done item, so leftover work goes on a new item; pushing follows the task's grant.
     assert "commit and push only as the task allows" in text
     assert f"put that work on a new item that links this one, item {item_id}. This item stays done." in text

@@ -160,9 +160,9 @@ def test_listing_usage_searches_once_and_keeps_transcripts_current(tmp_path, mon
     search = sessions._transcript_files
     searches = []
 
-    def counted():
+    def counted(session_ids):
         searches.append(True)
-        return search()
+        return search(session_ids)
 
     monkeypatch.setattr(sessions, "_transcript_files", counted)
     ids = [SESSION, SESSION_A, SESSION_B]
@@ -208,10 +208,11 @@ def test_the_transcript_search_finds_what_the_glob_finds(tmp_path, monkeypatch):
     elsewhere.mkdir()
     (elsewhere / "e.jsonl").write_text("{}")
     (tmp_path / "-home-linked").symlink_to(elsewhere)
-    assert sorted(sessions._transcript_files()) == sorted(tmp_path.glob("*/*.jsonl"))
-    assert {path.name for path in sessions._transcript_files()} == {"a.jsonl", "b.jsonl", "c.jsonl", ".d.jsonl", "e.jsonl"}
+    assert sorted(sessions._transcript_files(None)) == sorted(tmp_path.glob("*/*.jsonl"))
+    assert {path.name for path in sessions._transcript_files(None)} == {"a.jsonl", "b.jsonl", "c.jsonl", ".d.jsonl", "e.jsonl"}
+    assert {path.name for path in sessions._transcript_files({"a", "e", "notes.txt"})} == {"a.jsonl", "e.jsonl"}
     monkeypatch.setattr(sessions, "PROJECTS_DIR", tmp_path / "missing")
-    assert sessions._transcript_files() == []
+    assert sessions._transcript_files(None) == []
 
 
 def test_one_unreadable_transcript_folder_leaves_the_others_found(tmp_path, monkeypatch, caplog):
@@ -231,7 +232,7 @@ def test_one_unreadable_transcript_folder_leaves_the_others_found(tmp_path, monk
 
     monkeypatch.setattr(sessions.os, "scandir", refusing)
     with caplog.at_level(logging.ERROR, logger="cockpit.sessions"):
-        assert [path.name for path in sessions._transcript_files()] == ["a.jsonl"]
+        assert [path.name for path in sessions._transcript_files(None)] == ["a.jsonl"]
     assert [record.getMessage() for record in caplog.records] == [
         f"Cannot read the transcript folder {tmp_path / '-home-locked'}"]
 

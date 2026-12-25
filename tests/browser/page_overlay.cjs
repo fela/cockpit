@@ -14,6 +14,9 @@
 //   a link within the page adds no history entry, and a link to a screen's address (`#/runs`) shows that screen
 //   without one (regression check); Escape closes it;
 // - opened again, the browser's Back closes it and stays on the main page;
+// - a page that loads a frame inside it anew several times, which adds a history entry each time, closes back to the
+//   main page's entry from before it opened, at once, also after a Back within that frame, and shows that frame as
+//   the user left it when opened again (regression check);
 // - Send with an empty reply box hands the step off with the choices, and they show as sent, while a choice saved
 //   for another step failed (regression check);
 // - a click with Ctrl (a new tab) leaves the main page as it is;
@@ -63,6 +66,16 @@ body{font:16px/1.5 system-ui;margin:24px}label{display:block;margin:6px 0}.card{
 document.getElementById("extra").addEventListener("click", () => cockpit.choose("extras", ["chart"], "Weekly chart"));</script>
 </body></html>`;
 
+// Each choice loads the frame inside the page anew, which adds an entry to the tab's history.
+const PREVIEWS = `<!doctype html><html><body>
+<h1>Site previews</h1>
+<button>Light</button> <button>Dark</button> <button>Plain</button>
+<iframe srcdoc="<p>None</p>"></iframe>
+<script>for (const button of document.querySelectorAll("button")) {
+  button.addEventListener("click", () => { document.querySelector("iframe").srcdoc = "<p>" + button.textContent + "</p>"; });
+}</script>
+</body></html>`;
+
 const { chromium } = require("./playwright.cjs");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -90,9 +103,10 @@ async function main() {
       const key = `note:overlay-${run}-${label}`;
       const item = await agent("PUT", "/api/items", { key, title: `Overlay test ${label}`, priority: "urgent", sessions: [SESSION_B] });
       const options = await agent("POST", `/api/items/${item.id}/pages`, { title: "Launch plans", html: OPTIONS });
+      const previews = await agent("POST", `/api/items/${item.id}/pages`, { title: "Site previews", html: PREVIEWS });
       const answer = await agent("POST", "/api/steps", {
         item_key: key, need: `overlay-${label}`, ask: "Which launch plan?", score: 100, session_id: SESSION_B,
-        body: `Pick one on [the plans page](${options.url}).`,
+        body: `Pick one on [the plans page](${options.url}), drawn on [the previews page](${previews.url}).`,
       });
       const stepId = answer.step.id;
       const touch = width <= 900;
@@ -311,6 +325,52 @@ async function main() {
       await page.goBack();
       await waitFor(() => dialog.count(), (count) => count === 0);
       check(`${at}: Back closes the layer and stays on the main page`, (await dialog.count()) === 0 && page.url() === before, page.url());
+
+      // A page that loads a frame inside it anew adds history entries the layer knows nothing of; closing goes back to
+      // the main page's own entry all the same, in one go.
+      const previewsLink = card.locator(`a[href*="/pages?id=${previews.id}&step=${stepId}"]:visible`).first();
+      const entryNow = () => page.evaluate(() => navigation.currentEntry.key);
+      const closing = [];
+      const hearClosing = (message) => { if (message.text().startsWith("Cockpit, closing a page")) closing.push(message.text()); };
+      page.on("console", hearClosing);
+      await card.waitFor();
+      const entryBefore = await entryNow();
+      for (const backFirst of [false, true]) {
+        const when = backFirst ? "after a Back within the page's frame" : "after the page's frame loaded anew three times";
+        await previewsLink.click();
+        await dialog.waitFor();
+        const figure5 = await figureIn(await openLayer(page), previews.id);
+        const inner = figure5.frameLocator("iframe").locator("p");
+        if (backFirst) {
+          const left = await inner.textContent();
+          check(`${at}: opened again, the frame inside the page shows what the user left there`, left === "Plain", left);
+        }
+        // Chrome gives a load that starts before the last one ended no history entry of its own.
+        const loaded = () => waitFor(() => inner.evaluate((text) => (performance.getEntriesByType("navigation")[0].loadEventEnd > 0
+          ? text.textContent : "")).catch(() => ""), Boolean);
+        await loaded();
+        const start = await page.evaluate(() => history.length);
+        for (const name of ["Light", "Dark", "Plain"]) {
+          await figure5.locator("button", { hasText: name }).click();
+          await inner.filter({ hasText: name }).waitFor();
+          await loaded();
+        }
+        const added = await page.evaluate(() => history.length) - start;
+        check(`${at}: the page's frame added history entries`, added === 3, `${added} added`);
+        if (backFirst) {
+          await page.evaluate(() => history.back());
+          await sleep(500);
+          check(`${at}: a Back within the page's frame leaves the layer open`, (await dialog.count()) === 1, "the layer closed");
+        }
+        await page.locator("dialog.page-overlay[open] .page-overlay-close").click();
+        await sleep(500);
+        check(`${at}: ${when}, the X goes back to the entry before the page opened at once`, (await entryNow()) === entryBefore
+          && !(await onOverlayEntry()), "on another entry 0.5 s after the X");
+        await waitFor(() => dialog.count(), (count) => count === 0);
+        await waitFor(onOverlayEntry, (on) => !on);
+      }
+      check(`${at}: and no close failed`, closing.length === 0, closing.join(" | "));
+      page.off("console", hearClosing);
 
       // Over the whole window, the comment column names the step's task above it. Its link opens the task on the main
       // page and closes the layer, rather than the whole of Cockpit loading inside the layer.

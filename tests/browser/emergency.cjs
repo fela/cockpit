@@ -115,8 +115,8 @@ async function main() {
     check("with Codex off, no agent choice shows", await page.isHidden("#agents"), "the agent choice shows");
     const models = await page.$$eval("#model option", (options) => options.map((option) => option.textContent));
     check("the Claude models are offered, Opus first as the default",
-      models[0] === "Opus 5.5 (default)" && models.includes("Sonnet 5.5"), JSON.stringify(models));
-    await page.selectOption("#model", "claude-sonnet-5-5");
+      models[0] === "Opus 5.6 (default)" && models.includes("Sonnet 5.6"), JSON.stringify(models));
+    await page.selectOption("#model", "claude-sonnet-5-6");
     const letters = await page.$$eval("#accounts label", (labels) => labels.map((label) => label.querySelector(".account-letter")?.textContent));
     check("each account shows its letter, P for personal and W for work", JSON.stringify(letters) === '["P","W"]', JSON.stringify(letters));
     const lit = () => page.$$eval("#effort-bars rect:not([opacity])", (bars) => bars.length);
@@ -137,7 +137,7 @@ async function main() {
     check("refused is red", /rgb\((1[5-9]\d|2\d\d), \d{1,2}, \d{1,2}\)/.test(red), red);
     check("the turn names the account", (await page.innerText(".who")).includes("work account"), await page.innerText(".who"));
     check("the turn names the model and effort picked",
-      (await page.innerText(".who")).includes("claude-sonnet-5-5 at low effort"), await page.innerText(".who"));
+      (await page.innerText(".who")).includes("claude-sonnet-5-6 at low effort"), await page.innerText(".who"));
     check("the message box emptied", (await page.inputValue("#text")) === "", await page.inputValue("#text"));
     await page.waitForSelector("#send:not([disabled])");
     check("the session is named", (await page.innerText("#where")).startsWith("Claude session "),await page.innerText("#where"));
@@ -147,17 +147,17 @@ async function main() {
     check("the picked account stays picked after a reload",
       await page.isChecked("#accounts input[value='work']"), "personal is picked");
     check("the picked model and effort stay picked after a reload",
-      await page.inputValue("#model") === "claude-sonnet-5-5" && await page.inputValue("#effort") === "low",
+      await page.inputValue("#model") === "claude-sonnet-5-6" && await page.inputValue("#effort") === "low",
       `${await page.inputValue("#model")} ${await page.inputValue("#effort")}`);
     // A model Cockpit stops offering leaves the list, and the pick goes back to the default.
     const removed = await page.evaluate(() => {
       const view = JSON.parse(JSON.stringify(lastView));
-      view.options.claude.models = view.options.claude.models.filter((model) => model.name !== "claude-sonnet-5-5");
+      view.options.claude.models = view.options.claude.models.filter((model) => model.name !== "claude-sonnet-5-6");
       render(view);
       return { listed: [...document.querySelectorAll("#model option")].map((option) => option.value), picked: document.getElementById("model").value };
     });
     check("a model no longer offered leaves the list and the pick goes back to the default",
-      !removed.listed.includes("claude-sonnet-5-5") && removed.picked === "claude-opus-5-5", JSON.stringify(removed));
+      !removed.listed.includes("claude-sonnet-5-6") && removed.picked === "claude-opus-5-6", JSON.stringify(removed));
     check("no sideways scroll at 1440 px",
       await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "it scrolls sideways");
     await context.close();

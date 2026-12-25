@@ -114,23 +114,36 @@ const ModelPicker = (() => {
     ];
   }
 
-  function starTip(id) {
+  function starTip(id, retired) {
     const { favorites, default: chosen } = stars();
     if (pending?.slow && pending.id === id) return "Saving this change";
+    if (retired) return "Remove from favorites";
     if (id === chosen) return "Default model for new sessions";
     return favorites.includes(id) ? "Remove from favorites; double-click to make it the default"
       : "Add to favorites; double-click to make it the default";
   }
 
+  // A retired model's star only comes off: Cockpit stars only the models it offers.
+  function starButton(state, id, retired) {
+    const { favorites, default: chosen } = stars();
+    const tip = starTip(id, retired);
+    const starClass = ["model-star", favorites.includes(id) && "on", id === chosen && "default",
+      pending?.slow && pending.id === id && "saving", state.glow === id && "saved"].filter(Boolean).join(" ");
+    return h("button", { type: "button", class: starClass, "data-star": id, "aria-pressed": String(favorites.includes(id)), "aria-label": tip,
+      title: tip, disabled: retired && !favorites.includes(id) }, icon("star"));
+  }
+
+  // A starred model Cockpit no longer offers (SPEC SESSION-22). It cannot be picked, so it is none of the list's options.
+  function retiredRow(state, { provider, model, id }) {
+    return h("div", { class: "model-row retired" }, icon(provider), h("span", { class: "model-name", text: model.label }),
+      h("span", { class: "model-meta", text: "No longer offered" }), starButton(state, id, true));
+  }
+
   function row(state, entry, index) {
     const { provider, model, id } = entry;
     const picked = state.picked.provider === provider && state.picked.model === model.name;
-    const { favorites, default: chosen } = stars();
     const left = usage(state.capacity(provider, model.name));
     const effort = picked ? state.picked.effort : null;
-    const tip = starTip(id);
-    const starClass = ["model-star", favorites.includes(id) && "on", id === chosen && "default",
-      pending?.slow && pending.id === id && "saving", state.glow === id && "saved"].filter(Boolean).join(" ");
     return h("div", { class: ["model-row", picked && "picked", model.efforts.length > 0 && "has-efforts", index === state.active && "active",
       index === state.expanded && "expanded"].filter(Boolean).join(" "),
       role: "option", id: `model-option-${index}`, "aria-selected": String(picked), "data-index": index },
@@ -142,7 +155,7 @@ const ModelPicker = (() => {
     h("span", { class: "model-meta" },
       left && h("span", { class: "model-usage", text: left.text, title: left.reset }),
       picked && icon("check")),
-    !model.kept && h("button", { type: "button", class: starClass, "data-star": id, "aria-pressed": String(favorites.includes(id)), "aria-label": tip, title: tip }, icon("star")));
+    !model.kept && starButton(state, id, false));
   }
 
   function drawList(state) {
@@ -160,6 +173,7 @@ const ModelPicker = (() => {
       if (group.divided && group.rows.length > 0) parts.push(h("div", { class: "model-divider", role: "separator" }));
       if (group.rows.length === 0 && group.empty) parts.push(h("p", { class: "model-empty start", text: group.empty }));
       for (const entry of group.rows) {
+        if (entry.retired) { parts.push(retiredRow(state, entry)); continue; }
         state.rows.push(entry);
         parts.push(row(state, entry, index));
         index += 1;
@@ -170,7 +184,7 @@ const ModelPicker = (() => {
     // Drawing again replaces the focused star; focus stays on its new one, else on the search, so keys still reach the picker.
     const focused = state.list.contains(document.activeElement) ? document.activeElement : null;
     state.list.replaceChildren(...parts);
-    if (focused) (focused.dataset.star && state.list.querySelector(`[data-star="${CSS.escape(focused.dataset.star)}"]`) || state.input).focus();
+    if (focused) (focused.dataset.star && state.list.querySelector(`[data-star="${CSS.escape(focused.dataset.star)}"]:enabled`) || state.input).focus();
     state.input.setAttribute("aria-activedescendant", state.rows.length ? `model-option-${state.active}` : "");
     for (const tab of state.rail.children) tab.setAttribute("aria-selected", String(!query && tab.dataset.tab === state.tab));
     state.list.querySelector(".model-row.active")?.scrollIntoView({ block: "nearest" });
@@ -252,10 +266,17 @@ const ModelPicker = (() => {
     close();
     const all = models(offered);
     const favorites = stars().favorites;
+    // A starred model Cockpit offers nowhere any more shows after the others, so its star can come off.
+    const everywhere = models(ui.state.session_options).map((each) => each.id);
+    const retired = favorites.filter((id) => !everywhere.includes(id)).map((id) => {
+      const [, provider, name] = id.match(/^([^/]+)\/(.+)$/);
+      return { id, provider, model: { name, label: name }, retired: true };
+    });
     const state = {
       trigger: from, offered, picked, capacity, onPick, all, query: "", tab: "top", active: 0, expanded: null, rows: [], glow: null, error: null,
       // The lists hold still while the picker is open, so a star does not move a row from under the pointer.
-      shown: { favorites: all.filter((each) => favorites.includes(each.id)), recommended: recommended(all, favorites, capacity) },
+      shown: { favorites: [...all.filter((each) => favorites.includes(each.id) && everywhere.includes(each.id)), ...retired],
+        recommended: recommended(all, favorites, capacity) },
     };
     const input = h("input", { type: "text", placeholder: "Search models", "aria-label": "Search models", autocomplete: "off",
       spellcheck: "false", role: "combobox", "aria-expanded": "true", "aria-controls": "model-list" });
@@ -270,7 +291,7 @@ const ModelPicker = (() => {
       h("div", { class: "model-body" }, rail, list));
     Object.assign(state, { dialog, input, rail, list });
     const start = all.findIndex((each) => each.provider === picked.provider && each.model.name === picked.model);
-    const top = [...state.shown.favorites, ...state.shown.recommended];
+    const top = [...state.shown.favorites, ...state.shown.recommended].filter((each) => !each.retired);
     state.active = Math.max(top.findIndex((each) => each === all[start]), 0);
     open = state;
 
@@ -310,6 +331,7 @@ const ModelPicker = (() => {
       const star = event.target.closest("[data-star]");
       if (star) {
         const id = star.dataset.star;
+        if (star.closest(".retired")) { toggleFavorite(state, id); return; }
         clearTimeout(starTimers.get(id));
         starTimers.delete(id);
         if (event.detail >= 2) makeDefault(id);
@@ -327,7 +349,7 @@ const ModelPicker = (() => {
         input.focus();
         return;
       }
-      const target = event.target.closest(".model-row");
+      const target = event.target.closest(".model-row[data-index]");
       if (!target) return;
       const index = Number(target.dataset.index);
       const effort = event.target.closest("[data-effort]")?.dataset.effort || null;

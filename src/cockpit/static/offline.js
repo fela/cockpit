@@ -8,6 +8,8 @@ window.CockpitOffline = (() => {
   const version = document.querySelector('meta[name="cockpit-version"]')?.content;
   const PREFIX = "cockpit-offline-v1-";
   const OWNER = "cockpit.offline-owner";
+  // The last sign-in that ended on this device. OWNER can outlive a sign-out whose storage deletion did not finish.
+  const ENDED = "cockpit.offline-ended";
   const signedOut = "cockpit.offline-sign-out";
   const FIRST_SHELL_RETRY_MS = 5000;
   const MAX_SHELL_RETRY_MS = 60000;
@@ -20,10 +22,20 @@ window.CockpitOffline = (() => {
   const stale = new Set();
   const readGenerations = new Map(), mutations = new Map();
   const touched = (paths) => { for (const path of paths) mutations.set(path, (mutations.get(path) || 0) + 1); };
-  const channel = "BroadcastChannel" in window ? new BroadcastChannel("cockpit-offline") : null;
+  // Tabs tell each other of saves and sign-ins on this channel. A message that reaches a page in the back-forward cache
+  // makes Chrome drop it, so a page leaving for the cache stops listening, and on its return reads what it missed.
+  const CHANNEL = "cockpit-offline";
+  let channel = null;
+  const post = (message) => {
+    if (channel) { channel.postMessage(message); return; }
+    if (!("BroadcastChannel" in window)) return;
+    const once = new BroadcastChannel(CHANNEL);
+    once.postMessage(message);
+    once.close();
+  };
   // A page served without a sign-in, such as the demo, has no device copy and no sign-in to run out.
   const expired = () => Boolean(user) && until * 1000 <= Date.now();
-  let database = null, adapter = null, stopped = !/^[a-f0-9]{64}$/.test(user) || until * 1000 <= Date.now(), replaying = false, failure = null, sendFailure = null, shellReady = false, forgetting = false;
+  let database = null, adapter = null, stopped = !/^[a-f0-9]{64}$/.test(user) || until * 1000 <= Date.now(), replaying = false, failure = null, sendFailure = null, shellReady = false, forgetting = false, owned = false;
   // True while the warning shown is a failed read of another tab's saves, which a read that works then clears.
   let failureIsRead = false;
   let serial = Promise.resolve();
@@ -84,9 +96,10 @@ window.CockpitOffline = (() => {
     return new Promise((resolve, reject) => {
       const request = indexedDB.deleteDatabase(name);
       request.onsuccess = () => resolve(); request.onerror = () => reject(request.error);
+      // The deletion stays pending until the other tab closes its connection, and the copy stays on the device until
+      // then, so this request settles only once the browser reports the deletion done or failed.
       request.onblocked = () => {
         window.logError?.("clearing old offline storage", new Error("Another Cockpit tab must close its old storage before deletion can finish"));
-        resolve(); // The browser completes this deletion when the old connection closes; the new scope can start now.
       };
     });
   }
@@ -290,38 +303,60 @@ window.CockpitOffline = (() => {
         } finally { clearTimeout(timeout); }
         if (localStorage.getItem(OWNER) !== old) { stopped = true; announceCleared(); emit(); return; }
       }
-      if (old && old !== scope) channel?.postMessage({ user, until, scope, kind: "switch" });
+      if (old && old !== scope) post({ user, until, scope, kind: "switch" });
       if (old && old !== scope) removeDatabase(PREFIX + old).catch(problem);
       localStorage.setItem(OWNER, scope);
+      owned = true;
       let deadline;
       const late = new Promise((resolve, reject) => {
         deadline = setTimeout(() => reject(new Error(`The browser's storage did not open within ${STORAGE_START_MS / 1000} seconds`)), STORAGE_START_MS);
       });
       try { await Promise.race([openStorage(), late]); } finally { clearTimeout(deadline); }
       if (stopped) return;
-      if (localStorage.getItem(signedOut)) {
-        await forget(false);
-        if (navigator.onLine) {
-          try {
-            const credential = localStorage.getItem("cockpit.local-secret");
-            const response = await fetch("/auth/sign-out", { method: "POST", credentials: "same-origin" });
-            if (response.ok) {
-              localStorage.removeItem(signedOut);
-              if (localStorage.getItem("cockpit.local-secret") === credential) localStorage.removeItem("cockpit.local-secret");
-            }
-          }
-          catch { /* Keep the local sign-out marker until the server can clear the cookie. */ }
-        }
-        location.replace("/");
-        return;
-      }
+      if (localStorage.getItem(signedOut)) { await finishSignOut(); return; }
       emit();
     } catch (error) {
       stopped = true;
       if (database) { database.close(); database = null; }
       problem(error);
+      // A Sign out pressed offline is still owed to the server when this visit's storage fails as well. A browser
+      // that refuses localStorage itself has no such marker, and the start-up failure above is already logged.
+      let owed = false;
+      try { owed = Boolean(localStorage.getItem(signedOut)); } catch { /* See above. */ }
+      if (owed) await finishSignOut();
     }
   })();
+  // Finishes a Sign out the server has not confirmed: deletes this sign-in's copy, then sends the sign-out when online.
+  async function finishSignOut() {
+    await forget(false);
+    if (navigator.onLine) {
+      try { await sendSignOut(); }
+      catch { /* Keep the local sign-out marker until the server can clear the cookie. */ }
+    }
+    location.replace("/");
+  }
+  async function sendSignOut() {
+    const credential = localStorage.getItem("cockpit.local-secret");
+    const response = await fetch("/auth/sign-out", { method: "POST", credentials: "same-origin" });
+    if (response.ok) {
+      localStorage.removeItem(signedOut);
+      if (localStorage.getItem("cockpit.local-secret") === credential) localStorage.removeItem("cockpit.local-secret");
+    }
+  }
+  // A 401 or 403 can be one route's refusal, such as a write without Cockpit's own origin, while the sign-in still
+  // holds. Only Cockpit's answer about the sign-in itself deletes this device's copy and the edits waiting in it.
+  async function signInEnded() {
+    const response = await originalFetch("/api/offline/session", { credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(5000) });
+    if (response.status === 401 || response.status === 403) return true;
+    if (!response.ok) throw new Error(`Cockpit did not confirm this sign-in (${response.status})`);
+    const current = await response.json();
+    return current.user !== user || current.until !== until || current.until * 1000 <= Date.now();
+  }
+  async function forgetIfSignedOut() {
+    if (forgetting) return;
+    try { if (await signInEnded()) await forget(); }
+    catch (error) { window.logError?.("checking this device's sign-in after a refusal", error); }
+  }
 
   async function peek(path) {
     await ready;
@@ -355,7 +390,7 @@ window.CockpitOffline = (() => {
       if (stopped) return;
       reads.set(normalized, newer || entry); stale.delete(normalized); failure = null;
       changed([normalized]);
-      if (!newer) channel?.postMessage({ user, until, scope, kind: "changed" });
+      if (!newer) post({ user, until, scope, kind: "changed" });
     } catch (error) { throw failed(normalized === "/api/state" ? "saving the offline board" : `saving ${owner()} data on this device`, error); }
   }
   function revalidate(path, networkFn, force) {
@@ -395,7 +430,7 @@ window.CockpitOffline = (() => {
     if (stopped) return online();
     if (cached) {
       stale.add(normalized); emit();
-      if (navigator.onLine) revalidate(path, networkFn, false).catch((error) => { if (error.status === 401 || error.status === 403) forget(); else { stale.add(normalized); emit(); } });
+      if (navigator.onLine) revalidate(path, networkFn, false).catch((error) => { if (error.status === 401 || error.status === 403) forgetIfSignedOut(); else { stale.add(normalized); emit(); } });
       return cached.data;
     }
     if (!navigator.onLine) throw missing();
@@ -422,7 +457,7 @@ window.CockpitOffline = (() => {
       });
       if (stopped) throw new Error("The sign-in changed before this edit finished saving");
       writes.set(id, entry); touched(result.reads.keys()); failure = null; changed([...result.reads.keys()]);
-      channel?.postMessage({ user, until, scope, kind: "changed" });
+      post({ user, until, scope, kind: "changed" });
       receipt = { queued: true, action: id, at };
       return receipt;
     });
@@ -460,7 +495,9 @@ window.CockpitOffline = (() => {
               body: JSON.stringify(entry.body), credentials: "same-origin", signal: AbortSignal.any([abort.signal, AbortSignal.timeout(30000)]) });
           } catch { break; }
           if (stopped) break;
-          if (response.status === 401 || response.status === 403) { await forget(); break; }
+          // A refusal that leaves the sign-in standing marks this edit refused below, like any other refusal.
+          if ((response.status === 401 || response.status === 403) && await signInEnded()) { await forget(); break; }
+          if (stopped) break;
           if (response.status >= 500 || [408, 424, 429].includes(response.status)) break;
           let result;
           try { result = await response.json(); }
@@ -476,7 +513,7 @@ window.CockpitOffline = (() => {
             await transaction(["writes"], (tx) => tx.objectStore("writes").put(entry));
             writes.set(entry.id, entry); emit();
             dispatchEvent(new CustomEvent("cockpit:offline-refused", { detail: { id: entry.id, path: entry.originalPath, body: structuredClone(entry.originalBody), error: entry.error } }));
-            channel?.postMessage({ user, until, scope, kind: "changed" });
+            post({ user, until, scope, kind: "changed" });
             break;
           }
           // Keep the accepted local projection until an authenticated read replaces it.
@@ -496,7 +533,7 @@ window.CockpitOffline = (() => {
           writes.delete(entry.id); changed([...affected.keys()]);
           const detail = { id: entry.id, path: entry.originalPath, body: structuredClone(entry.originalBody), at: entry.at, result };
           dispatchEvent(new CustomEvent("cockpit:offline-sent", { detail }));
-          channel?.postMessage({ user, until, scope, kind: "changed", sent: detail });
+          post({ user, until, scope, kind: "changed", sent: detail });
         }
       } catch (error) { if (!stopped && error.name !== "AbortError" && error.name !== "TimeoutError") problem(error); }
       finally {
@@ -535,6 +572,8 @@ window.CockpitOffline = (() => {
     materialized = null; changedPaths.clear();
     announceCleared();
     if (database) { database.close(); database = null; }
+    // A full localStorage refuses the mark; the storage on the device is deleted all the same.
+    try { localStorage.setItem(ENDED, scope); } catch (error) { problem(error); }
     try {
       if (user) {
         let deadline;
@@ -546,7 +585,7 @@ window.CockpitOffline = (() => {
       if ("serviceWorker" in navigator && navigator.serviceWorker.controller) await workerMessage({ cockpitOffline: "forget", scope });
       if (localStorage.getItem(OWNER) === scope) localStorage.removeItem(OWNER);
     } catch (error) { problem(error); }
-    if (broadcast) channel?.postMessage({ user, until, scope, kind: "forget" });
+    if (broadcast) post({ user, until, scope, kind: "forget" });
     emit();
   }
   async function retry(id) {
@@ -560,7 +599,7 @@ window.CockpitOffline = (() => {
   async function discard(id) {
     await ready;
     await transaction(["writes"], (tx) => tx.objectStore("writes").delete(id));
-    writes.delete(id); changed([...reads.keys()]); channel?.postMessage({ user, until, scope, kind: "changed" }); replay();
+    writes.delete(id); changed([...reads.keys()]); post({ user, until, scope, kind: "changed" }); replay();
   }
   // A hidden tab reads another tab's saves once it is shown, and one read covers every save made meanwhile: a tab that
   // thaws with many queued notices would otherwise start a whole-store read for each, and while frozen with those reads
@@ -600,11 +639,27 @@ window.CockpitOffline = (() => {
     })();
   }
   document.addEventListener("visibilitychange", () => { if (!document.hidden && otherTabChanged) followOtherTab(); });
-  channel && (channel.onmessage = async ({ data }) => {
-    if (data?.kind === "switch" && data.scope !== scope) { await forget(false); return; }
-    if (data?.scope !== scope) return;
-    if (data?.kind === "forget") { await forget(false); return; }
-    if (data?.kind === "changed") followOtherTab(data.sent);
+  function listen() {
+    if (!("BroadcastChannel" in window)) return;
+    channel = new BroadcastChannel(CHANNEL);
+    channel.onmessage = async ({ data }) => {
+      if (data?.kind === "switch" && data.scope !== scope) { await forget(false); return; }
+      if (data?.scope !== scope) return;
+      if (data?.kind === "forget") { await forget(false); return; }
+      if (data?.kind === "changed") followOtherTab(data.sent);
+    };
+  }
+  listen();
+  addEventListener("pagehide", (event) => { if (event.persisted && channel) { channel.close(); channel = null; } });
+  // Back from the cache: another sign-in or a sign-out meanwhile took this sign-in's place as the device's owner, which
+  // also holds for a page whose storage failed after it took the device, and another tab's saves are read once.
+  addEventListener("pageshow", (event) => {
+    if (!event.persisted || channel) return;
+    listen();
+    ready.then(() => {
+      if ((owned && localStorage.getItem(OWNER) !== scope) || localStorage.getItem(ENDED) === scope) return forget(false);
+      if (!stopped) followOtherTab();
+    }).catch(problem);
   });
   navigator.serviceWorker?.addEventListener("message", ({ data }) => { if (data?.cockpitOffline === "forgotten") forget(); });
   const originalFetch = window.fetch.bind(window);
@@ -615,23 +670,19 @@ window.CockpitOffline = (() => {
       const found = response.headers.get("X-Cockpit-Offline-User");
       const lease = response.headers.get("X-Cockpit-Offline-Until");
       if ((found && found !== user) || (lease && Number(lease) !== until)) { await forget(); throw new Error("The sign-in changed. Reload Cockpit."); }
-      if (response.status === 401 || response.status === 403) await forget();
+      if (response.status === 401 || response.status === 403) await forgetIfSignedOut();
     }
     return response;
   };
   addEventListener("submit", (event) => {
     if (!user || event.target.getAttribute?.("action") !== "/auth/sign-out") return;
     event.preventDefault(); event.stopImmediatePropagation();
-    localStorage.setItem(signedOut, "1");
+    // A full localStorage can refuse the mark, and forget() makes room for it by removing the owner mark.
+    const mark = () => { try { localStorage.setItem(signedOut, "1"); return true; } catch (error) { problem(error); return false; } };
+    const marked = mark();
     forget().then(async () => {
-      try {
-        const credential = localStorage.getItem("cockpit.local-secret");
-        const response = await originalFetch("/auth/sign-out", { method: "POST", credentials: "same-origin" });
-        if (response.ok) {
-          localStorage.removeItem(signedOut);
-          if (localStorage.getItem("cockpit.local-secret") === credential) localStorage.removeItem("cockpit.local-secret");
-        }
-      }
+      if (!marked) mark();
+      try { await sendSignOut(); }
       catch { /* The local copy is gone; finish the cookie sign-out once connected. */ }
       location.assign("/");
     });

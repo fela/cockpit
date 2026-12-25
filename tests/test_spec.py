@@ -14,6 +14,11 @@ from tests.conftest import GIT_REDIRECTS, ORIGIN, SPEC_TEXT, World, make_spec_te
 NO_LINKS = render.DocLinks("", ())
 
 
+@pytest.fixture
+def world(spec_repos, world: World) -> World:
+    return world
+
+
 def test_the_spec_template_is_built_in_its_own_repos_under_an_inherited_git_dir(tmp_path, monkeypatch) -> None:
     outer = tmp_path / "outer"
     subprocess.run(["git", "init", "-q", "--template=", str(outer)], check=True, capture_output=True)

@@ -24,6 +24,7 @@ function world(extra) {
   const context = vm.createContext({
     console, setTimeout, clearTimeout, setInterval: () => 1, clearInterval: noop, URLSearchParams, CustomEvent, performance,
     holding: new Set(), heldUp: new Set(), markUnsent: noop, SLOW_MS: 15000, crypto, navigator: { userAgent: "state check" },
+    reading: () => ({ at: 0, away: 0, offline: 0 }), metAwaySince: () => false,
     TRY_MS: 30000, errors: [],
     ui: { busy: new Set(), finishing: new Set(), removedByUser: new Map(), tookAway: new Map(), leftAt: new Map(), state: {},
       snoozing: new Map(), inFlight: new Map(), closesSkip: new Map(), sendCount: 0 },
@@ -140,7 +141,7 @@ check("P4", async () => {
 check("P5", async () => {
   const first = gate();
   const values = [];
-  const w = world({ document: {}, sendAction: async (_url, options) => {
+  const w = world({ document: { addEventListener: noop }, sendAction: async (_url, options) => {
     values.push(JSON.parse(options.body).chosen);
     if (values.length === 1) await first.promise;
     return { response: { ok: true }, data: {} };
@@ -159,7 +160,7 @@ check("P5", async () => {
 function choicesWorld() {
   const sent = [], notes = [];
   const frame = { contentWindow: {}, getAttribute: () => "/pages/3/figure", dataset: { step: "7" } };
-  const w = world({ document: { querySelectorAll: () => [frame] }, sendAction: async (_url, options) => {
+  const w = world({ document: { querySelectorAll: () => [frame], addEventListener: noop }, sendAction: async (_url, options) => {
     sent.push(JSON.parse(options.body));
     return { response: { ok: true, status: 200 }, data: { choices: [] } };
   } });
@@ -208,7 +209,7 @@ check("F9: a page choice met with a 401 sends the page to sign in", async () => 
   for (const type of ["chose", "ready"]) {
     const frame = { contentWindow: { postMessage: noop }, getAttribute: () => "/pages/3/figure", dataset: { step: "7" } };
     const signedOut = async () => ({ response: { ok: false, status: 401 }, data: { detail: "sign in first" } });
-    const w = world({ location: {}, document: { querySelectorAll: () => [frame] }, sendAction: signedOut, readThroughRestart: signedOut });
+    const w = world({ location: {}, document: { querySelectorAll: () => [frame], addEventListener: noop }, sendAction: signedOut, readThroughRestart: signedOut });
     w.run(source("page-choices.js"));
     const event = { source: frame.contentWindow, data: { cockpitChoices: { type, name: "field", chosen: "a", label: "" } } };
     for (const handle of w.handlers.get("message")) handle(event);

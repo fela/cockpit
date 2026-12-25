@@ -146,6 +146,8 @@ let browser;
         await route.continue();
       });
       await main(page);
+      // The reload may first show the device's copy from the previous round, which lacks this round's step.
+      await page.waitForFunction((id) => STEP_LISTS.flatMap((name) => ui.state[name]).some((s) => s.id === id), data.step.id);
       await page.evaluate(({ id, comment, mode }) => {
         const step = STEP_LISTS.flatMap((name) => ui.state[name]).find((s) => s.id === id);
         window.deleting = deletePageComment(comment);

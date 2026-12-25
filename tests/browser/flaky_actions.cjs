@@ -268,7 +268,11 @@ async function main() {
     // writes to that session: the words come back addressed to it.
     const to = await page.evaluate((key) => ui.choices.get(key), `msg:step:${steps.refused}`);
     check("its words come back addressed to the step's session", to === `session:${SESSION_B}`, `the box writes to "${to}"`);
-    check("nothing is left kept", (await kept()) === 0, `${await kept()} kept`);
+    // Showing the step sends its hold, which stays kept until Cockpit answers it.
+    const noneKept = await until(async () => (await kept()) === 0, 10e3);
+    const keptPaths = await page.evaluate(() => Object.entries(localStorage).filter(([key]) => key.startsWith("cockpit.outbox."))
+      .map(([, value]) => `${JSON.parse(value).method} ${JSON.parse(value).path}`).join(", "));
+    check("nothing is left kept", noneKept, `still kept: ${keptPaths}`);
 
     // 8. A reply waits in this tab while a second tab opens: the second leaves it to this one, and sends it once
     // this tab is closed (the second tab looks every minute).

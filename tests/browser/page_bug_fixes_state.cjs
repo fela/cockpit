@@ -281,8 +281,8 @@ function unarchiveWorld(answer, toast = noop) {
   const archived = { id: 7, title: "Shelve the old draft", stage: "build", action: "archived", closed_at: "2026-11-01T10:00:00Z" };
   let selected = 7;
   const w = world({ ui: { state: { items: [], closed_recently: { items: [] } }, mentionedClosed: new Map([[7, archived]]),
-    closedLookups: new Map() },
-    patchItem: async () => true, nextState: async () => {}, closedTask: () => answer instanceof Promise ? answer : Promise.resolve(answer), toast,
+    closedLookups: new Map(), openedHidden: new Set() },
+    patchItem: async () => true, nextState: async () => {}, refresh: () => {}, closedTask: () => answer instanceof Promise ? answer : Promise.resolve(answer), toast,
     selectedItem: () => selected, dropSelection: () => { selected = null; }, stepOfItem: () => null });
   w.run(part("sidebar.js", "function closedEntry(state, itemId)", "// After the user answers"));
   w.run(`function cardItem(state, lists) {\n${part("sidebar.js", "  let itemId = selectedItem();", "  const warnings = warningList(state);")}\n  return itemId;\n}`);
@@ -314,6 +314,7 @@ check("F10: Unarchive on a task done before this week shows it done from the clo
   await settle();
   assert.equal(selected(), 7);
   assert.equal(w.run("closedEntry(ui.state, 7)"), done, "the card keeps the archived copy of a task done before this week");
+  assert.equal(w.run("ui.openedHidden.has(7)"), true, "the page does not ask the next state for the whole task");
 });
 
 check("F10: a lookup that fails after a state holds the task again shows no error", async () => {

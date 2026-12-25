@@ -1197,8 +1197,9 @@ def test_the_page_names_a_session_on_another_model(world: World, monkeypatch) ->
 @pytest.mark.parametrize("launched", [True, False])
 def test_deliberate_cockpit_switch_keeps_earlier_model_use_expected(world: World, initial: str | None, launched: bool) -> None:
     projects = world.spend_index.projects_dir
+    started_on = initial or config.MAIN_MODEL
     transcript(projects, SESSION_A, [
-        prompt(0, "Fix the parser"), call("msg_0", 0, usage(output=100)),
+        prompt(0, "Fix the parser"), call("msg_0", 0, usage(output=100), model=started_on),
         call("msg_1", 1, usage(output=100), model="claude-fable-5-2"),
     ])
     conn = db.connect(world.db_path)
@@ -1213,7 +1214,7 @@ def test_deliberate_cockpit_switch_keeps_earlier_model_use_expected(world: World
     for state in ("queued", "sending", "failed"):
         conn.execute(insert, (SESSION_A, state, at(2), None, json.dumps({"model": "claude-sonnet-5-5"})))
     conn.commit()
-    assert store.chosen_models(conn, [SESSION_A])[SESSION_A].models == (["claude-fable-5-2", "claude-opus-5-5"]
+    assert store.chosen_models(conn, [SESSION_A])[SESSION_A].models == (["claude-fable-5-2", started_on]
                                                             if launched else ["claude-fable-5-2"])
     assert store.chosen_models(conn, [SESSION_A])[SESSION_A].launched is launched
     assert store.started_models(conn, [SESSION_A])[SESSION_A] == "claude-fable-5-2"
@@ -1226,14 +1227,14 @@ def test_deliberate_cockpit_switch_keeps_earlier_model_use_expected(world: World
     assert [(row["model"], row["intended"], row["back"]) for row in rows] == [
         ("claude-sonnet-5-5", "claude-fable-5-2", False)]
     # Switching back deliberately keeps both choices, with the latest first and no duplicates.
-    conn.execute(insert, (SESSION_A, "sent", at(3), "socket", json.dumps({"model": "claude-opus-5-5"})))
+    conn.execute(insert, (SESSION_A, "sent", at(3), "socket", json.dumps({"model": started_on})))
     conn.commit()
-    assert store.chosen_models(conn, [SESSION_A])[SESSION_A].models == ["claude-opus-5-5", "claude-fable-5-2"]
-    transcript(projects, SESSION_A, [call("msg_3", 3, usage(output=100))])
+    assert store.chosen_models(conn, [SESSION_A])[SESSION_A].models == [started_on, "claude-fable-5-2"]
+    transcript(projects, SESSION_A, [call("msg_3", 3, usage(output=100), model=started_on)])
     world.spend_index.refresh(datetime.now(UTC))
     rows = world.client.get("/api/state").json()["wrong_models"]
     assert [(row["model"], row["intended"], row["back"]) for row in rows] == [
-        ("claude-sonnet-5-5", "claude-opus-5-5", True)]
+        ("claude-sonnet-5-5", started_on, True)]
     conn.close()
 
 

@@ -54,9 +54,9 @@ Cockpit reports unavailable sources rather than treating them as checked.
 
 You need Python 3.12, Git, [uv](https://docs.astral.sh/uv/), and a signed-in
 [Codex CLI](https://developers.openai.com/codex/cli/) or Claude Code installation.
-On Linux you also need a systemd user manager: Cockpit starts each `claude`
-command, and each agent run it launches itself, in its own scope with
-`systemd-run --user`. Check it with `systemctl --user status`; on a server you
+On Linux you also need systemd 254 or newer with a user manager: Cockpit
+starts each `claude` command, and each agent run it launches itself, in its own
+scope with `systemd-run --user`. Check it with `systemctl --user status`; on a server you
 log in to over SSH, run `loginctl enable-linger "$USER"` once so the user
 manager keeps running. macOS does not need it.
 For pull request tracking and other GitHub features, install the
@@ -138,7 +138,7 @@ cockpit send --new-in <checkouts folder>/app --provider codex --as helper "Work 
 Cockpit controls Codex threads it starts through `codex app-server`, using the CLI's
 existing login. It starts and resumes threads with the `workspace-write` sandbox
 and `on-request` approvals. New sessions use the first model in
-`config.SESSION_OPTIONS` for their provider, at high effort: Opus 5.5 for Claude
+`config.SESSION_OPTIONS` for their provider, at high effort: Opus 5.6 for Claude
 and GPT-6.3 Astra for Codex. The new-session menu can override model and effort; saved
 threads keep those choices. Cockpit supplies these defaults rather than using
 the CLI's default model.

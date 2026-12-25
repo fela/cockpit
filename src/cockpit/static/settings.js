@@ -175,8 +175,8 @@ function widgetRow(on, sharing) {
   });
   show(on, "", false);
   const widget = row("Phone widget",
-    "Your queue on your phone's Home Screen, through a Claude app widget. Anyone with its link sees your waiting tasks"
-      + " and asks, and the title of every card above your queue, reminders too.",
+    "Your queue on your phone's Home Screen, through a Claude app widget. Anyone with its link sees the tasks and asks"
+      + " of your first four waiting steps, and the title of every card above your queue, reminders too.",
     copy, off);
   widget.append(said);
   return widget;

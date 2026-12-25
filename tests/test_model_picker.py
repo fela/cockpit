@@ -52,7 +52,7 @@ def test_picks_count_less_with_age_and_only_the_user_s(world: World, all_agents:
         # A new session left at the defaults counts for the default provider's default model.
         _pick(conn, "user", None, None, NOW - timedelta(days=10))
         # A reply that moved its session to another model counts too.
-        _pick(conn, "user", "claude", "claude-sonnet-5-5", NOW, via="resume")
+        _pick(conn, "user", "claude", "claude-sonnet-5-6", NOW, via="resume")
         _pick(conn, "agent:sweep", "codex", "gpt-6-luna", NOW)
         _pick(conn, "user", "codex", "gpt-6-luna", NOW - timedelta(days=61))
         scores = store.model_pick_scores(conn, NOW)
@@ -62,7 +62,7 @@ def test_picks_count_less_with_age_and_only_the_user_s(world: World, all_agents:
     assert scores == pytest.approx({
         "codex/gpt-6.2-sol": 1.5,
         f"{config.setup().default_provider}/{default}": 0.25,
-        "claude/claude-sonnet-5-5": 1.0,
+        "claude/claude-sonnet-5-6": 1.0,
     })
 
 
@@ -78,7 +78,7 @@ def test_stars_save_and_an_older_change_never_overwrites_a_newer(world: World, a
     assert state["model_picker"] == stars
     opus = state["session_options"]["claude"]["models"][0]
     assert (opus["name"], opus["efforts"], opus["released"]) == (
-        "claude-opus-5-5", config.SESSION_OPTIONS["claude"]["efforts"], "2026-09-22")
+        "claude-opus-5-6", config.SESSION_OPTIONS["claude"]["efforts"], "2026-12-21")
 
 
 @pytest.mark.parametrize(("body", "error"), [

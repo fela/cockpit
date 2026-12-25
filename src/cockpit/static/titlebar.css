@@ -38,5 +38,8 @@
   }
   .page-overlay-frame.page-overlay-next { top: env(titlebar-area-height, 0px); }
   .page-overlay-close { top: calc(10px + env(titlebar-area-height, 0px)); }
+  /* Below the offline card, the page's own area starts below Chrome's buttons already. */
+  .page-overlay:has(> .page-overlay-offline:not(:empty)) > .page-overlay-next { top: 0; }
+  .page-overlay:has(> .page-overlay-offline:not(:empty)) > .page-overlay-close { top: 10px; }
   html.page-beside main.layout { padding-top: env(titlebar-area-height, 0px); }
 }

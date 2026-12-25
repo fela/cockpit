@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from cockpit import db, hub
+from cockpit import db, hub, hub_part
 from cockpit import hub_tightness as tightness
 from cockpit.hub_left import Reading
 from cockpit.hub_tightness import Account
@@ -263,6 +263,45 @@ def test_the_hub_state_and_the_graph_carry_the_reading(world, monkeypatch):
     conn.close()
     left = world.client.get("/api/hub/left", headers=world.user()).json()
     assert left["tightness"] == state["hub"]["tightness"]
+
+
+def test_the_use_per_hour_is_read_once_an_hour_once_the_records_are_counted(world, monkeypatch):
+    """Reading it goes through every Codex call on record, which slowed the page every five minutes."""
+    accounts = [{"provider": "claude", "id": "a.json", "state": "working"}]
+    monkeypatch.setattr(hub.Hub, "read", lambda self, now, show_code: {"accounts": accounts})
+    clock = {"at": NOW}
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(clock["at"], tz)
+
+    monkeypatch.setattr(hub_part, "datetime", Clock)
+    read_at, given = [], []
+
+    def provider_uses(spend_index, codex_index, hub_codex, now):
+        read_at.append(now.timestamp() - NOW)
+        return {"claude": {}, "codex": {}, "read": len(read_at)}
+
+    monkeypatch.setattr(tightness, "provider_uses", provider_uses)
+    monkeypatch.setattr(tightness, "readings", lambda accounts, rows, uses, zone, now: given.append(uses["read"]) or {})
+
+    def work_out_at(minute: int) -> None:
+        clock["at"] = NOW + minute * 60
+        world.client.get("/api/hub", headers=world.user()).raise_for_status()
+        for each in threading.enumerate():
+            if each.name == "hub-tightness":
+                each.join(10)
+
+    # The records are still being counted after a start: each working out reads them again.
+    work_out_at(0)
+    work_out_at(5)
+    world.spend_index.ready_at = world.codex_index.ready_at = "2026-11-16T00:06:00Z"
+    for minute in (10, 15, 55, 60, 65):
+        work_out_at(minute)
+    assert read_at == [0, 5 * 60, 10 * 60, 60 * 60]
+    # Every working out still gives a new reading, from the use last read.
+    assert given == [1, 2, 3, 3, 3, 4, 4]
 
 
 def test_a_failed_reading_leaves_the_state_working(world, monkeypatch, caplog):

@@ -44,8 +44,8 @@ const WARNINGS = {
     { account: "work", signed_out: true, text: "The work Claude account is signed out: its sessions answer \"Login expired\" and new sessions go to the other account." },
   ],
   wrong_models: [{
-    session_id: "33333333-3333-4333-8333-333333333333", name: "Reminder fix", model: "claude-sonnet-5-5", intended: "claude-opus-5-5",
-    claude: true, latest: "claude-sonnet-5-5", first: AGO, last: AGO, calls: 10, back: false,
+    session_id: "33333333-3333-4333-8333-333333333333", name: "Reminder fix", model: "claude-sonnet-5-6", intended: "claude-opus-5-5",
+    claude: true, latest: "claude-sonnet-5-6", first: AGO, last: AGO, calls: 10, back: false,
   }],
   // This fixture leaves blocked calls empty; tests/browser/blocked_warnings.cjs covers those warnings (PERM-25).
   permission_requests: [], settled_requests: [], waiting_sessions: [], codex_requests: [],
@@ -53,7 +53,7 @@ const WARNINGS = {
 // Each row's words, top to bottom.
 const ROWS = [
   "Claude work is signed out",
-  "“Reminder fix” ran on claude-sonnet-5-5",
+  "“Reminder fix” ran on claude-sonnet-5-6",
   "Claude personal's sign-in ends soon",
   "The sweep that started at 03:00 UTC",
   "The work account has stopped sharing skills",
@@ -389,7 +389,7 @@ async function main() {
       check(await page.locator("#next > .warn-step .answers button", { hasText: "Sign in to work" }).count() === 1, `${at}: a row opens its warning, with its fix`);
       check((await page.locator("#sidebar li.warn-row.sel").textContent()).startsWith("Claude work"), `${at}: the opened warning's row is picked`);
       // The wrong-model warning keeps its close; the account problem its details.
-      if (phone) await page.evaluate(() => openWarning("wrong-model:33333333-3333-4333-8333-333333333333:claude-sonnet-5-5"));
+      if (phone) await page.evaluate(() => openWarning("wrong-model:33333333-3333-4333-8333-333333333333:claude-sonnet-5-6"));
       else await page.locator("#sidebar li.warn-row", { hasText: "Reminder fix" }).locator(".side-row").click();
       await page.waitForSelector("#next > .warn-step .answers button", { timeout: 15e3 });
       check(await page.locator("#next > .warn-step .answers button", { hasText: "Close this warning" }).count() === 1, `${at}: the wrong-model warning keeps its close`);

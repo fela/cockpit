@@ -91,6 +91,8 @@
   addEventListener("message", (event) => {
     if (event.source !== parent || !event.data || typeof event.data.cockpitChoices !== "object") return;
     const message = event.data.cockpitChoices;
+    // The page closed and waits to open again, when the choices saved by then count, also over those made here.
+    if (message.type === "rest") edited.clear();
     if (message.type !== "set" || !message.choices || typeof message.choices !== "object") return;
     for (const [name, chosen] of Object.entries(message.choices)) {
       if (edited.has(name)) continue;

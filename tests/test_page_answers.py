@@ -100,6 +100,14 @@ def test_an_admitted_visitor_gets_the_helper_and_saves_answers_the_user_reads(wo
     assert world.client.get(f"/api/item-pages/{page['id']}/html").text == REPORT
 
 
+def test_the_list_of_pages_says_when_a_visitor_last_saved(world: World) -> None:
+    page, path = shared_with_people(world, [KIM])
+    assert [listed["answered_at"] for listed in world.client.get("/api/pages").json()["pages"]] == [None]
+    kim = signed_in_visitor(world, KIM)
+    saved = save(kim, path, save_key(kim.get(path).text), {"choice": "b"}).json()
+    assert [listed["answered_at"] for listed in world.client.get("/api/pages").json()["pages"]] == [saved["saved_at"]]
+
+
 def test_a_page_with_no_answers_shows_an_empty_list(world: World) -> None:
     item = put_item(world)
     page = add_page(world, item["id"], "app-pr", "Report", REPORT).json()

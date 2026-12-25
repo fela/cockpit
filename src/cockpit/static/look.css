@@ -425,3 +425,30 @@
   :root:not([data-theme="light"]) .card-cover > img.figure-image { filter: brightness(.78) saturate(.9); }
 }
 :root[data-theme="dark"] .card-cover > img.figure-image { filter: brightness(.78) saturate(.9); }
+
+/* The band across the top of a card that only confirms finished work (CONTROL-37), in completing's plum. Its margins
+   undo the card's padding, so it runs edge to edge. */
+:root .finish-band {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -20px -24px 16px;
+  padding: 8px 24px;
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  background: var(--complete-bg);
+  box-shadow: inset 0 -1px 0 var(--complete-line);
+  color: var(--complete-text);
+  font-size: var(--fs-body);
+  font-weight: 600;
+}
+:root .finish-band .icon { width: 16px; height: 16px; }
+@media (max-width: 1000px) {
+  :root .finish-band { margin: -4px -16px 16px; padding: 8px 16px; border-radius: 0; }
+}
+@media (max-width: 640px) {
+  :root .finish-band { margin-top: -20px; }
+}
+/* Beside an open page it fills the column, as the picture does: the card's padding plus the column's (page-overlay.css). */
+:root .beside-card > .finish-band { margin-top: -28px; border-radius: 0; }
+/* Under the task's picture it closes the picture's own 20 px gap instead. */
+:root .has-cover > .finish-band { margin-top: -20px; border-radius: 0; }

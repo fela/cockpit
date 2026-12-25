@@ -38,12 +38,22 @@ let shown = Number(new URLSearchParams(location.search).get("id")) || null;
 // The step the page was opened from, for good: a step link opens its own tab.
 const stepId = Number(new URLSearchParams(location.search).get("step")) || null;
 let drawnPrint = "";
+// A page kept hidden shows again, and its next read of the pages has not come yet.
+let reopened = false;
 // Cockpit's state, for the step, its unsent page comments on other pages, and the checkouts Add starts in.
 let state = null;
+// Whether `state` is from before the layer closed: the user may have taken the step back since.
+let stateOld = false;
 // The comment column on the shown frame, or null while the user is not commenting.
 let column = null;
+// The Comment button under words selected while the user is only reading, or null while the column has its own.
+let readingButton = null;
 // Whether the user is commenting on the shown page: they pressed Comment, or it started on by itself.
 let commenting = false;
+// The page whose comment box takes the keyboard once its column opens, which can wait for Cockpit's state. A text
+// field the user goes to meanwhile keeps the keyboard.
+let typeOn = null;
+document.addEventListener("focusin", (event) => { if (event.target.matches("input, textarea")) typeOn = null; });
 // The page `&comment=1` asks to comment on, until the user leaves it.
 let commentOn = new URLSearchParams(location.search).get("comment") === "1" ? shown : null;
 // The page the frame shows, {id, revision}: a new frame for the same page (a new version) keeps commenting on.
@@ -92,8 +102,9 @@ function taskLinkId(link) {
   const match = url.hash.match(/^#(?:(?:home|board)\/)?item\/(\d+)$/);
   return match ? Number(match[1]) : null;
 }
-// Loading ahead of a click, hidden (page-overlay.js): the view draws its page and waits to be shown before it reads
-// Cockpit's state, which is slow, or the comment the last layer kept, which belongs to the next layer shown.
+// Hidden, loading ahead of a click or closed and kept to open again (page-overlay.js): the view draws its page and waits
+// to be shown before it reads Cockpit's state, which is slow, or the comment the last layer kept, which belongs to the
+// next layer shown.
 let held = false;
 try {
   held = overlay && Boolean(frameElement?.closest(".page-overlay-preload"));
@@ -129,6 +140,58 @@ if (overlay) {
     for (const [id, left] of kept.get()) unfinished.set(id, left);
     kept.set([]);
   }
+  let pageDrawn = null;
+  addEventListener("message", (event) => {
+    const frame = document.querySelector("#pages-preview iframe");
+    if (frame && event.source === frame.contentWindow && event.data?.cockpitPage?.type === "ready") pageDrawn = frame;
+  });
+  // The layer closed: the view waits as it is for the next opening, or returns false when its page never came. The
+  // comments it held are with Cockpit's page now (cockpitPagesLeaving).
+  window.cockpitPagesRest = () => {
+    const frame = document.querySelector("#pages-preview iframe");
+    if (!frame || frame !== pageDrawn) return false;
+    held = true;
+    window.cockpitHold = [];
+    unfinished.clear();
+    replies.clear();
+    frame.contentWindow.postMessage({ cockpitComments: { type: "rest" }, cockpitChoices: { type: "rest" } }, "*");
+    return true;
+  };
+  // Shown, for the first time or again: the view takes the kept comments, reads the state, and the page again in case
+  // it changed while it waited.
+  window.cockpitPagesShown = () => {
+    if (!held) return;
+    held = false;
+    const later = window.cockpitHold;
+    window.cockpitHold = null;
+    for (const [id, left] of kept.get()) unfinished.set(id, left);
+    kept.set([]);
+    if (framedPage && !beside && unfinished.has(framedPage.id)) {
+      // The comment is still in this view's own box; otherwise the comments open with it, as in a new layer.
+      if (column?.writing()) unfinished.delete(framedPage.id);
+      else {
+        detachColumn();
+        commenting = true;
+        renderPreview();
+      }
+    }
+    // The answer may have been written further on another page of the step meanwhile: its box shows the saved draft.
+    replies.clear();
+    renderReply();
+    document.dispatchEvent(new CustomEvent("cockpit:shown", { detail: [document] }));
+    stateOld = true;
+    const frame = document.querySelector("#pages-preview iframe");
+    if (frame) frame.dataset.step = String(choicesGoTo(theStep()) || "");
+    for (const run of later) run();
+    reopened = true;
+    readState();
+    refresh();
+  };
+  // A Cockpit tab opened before pages were kept says it this way.
+  addEventListener("message", (event) => {
+    if (event.origin !== location.origin || event.source !== parent || event.data?.cockpitOverlay !== "shown") return;
+    window.cockpitPagesShown();
+  });
   window.cockpitPagesLeaving = () => {
     keepWriting();
     kept.set([...unfinished]);
@@ -617,6 +680,18 @@ function toggleCommenting() {
   renderPreview();
 }
 
+// Words selected while reading start a comment on them. Words of a comment that waits to be placed again go with
+// it; one still in its place shows as it was, so its words are never moved or lost.
+function commentOnSelected(page, anchor) {
+  const left = unfinished.get(page.id);
+  if (!left || left.revision !== page.revision || !left.writing.anchor || !left.writing.text.trim()) {
+    unfinished.set(page.id, { revision: page.revision, writing: { anchor, text: left ? left.writing.text : "" } });
+  }
+  commenting = true;
+  typeOn = page.id;
+  renderPreview();
+}
+
 // Whether the step already has the user's comments on this page, which open the column by themselves.
 function stepCommentsHere(page) {
   return Boolean(stepId && state && state.page_comments.some((entry) => entry.step_id === stepId && entry.page_id === page.id));
@@ -631,9 +706,12 @@ function theStep() {
 // Whether the user's answer to the step can take comments now: open, and not with its session.
 const stepTakes = (step) => Boolean(step && !step.handoff && !step.left);
 
-// The step whose answer comments and choices go with now, or null. Before Cockpit's state arrives, the step the
-// address names, which almost always still takes them.
+// The step whose answer comments go with now, or null. Before Cockpit's state arrives, the step the address names,
+// which almost always still takes them.
 const takesNow = (step) => (state ? (stepTakes(step) ? step.id : null) : stepId);
+
+// The same for choices. In a layer shown again it is the step the address names until the state arrives anew.
+const choicesGoTo = (step) => (stateOld ? stepId : takesNow(step));
 
 // Where comments go when the step takes none is said once, under the page, by renderReply.
 function stepHead(step) {
@@ -657,6 +735,7 @@ function renderPreview() {
   if (!page) {
     keepWriting();
     detachColumn();
+    dropReadingButton();
     framedPage = null;
     // Until the pages have come there is nothing to say yet; then a page asked for by a step or the layer is gone.
     pane.replaceChildren(...((stepId || overlay) && loaded ? [h("p", { class: "pages-empty", text: "This page no longer exists." })] : []));
@@ -680,14 +759,15 @@ function renderPreview() {
     redrawHead(page);
     pane.querySelector(".pages-step")?.replaceWith(stepHead(step));
   } else {
-    // A comment being written on this page goes on to the new version's column, which shows it to place again;
-    // one on another page waits for that page.
-    if (page.id === framedPage?.id) {
+    // A comment being written on this page goes on to the new version's column, which shows it to place again. One
+    // on the same version, loaded anew for its visitors' answers, keeps its place; one on another page waits for it.
+    if (page.id === framedPage?.id && page.revision !== framedPage.revision) {
       if (column && column.draftText()) carried = column.draftText();
     } else keepWriting();
     detachColumn();
+    dropReadingButton();
     frame = h("iframe", {
-      class: "pages-frame", src, "data-src": src, "aria-label": page.title,
+      class: "pages-frame", src, "data-src": src, "data-answered": page.answered_at || "", "aria-label": page.title,
       sandbox: "allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads", allow: "fullscreen",
     });
     Loading.frame(frame);
@@ -702,7 +782,7 @@ function renderPreview() {
   // Comments and choices on the page go with the answer to the step while it takes them (page-choices.js). When the
   // address's step takes none after all, Cockpit refuses a comment, and saves a choice without the step.
   const takes = takesNow(step);
-  frame.dataset.step = takes ? String(takes) : "";
+  frame.dataset.step = String(choicesGoTo(step) || "");
   placeColumn(frame, page, takes);
 }
 
@@ -713,12 +793,15 @@ function placeColumn(frame, page, takes) {
   const reader = frame.parentElement;
   reader.classList.toggle("commenting", commenting && !beside);
   if (!commenting) {
+    typeOn = null;
     keepWriting();
     detachColumn();
     reader.querySelector(".pages-side")?.remove();
     renderReply();
+    readingButton ||= PageComments.selectionButton({ frame, shows: () => true, onPress: (anchor) => commentOnSelected(page, anchor) });
     return;
   }
+  dropReadingButton();
   // Where comments go depends on the step, so the column waits for Cockpit's state to say whether it takes answers.
   if (stepId && !state) {
     detachColumn();
@@ -754,6 +837,8 @@ function placeColumn(frame, page, takes) {
   carried = "";
   if (beside) redrawHead(page);
   renderReply();
+  if (typeOn === page.id) aside.querySelector(".pc-draft textarea")?.focus();
+  typeOn = null;
 }
 
 // What the user selected or picked on a page beside its step, as a quote for the card's reply box: the page's name
@@ -788,6 +873,11 @@ function keepWriting() {
 function detachColumn() {
   if (column) column.detach();
   column = null;
+}
+
+function dropReadingButton() {
+  if (readingButton) readingButton.detach();
+  readingButton = null;
 }
 
 // The words in the reply box: the answer to the step, or, when no step takes them, the message to the item's session
@@ -1077,9 +1167,20 @@ function show(id, push) {
 }
 
 async function load() {
+  // A read from before the page showed again may lack the newest answers, so it leaves the check to the next one.
+  const checksAnswers = reopened;
   const data = await api("/api/pages");
   // The day is in the print, so "Today" becomes "Yesterday" after midnight.
   const print = JSON.stringify([data.pages, data.public_pages, new Date().toDateString()]);
+  // The page carries its visitors' answers from when its frame loaded. Opened again after a visitor saved, it loads
+  // anew; while the user reads it, it stays as it is.
+  const frame = document.querySelector("#pages-preview iframe");
+  const framed = data.pages.find((page) => page.id === framedPage?.id);
+  if (checksAnswers && frame && framed && (framed.answered_at || "") !== frame.dataset.answered) {
+    delete frame.dataset.src;
+    drawnPrint = "";
+  }
+  if (checksAnswers) reopened = false;
   if (print === drawnPrint) {
     // The step may have gone to its session or come back meanwhile, which moves where comments go.
     const step = theStep();
@@ -1116,6 +1217,8 @@ function loadState() {
     try {
       stateAgain = false;
       state = await api("/api/state");
+      // A read from before the layer showed again is followed by another.
+      if (!stateAgain) stateOld = false;
     } catch (error) {
       logError("reading Cockpit's state", error);
     } finally {
@@ -1130,6 +1233,8 @@ function refresh() {
   load().then(() => document.getElementById("banner").replaceChildren()).catch((error) => {
     logError("loading the pages", error);
     overlayReady();
+    // The page in the layer stays as it was drawn, and Cockpit's page says when it is offline.
+    if (overlay && framedPage) return;
     Loading.failed(document);
     document.getElementById("banner").replaceChildren(h("div", { class: "banner fail", text: `Cockpit could not load the pages: ${error.message}` }));
   });
@@ -1233,19 +1338,7 @@ function readState() {
     renderPreview();
   });
 }
-if (held) {
-  // Shown at last: the view reads the state, and the page again in case it changed while it waited.
-  addEventListener("message", (event) => {
-    if (!held || event.origin !== location.origin || event.source !== parent || event.data?.cockpitOverlay !== "shown") return;
-    held = false;
-    const later = window.cockpitHold || [];
-    window.cockpitHold = null;
-    document.dispatchEvent(new CustomEvent("cockpit:shown", { detail: [document] }));
-    for (const run of later) run();
-    readState();
-    refresh();
-  });
-} else readState();
+if (!held) readState();
 setInterval(() => { if (!document.hidden && !held) loadState().then(refresh); }, POLL_MS);
 addEventListener("online", () => { if (!held) refresh(); });
 document.addEventListener("visibilitychange", () => {

@@ -791,6 +791,17 @@ function snoozeTimes() {
   ];
 }
 
+// How long the user has no microphone (SPEC VIEW-38), in the menus of a step and of a flashcard.
+function noMicTimes() {
+  const now = Date.now();
+  return [
+    ["1 hour", new Date(now + 3600e3)],
+    ["3 hours", new Date(now + 3 * 3600e3)],
+    ["12 hours", new Date(now + 12 * 3600e3)],
+    ["3 days", new Date(now + 3 * 86400e3)],
+  ];
+}
+
 // API
 
 function jsonRequest(method, body) {
@@ -939,8 +950,11 @@ async function readState(path) {
 const BOARD_SAVE_MS = 30 * 1000;
 let boardToSave = null;
 let boardSavedAt = 0;
+// A page leaving for the back-forward cache keeps its board to save until it is shown again: a write still open when
+// Chrome freezes the page would hold up another Cockpit tab's, and Chrome then drops the page from the cache.
+let inCache = false;
 function saveBoard() {
-  if (!boardToSave) return;
+  if (!boardToSave || inCache) return;
   const { board, readAt } = boardToSave;
   boardToSave = null;
   boardSavedAt = Date.now();
@@ -955,7 +969,8 @@ function saveBoard() {
   });
 }
 document.addEventListener("visibilitychange", () => { if (document.hidden) saveBoard(); });
-addEventListener("pagehide", saveBoard);
+addEventListener("pagehide", (event) => { inCache = event.persisted; saveBoard(); });
+addEventListener("pageshow", () => { inCache = false; });
 
 const RESTARTING_WORDS = "Cockpit may be restarting";
 
@@ -1384,6 +1399,29 @@ function withStep(state, step, fields) {
   return recount(shown);
 }
 
+// What a No mic hold (SPEC VIEW-38) looks like before the server answers, as store.set_no_mic makes it: every step that
+// needs a microphone sleeps until `until`, or wakes with null. A step the user snoozed for longer keeps that snooze, and
+// one snoozed for less has it back when the hold ends first. `step`, or null, is one whose mark changes to `needsMic`.
+const NO_MIC = "no mic";
+const NO_MIC_TIP = "Skip this and every other card that needs a mic";
+function withNoMic(state, until, step, needsMic) {
+  let shown = step ? withStepFields(state, step.id, { needs_mic: needsMic }) : state;
+  const before = state.no_mic?.before || {};
+  const kept = {};
+  for (const one of [...shown.queue, ...shown.ready_next, ...shown.snoozed]) {
+    const held = one.snooze_reason === NO_MIC && Date.parse(one.snoozed_until) > Date.now();
+    let own = held ? before[one.id] || null : one.snoozed_until;
+    if (own && Date.parse(own) <= Date.now()) own = null;
+    if (until && one.needs_mic && (!own || Date.parse(own) < Date.parse(until))) {
+      if (own) kept[one.id] = own;
+      shown = withoutStep(timerStopped(shown, [one.id]), one.id);
+      shown = { ...shown, snoozed: [...shown.snoozed, { ...one, snoozed_until: until, snooze_reason: NO_MIC }] };
+    } else if (held && own) shown = withStepFields(shown, one.id, { snoozed_until: own, snooze_reason: null });
+    else if (held) shown = withStep(shown, one, { snoozed_until: null, snooze_reason: null });
+  }
+  return { ...shown, no_mic: until ? { until, since: state.no_mic?.since || state.now, before: kept } : null };
+}
+
 // What each action looks like on the page before the server answers.
 function applyAction(state, step, action, body) {
   const current = STEP_LISTS.flatMap((name) => state[name]).find((other) => other.id === step.id) || step;
@@ -1393,9 +1431,9 @@ function applyAction(state, step, action, body) {
     // A snooze to a set time sits in Waiting at once, where its Undo is (`snoozedNotice`); one Cockpit still reads
     // from the user's words gets its time, and its row, with the next state: its `until` only stands in meanwhile.
     if (body.words) return shown;
-    return { ...shown, snoozed: [...shown.snoozed, { ...current, snoozed_until: body.until }] };
+    return { ...shown, snoozed: [...shown.snoozed, { ...current, snoozed_until: body.until, snooze_reason: null }] };
   }
-  if (action === "snooze") return withStep(state, current, { snoozed_until: null });
+  if (action === "snooze") return withStep(state, current, { snoozed_until: null, snooze_reason: null });
   if (action === "reopen") {
     // The closed list has only the step's title and ask; its full row comes with the next state.
     const shown = current.item ? withStep(state, current, { status: "open" }) : state;
@@ -1518,6 +1556,62 @@ function act(step, action, body = {}) {
   return acting;
 }
 
+// The user has no microphone until `until`, or has one again with null (SPEC VIEW-38). `step` is the step they pressed
+// it on, or null; `needsMic` is the mark it gets, or null to leave its mark.
+function setNoMic(until, step, needsMic) {
+  const marks = needsMic === null ? null : step;
+  const earlier = drawn(ui.state).no_mic?.until || null;
+  if (until && step) followQueue(step);
+  const away = until && step ? sendAway(step, "waiting") : null;
+  window.cockpitPart?.micHeld?.(until !== null, false);
+  const acting = run(`no-mic:${++ui.sendCount}`, async () => {
+    try {
+      await optimistic(noMicChange(until, marks, needsMic), () => sendNoMic("/api/no-mic",
+        { until, ...(marks && { step_id: marks.id, needs_mic: needsMic }) }), null);
+      window.cockpitPart?.micHeld?.(until !== null, true);
+    } catch (error) {
+      window.cockpitPart?.micHeld?.(false, true);
+      throw refused(until ? "No mic not set" : "No mic not ended", error);
+    }
+  }, null);
+  if (away) away();
+  // An Undo says nothing more: the cards are back where they were.
+  if (needsMic === false) return acting;
+  const undo = () => setNoMic(stillAhead(earlier), marks, marks ? false : null);
+  if (until) toast(`No mic until ${when(new Date(until))}`, false, { label: "Undo", run: undo });
+  else if (step === null && earlier) toast("No mic ended", false, { label: "Undo", run: undo });
+  return acting;
+}
+
+// The time, or null once it has passed: an Undo cannot bring back a hold that has ended since.
+function stillAhead(until) {
+  return until && Date.parse(until) > Date.now() ? until : null;
+}
+
+// Each No mic press goes once Cockpit answered the one before it, so an Undo never arrives first.
+let noMicSent = Promise.resolve();
+function sendNoMic(path, body) {
+  const sent = noMicSent.then(() => afterTimerPresses()).then(() => api("POST", path, body));
+  noMicSent = sent.catch(() => {});
+  return sent;
+}
+
+// The change a No mic press makes to the state, for `optimistic`. The steps it puts to sleep leave as after the user's
+// own snooze, and those it wakes end the Undo an earlier snooze still offers.
+function noMicChange(until, step, needsMic) {
+  const apply = (state) => withNoMic(state, until, step, needsMic);
+  const asleep = (state) => new Set(state.snoozed.map((one) => one.id));
+  const before = asleep(ui.state);
+  const after = asleep(apply(ui.state));
+  for (const id of after) {
+    if (before.has(id)) continue;
+    takenByUser(id);
+    ui.leftAt.set(id, ui.state.now);
+  }
+  for (const hold of [...ui.snoozesHeld]) if (!after.has(hold.stepId)) hold.drop();
+  return apply;
+}
+
 // The box a Take back puts its words in: the one the message was sent from, else the step's reply box.
 function backKey(step, takenMark) {
   return (takenMark && takenMark.key) || `msg:step:${step.id}`;
@@ -1584,17 +1678,22 @@ function restoreUnsentFiles(key, itemId, answer) {
 }
 
 // The images and files of a Take back that a page without the board (Settings, a page in its own tab) or a hidden
-// board tab applied wait in storage (errors.js `putBackFiles`); the first board tab the user looks at puts them back
-// above their box, under a lock so no second tab stages them too. Staged files live in that tab alone, so a hidden tab leaves them waiting.
-// A browser without Web Locks keeps no actions left behind, so none wait.
+// board tab applied wait in storage, each under its own name starting UNSENT_FILES_KEY (errors.js `putBackFiles`); the
+// first board tab the user looks at puts them back above their box, under a lock so no second tab stages them too.
+// It removes only the names it read, so files written meanwhile wait for the next take. Staged files live in that tab
+// alone, so a hidden tab leaves them waiting, and so does a tab whose sign-in has ended. A browser without Web Locks keeps no actions left behind, so none wait.
 function takeUnsentFiles() {
-  if (!navigator.locks || document.hidden) return Promise.resolve();
+  if (!navigator.locks || document.hidden || ui.offlineCleared) return Promise.resolve();
   return navigator.locks.request(UNSENT_FILES_KEY, () => {
-    if (document.hidden) return;
-    const waiting = readStored(UNSENT_FILES_KEY, []);
-    if (!waiting.length) return;
-    localStorage.removeItem(UNSENT_FILES_KEY);
-    for (const answer of waiting) restoreUnsentFiles(answer.key, answer.item_id, answer);
+    if (document.hidden || ui.offlineCleared) return;
+    const names = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i))
+      .filter((name) => name?.startsWith(UNSENT_FILES_KEY));
+    if (!names.length) return;
+    for (const name of names) {
+      const waiting = readStored(name, []);
+      localStorage.removeItem(name);
+      for (const answer of waiting) restoreUnsentFiles(answer.key, answer.item_id, answer);
+    }
     if (ui.state) safeRender();
   });
 }
@@ -1903,6 +2002,13 @@ function reopenItem(step, finishing, before) {
 // A finish step (need `complete…`, rank.FINISH_NEED): its own task closes with its close key.
 function finishStep(step) {
   return /^complete(:.+)?$/.test(step.need);
+}
+
+// Whether the card only confirms finished work (CONTROL-37): a finish step whose answers, if any, all close the task,
+// and that asks for no Run or Allow.
+function confirmsOnly(step) {
+  return finishStep(step) && !step.command && !(step.permission && !step.permission_allowed_at)
+    && step.answers.every((answer) => answer.closes);
 }
 
 // Close these tasks (CONTROL-23): a session lists the tasks it judges done on a step of its own, each with why. The
@@ -4066,7 +4172,7 @@ function sessionLabel(session, cwd) {
   return repo ? `a session in ${repo}` : "a session";
 }
 
-// A model's name as the start options show it ("Opus 5.5", "GPT-6.2 Sol"), else its id. Claude Code may add a suffix
+// A model's name as the start options show it ("Opus 5.6", "GPT-6.2 Sol"), else its id. Claude Code may add a suffix
 // such as "[1m]" to the id, so an id that starts with an offered model's counts as that model.
 function modelLabel(state, id) {
   const offered = Object.values((state && state.session_options) || {}).flatMap((choices) => choices.models);
@@ -5026,12 +5132,22 @@ function composer(key, { session, context, project, step, handOff, toSession }) 
     return { new_cwd: select.selectedOptions[0].dataset.cwd, ...picks, provider: picks.provider || ui.state.default_provider || "claude" };
   };
   const send = () => {
+    // Words written on a step that closed go to its task's open step, which shows them before they are sent. The state
+    // decides, as a redraw held back for a press or a selection may not have marked the step as left yet.
+    const closed = step && !STEP_LISTS.some((name) => ui.state[name].some((one) => one.id === step.id));
+    const open = closed ? giveWayToOpen(ui.state, step) : null;
+    if (open) {
+      render(false);
+      focusDraft(document.querySelector(`[data-key="msg:step:${open.id}"]`));
+      return null;
+    }
     const target = where();
     const source = currentSession();
     const follow = source && target.provider && target.provider !== (source.settings?.provider || source.provider)
       && typeof sessionView !== "undefined" && sessionView.id === target.session_id && key === sessionKey();
     const followTurn = follow ? sessionView.turn : null;
-    const sent = handOff ? handOffDraft(key, step, target, name()) : sendMessage(key, context, target, name(), step);
+    // A closed step that stays, as a kept step does, sends a plain message: Cockpit refuses to hand off a closed step.
+    const sent = handOff && !closed ? handOffDraft(key, step, target, name()) : sendMessage(key, context, target, name(), step);
     if (follow && sent) Promise.resolve(sent).then((went) => {
       if (went && sessionView.id === target.session_id && sessionView.turn === followTurn) {
         sessionView.followFrom = target.session_id;
@@ -5462,6 +5578,7 @@ function stepBody(step, state, group) {
   if (headed) ask[0] = h("div", { class: "destination-heading" }, marks, ask[0]);
   const place = stepOf(step, state);
   return [
+    isNext && live && confirmsOnly(step) && h("div", { class: "finish-band" }, icon("done"), h("span", { text: "Finished" })),
     expiryBanner(step),
     (!headed || place || tags.length > 0) && h("div", { class: "step-context" },
       !headed && h("span", { class: "title-line" }, h("span", { class: "item-title", title: item.title, text: item.title }), titleMarks),
@@ -5520,10 +5637,11 @@ const stepMenuScroll = new Map();
 function stepMenu(step, state, { group, about, full, closeOpen, secretKey, secretOpen }) {
   const key = `menu:step:${step.id}`;
   const snoozeKey = `${key}:snooze`;
+  const micKey = `${key}:mic`;
   const isNext = group === "next";
   const el = h("details", { class: "menu step-menu" });
   el.open = ui.open.has(key);
-  const forget = () => { ui.open.delete(key); ui.open.delete(snoozeKey); ui.open.delete(`${key}:priority`); };
+  const forget = () => { for (const one of [key, snoozeKey, micKey, `${key}:priority`]) ui.open.delete(one); };
   rememberOpen(el, (open) => { if (open) ui.open.add(key); else forget(); });
   const close = () => {
     forget();
@@ -5535,7 +5653,7 @@ function stepMenu(step, state, { group, about, full, closeOpen, secretKey, secre
   el.addEventListener("toggle", () => {
     const list = el.querySelector(".menu-list");
     list.style.maxHeight = "";
-    // A menu closed without a redraw opens again with Snooze's and Priority's choices folded, as `forget` dropped
+    // A menu closed without a redraw opens again with Snooze's, No mic's and Priority's choices folded, as `forget` dropped
     // their keys.
     if (!el.open) {
       for (const choices of el.querySelectorAll(".menu-choices")) choices.setAttribute("hidden", "");
@@ -5612,6 +5730,28 @@ function stepMenu(step, state, { group, about, full, closeOpen, secretKey, secre
     snooze = [opener, choices];
   }
 
+  // The user has no microphone for a while (SPEC VIEW-38): this step and every other card that needs one sleep until
+  // then. Pressing it on a step that carries no mark yet marks it.
+  let noMic = [];
+  if (group !== "snoozed" && !step.left) {
+    const shown = ui.open.has(micKey);
+    const choices = h("div", { class: "menu-choices", role: "group", "aria-label": "No mic for", hidden: !shown },
+      noMicTimes().map(([words, date], index) => h("button", {
+        type: "button", role: "menuitem", title: `Until ${when(date)}`,
+        onclick: () => { close(); setNoMic(isoUtc(noMicTimes()[index][1]), step, step.needs_mic ? null : true); },
+      }, h("span", { class: "menu-label", text: words }), h("span", { class: "when" }, when(date)))));
+    const opener = h("button", {
+      type: "button", class: "menu-opens", role: "menuitem", "aria-expanded": String(shown), title: NO_MIC_TIP,
+      onclick: () => {
+        const open = choices.hidden;
+        choices.hidden = !open;
+        opener.setAttribute("aria-expanded", String(open));
+        if (open) ui.open.add(micKey); else ui.open.delete(micKey);
+      },
+    }, h("span", { class: "menu-label" }, icon("mic-off"), "No mic"), h("span", { class: "when" }, icon("chevron-right")));
+    noMic = [opener, choices];
+  }
+
   // The item's priority (CONTROL-7), moved here from the head: it opens its four levels inside the menu, as Snooze
   // does, the current one checked.
   const item = step.item;
@@ -5663,7 +5803,7 @@ function stepMenu(step, state, { group, about, full, closeOpen, secretKey, secre
     && entry("image", full.cover_hidden ? "Show picture" : "Hide picture", null,
       () => patchItem(full, { cover_hidden: !full.cover_hidden }, null));
   const groups = [
-    [...sessions, ...snooze, ...priority],
+    [...sessions, ...snooze, ...noMic, ...priority],
     timeEntries(step, full, group === "snoozed", close),
     [mark("good", "writing-good", "Good writing", null),
       mark("bad", "writing-bad", "Hard to understand", "Keep this step as an example of writing to avoid")],
@@ -6316,6 +6456,11 @@ function markRequestActive(requestId) {
 
 function hasDraft(stepId) {
   return (ui.drafts.get(`msg:step:${stepId}`) || "").trim() !== "";
+}
+
+// Words or files the user put in a step's box and has not sent.
+function hasUnsent(stepId) {
+  return hasDraft(stepId) || stagedFiles(`msg:step:${stepId}`).length > 0;
 }
 
 // A step that holds words the user wrote and did not send: a plain mark on its card and its row.
@@ -7311,7 +7456,7 @@ function holdSteps(lists) {
   for (const [list, steps] of Object.entries(lists)) {
     steps.forEach((step, index) => {
       if (step.left) return;
-      if (ui.expanded.has(`step:${step.id}`) || hasDraft(step.id) || timerRuns(step) || ui.placed.has(step.id)) {
+      if (ui.expanded.has(`step:${step.id}`) || hasUnsent(step.id) || timerRuns(step) || ui.placed.has(step.id)) {
         ui.held.set(step.id, { step, list, index });
       }
     });
@@ -7330,13 +7475,18 @@ function takenByUser(id) {
 function keepLeftSteps(state) {
   const present = new Set(STEP_LISTS.flatMap((name) => state[name]).map((step) => step.id));
   const closedByUser = new Set(state.closed_recently.steps
-    .filter((step) => step.closed_by === "user" && !hasDraft(step.id)).map((step) => step.id));
+    .filter((step) => step.closed_by === "user" && !hasUnsent(step.id)).map((step) => step.id));
   const queued = new Set(state.queue.map((step) => step.id));
   const now = Date.now();
   for (const id of ui.left.keys()) if (present.has(id) || closedByUser.has(id)) ui.left.delete(id);
   for (const [id, place] of ui.held) {
-    if (!present.has(id) && !ui.removedByUser.has(id) && !closedByUser.has(id) && !ui.left.has(id)) ui.left.set(id, place);
+    if (present.has(id) || ui.removedByUser.has(id) || closedByUser.has(id) || ui.left.has(id)) continue;
+    // Of the queue, the user reads only the step Next up shows; one that leaves while the card shows another goes.
+    if (place.list === "queue" && ui.next?.id !== id && !hasUnsent(id)) forgetLeft(id);
+    else ui.left.set(id, place);
   }
+  const typing = document.activeElement?.dataset?.key;
+  for (const [id, place] of [...ui.left]) if (typing !== `msg:step:${id}`) giveWayToOpen(state, place.step);
   // The user's removal is done once the step is out of the queue; one the server kept there counts no more.
   for (const [id, at] of ui.removedByUser) if (!queued.has(id) || now - at > REMOVED_MS) ui.removedByUser.delete(id);
 }
@@ -7349,18 +7499,54 @@ function withLeft(steps, list) {
   return shown;
 }
 
+// A kept step whose task has an open step again gives way to it, with its draft and staged files, so the card and the
+// message go to the step that is still open (NEXT-70). A card that showed the kept step stays on its task. Words the
+// user is typing move at the first update after they leave the box, or when they press Send. Takes the closed step;
+// returns the open step, or null.
+function giveWayToOpen(state, closed) {
+  const stepId = closed.id;
+  const open = ["queue", "ready_next", "snoozed"].flatMap((name) => state[name]).find((step) => step.item_id === closed.item_id);
+  if (!open) return null;
+  const [from, to] = [`msg:step:${stepId}`, `msg:step:${open.id}`];
+  if (hasDraft(stepId)) {
+    const [words, there] = [ui.drafts.get(from), ui.drafts.get(to)];
+    ui.drafts.set(to, hasDraft(open.id) ? `${there}\n\n${words}` : words);
+  }
+  if (stagedFiles(from).length) ui.composerFiles.set(to, [...stagedFiles(to), ...stagedFiles(from)]);
+  forgetLeft(stepId);
+  saveDrafts();
+  if (ui.shownItem === open.item_id && selectedItem() === null && ui.warningOpen === null && ui.cardAsked === null) {
+    keepSelected(open.item_id);
+    window.CockpitNavigation?.save();
+  }
+  return open;
+}
+
 // Closing a kept row lets the step go, with its draft and sent mark.
 function dropLeft(stepId) {
+  forgetLeft(stepId);
+  saveDrafts();
+  render(false);
+}
+
+function forgetLeft(stepId) {
   ui.left.delete(stepId);
   ui.held.delete(stepId);
   for (const key of [`step:${stepId}`, `msg:step:${stepId}`]) {
     ui.expanded.delete(key);
     ui.drafts.delete(key);
     ui.choices.delete(key);
+    ui.composerFiles.delete(key);
   }
-  saveDrafts();
   if (ui.sent.delete(stepId)) saveSent();
-  render(false);
+}
+
+// A step that left the queue stays on Next up while the user reads it (NEXT-28). Once the user shows something else
+// on the card, one without an unsent draft goes, so the card follows the queue again after their next answer.
+function moveOnFromLeft() {
+  const gone = [...ui.left].filter(([id, place]) => place.list === "queue" && !hasUnsent(id));
+  for (const [id] of gone) forgetLeft(id);
+  if (gone.length) saveDrafts();
 }
 
 function leftNote(step) {
@@ -8915,10 +9101,10 @@ function renderBanner(state) {
       extra: null,
     }));
   }
+  renderOfflineStatus();
   if (state.team === null) cards.push(teamAsk());
   if (ui.zone?.ask) cards.push(zoneAsk(ui.zone));
   fill("banner", cards);
-  renderOfflineStatus();
   keepPulses();
 }
 
@@ -8936,12 +9122,36 @@ function lasting(name, on, now) {
   else offlineSince[name] ??= now;
   return on && now - offlineSince[name] >= OFFLINE_NOTE_MS;
 }
+// Offline for OFFLINE_NOTE_MS, the page says so in an amber band at the foot of the left bar, as the small key alone
+// is easy to miss (SPEC UI-99). Where the bar is out of view, on a phone the key names the time,
+// and a page opened over Cockpit's shows the band above it. The key and the band share one decision, so neither shows
+// without the other.
+let offlineLasted = false;
+function offlineStart() {
+  return new Date(Date.now() - (performance.now() - offlineSince.offline));
+}
+function offlineBand() {
+  const shown = ui.lastOk || (ui.state && new Date(ui.state.now));
+  return h("div", { class: "offline-band", "data-warning": "offline" },
+    h("p", { class: "offline-band-head" }, icon("alert"), h("strong", { text: "Offline" }), ` since ${when(offlineStart())}`),
+    h("p", { class: "offline-band-more", text: `${shown ? `Showing ${when(shown)}` : "Showing the saved page"}; edits send when you're back` }));
+}
+function renderOfflineBands() {
+  for (const slot of document.querySelectorAll(".rail-offline, dialog.page-overlay > .page-overlay-offline")) {
+    const band = offlineLasted ? offlineBand() : null;
+    if (slot.textContent !== (band?.textContent ?? "")) slot.replaceChildren(...(band ? [band] : []));
+  }
+}
 // A saved page that has lasted OFFLINE_NOTE_MS also turns the live statuses to last known (`lastKnown`).
 function offlineNoteDue() {
-  renderOfflineStatus();
+  if (ui.state) Motion.redraw(() => renderBanner(ui.state), "poll");
+  else renderOfflineStatus();
   if (ui.state && ui.drawnLastKnown !== lastKnown()) safeRender();
 }
 function renderOfflineStatus() {
+  const tick = performance.now();
+  offlineLasted = lasting("offline", !navigator.onLine, tick);
+  renderOfflineBands();
   const state = window.CockpitOffline?.status();
   if (!state) return;
   let note = document.getElementById("offline-note");
@@ -8954,8 +9164,7 @@ function renderOfflineStatus() {
   // quick save does not flash a line on the page.
   clearTimeout(offlineNoteTimer);
   const now = Date.now();
-  const tick = performance.now();
-  const offline = lasting("offline", !navigator.onLine, tick);
+  const offline = offlineLasted;
   const savedPage = lasting("saved", ui.savedState, tick);
   const waiting = offline ? state.pending : state.waiting.filter((entry) => now - entry.at >= OFFLINE_NOTE_MS).length;
   // Each wait is worked out from the same elapsed time the checks above compare, so a state still hidden always has one.
@@ -8985,6 +9194,12 @@ function renderOfflineStatus() {
       key.parentElement.querySelector(".sidebar-add, .phone-add, .center-close")?.focus({ preventScroll: true });
     }
     key.classList.toggle("available", Boolean(show));
+    key.classList.toggle("offline", offline);
+    const words = key.querySelector(".offline-key-words");
+    const time = offline ? when(offlineStart()) : "";
+    if (words.textContent !== (offline ? `Offline ${time}` : "")) {
+      words.replaceChildren(...(offline ? [h("strong", { text: "Offline" }), ` ${time}`] : []));
+    }
     key.setAttribute("aria-label", label);
     key.dataset.tip = label;
   }
@@ -9030,8 +9245,12 @@ function closeOfflineNote() {
 }
 document.addEventListener("cockpit:screen", closeOfflineNote);
 addEventListener("cockpit:offline-status", renderOfflineStatus);
+addEventListener("cockpit:page-opened", renderOfflineBands);
 addEventListener("offline", renderOfflineStatus);
-addEventListener("online", renderOfflineStatus);
+addEventListener("online", () => {
+  if (ui.state) Motion.redraw(() => renderBanner(ui.state), "poll");
+  else renderOfflineStatus();
+});
 
 addEventListener("cockpit:offline-cleared", (event) => {
   if (event.detail?.scope && event.detail.scope !== window.CockpitOffline?.scope) return;
@@ -9378,8 +9597,8 @@ async function unarchiveClosed(entry) {
   ui.closedLookups.delete(entry.id);
   await nextState();
   if (!ui.mentionedClosed.has(entry.id)) return;
-  // A task done before this week stays off the board: the closed work has it as it is now, done. For a task that
-  // was open it has nothing, and the card keeps the archived copy.
+  // The closed work has a task done before this week as it is now, done, and the next state then holds it whole.
+  // For a task that was open it has nothing, and the card keeps the archived copy.
   lookUpClosed(entry.id);
 }
 
@@ -11291,9 +11510,10 @@ async function openInWork(itemId, inGroup) {
   return shown;
 }
 
-// An open task the filter shows: it holds the words, or lists a session that does (`ids`).
+// A task of All work the filter shows: it holds the words, or lists a session that does (`ids`). A task the page
+// opened by its id though All work leaves it out, done before this week, is found among the closed work.
 function itemFound(item, words, ids) {
-  return !item.archived && (itemMatches(item, words) || itemSessions(item).some((id) => ids.has(id)));
+  return !item.archived && !item.off_all_work && (itemMatches(item, words) || itemSessions(item).some((id) => ids.has(id)));
 }
 
 let findTimer = null;
@@ -13979,11 +14199,12 @@ function pressChoiceKey(digit) {
 function unsentOnCard(key) {
   const card = key.closest("#next > *");
   const keys = [...card.querySelectorAll("[data-key]")].map((field) => field.dataset.key);
-  const step = key.closest("[data-step]") && ui.next;
-  if (step) keys.push(`msg:step:${step.id}`, `close:${step.id}`);
+  // The card's own step, also a snoozed one opened from Waiting, where ui.next is null.
+  const step = key.closest("[data-step]")?.dataset.step;
+  if (step) keys.push(`msg:step:${step}`, `close:${step}`);
   // A secret or a sign-in address is kept in this page's memory only, apart from the drafts.
-  if (step && ((signinFields.get(`signin:${step.id}`) || "").trim()
-    || Object.values(secretFields.get(`secret:${step.id}`) || {}).some((part) => part.trim()))) return true;
+  if (step && ((signinFields.get(`signin:${step}`) || "").trim()
+    || Object.values(secretFields.get(`secret:${step}`) || {}).some((part) => part.trim()))) return true;
   // A rule the user wrote or picked is unsent too, also once its editor is folded out of sight.
   const request = key.closest("[data-request]")?.dataset.request;
   if (request) keys.push(...[...ui.drafts.keys()].filter((draft) => draft.startsWith(`perm:req:${request}:`)));
@@ -14566,9 +14787,9 @@ window.addEventListener("cockpit:left-answered", (event) => {
   }
   // Only a Take back's answer carries `unsent_images`; other presses that keep their words come here too. A hidden tab
   // would keep the files where the user does not look, so they wait in storage for the board tab shown
-  // (`takeUnsentFiles`); the replay waits for that write (errors.js `answered`).
+  // (`takeUnsentFiles`).
   if (data.unsent_images) {
-    if (document.hidden) event.detail.writing = window.putBackFiles(words.key, data);
+    if (document.hidden) window.putBackFiles(words.key, data);
     else restoreUnsentFiles(words.key, data.item_id, data);
   }
   if (!back) return;
@@ -14627,7 +14848,7 @@ function takeWaitingDrafts() {
 document.addEventListener("focusout", () => setTimeout(() => { if (takeWaitingDrafts()) safeRender(); }));
 
 window.addEventListener("storage", (event) => {
-  if (event.key === UNSENT_FILES_KEY) {
+  if (event.key?.startsWith(UNSENT_FILES_KEY)) {
     if (event.newValue) takeUnsentFiles();
     return;
   }
@@ -14890,8 +15111,8 @@ async function openMention(itemId) {
   const stale = () => asked !== ui.mentionAsked || ui.navigations !== navigation
     || Boolean(destination && !window.CockpitNavigation.current(destination));
   let listed = ui.state && ui.state.items.find((item) => item.id === itemId);
-  // An item a part keeps off the page is opened by its id: the next state holds it. A second press while that state
-  // is on its way waits for the same state.
+  // An item a part keeps off the page, or one done before this week, is opened by its id: the next state holds it,
+  // so its card has its links and pages. A second press while that state is on its way waits for the same state.
   if (!listed && ui.state && (!ui.openedHidden.has(itemId) || ui.hiddenOpening.has(itemId))) {
     if (!ui.hiddenOpening.has(itemId)) {
       ui.openedHidden.add(itemId);
@@ -14905,8 +15126,8 @@ async function openMention(itemId) {
   const shown = await openInWork(itemId, listed?.group);
   if (shown) { window.CockpitKeys?.highlight(shown); return; }
   if (stale()) return;
-  // A task done before this week is on the board, off the sidebar; an archived one comes from the closed work by its
-  // id. Either shows on the card, which closes a view over it, so Back returns to that view.
+  // An archived task comes from the closed work by its id. It shows on the card, which closes a view over it, so
+  // Back returns to that view.
   if (!listed) {
     let entry;
     try {

@@ -5,7 +5,7 @@ file exists when the server starts. Its hooks here (provider_availability, codex
 without a hub unless the server built the hub's part for that database (hub.reader_for), so a setup read again later
 changes nothing until a restart.
 
-Flashcards are a public part too (flashcards.py), on when the setup file has a [flashcards] table
+Flashcards are a public part too (flashcards_part.py), on when the setup file has a [flashcards] table
 (config.FlashcardsSetup). Their command is always in the CLI, and the part creates its tables as it starts (flashcards.create_tables).
 
 An install's own parts live in the package `cockpit.private`, which a copy of Cockpit may lack. Its `PARTS` lists the
@@ -135,6 +135,10 @@ class Context:
     deliver: Callable[[int], None]
 
 
+# Reads fields of the user's page from a read-only connection and the time.
+PageFields = Callable[["sqlite3.Connection", datetime], dict[str, Any]]
+
+
 @dataclass(frozen=True)
 class Part:
     """What one part adds to the app."""
@@ -145,6 +149,9 @@ class Part:
     page_tags: dict[str, Tags]
     # Fields the part adds to the answer of /api/state, from the time and whether the caller is the user.
     state: Callable[[datetime, bool], dict[str, Any]]
+    # More fields of the user's /api/state, or None. The page worker reads them (views.read), away from the server's
+    # busy threads, so many small reads belong here. It pickles; its module loads without the web app (cockpit.app).
+    page_fields: PageFields | None
     # Scripts every Cockpit page loads first, before its own, each a path under /static/: where a part sets what the
     # shared scripts read as they start, such as `cockpitPartPages` (keyboard.js) and `cockpitPartActions` (errors.js).
     first_scripts: tuple[str, ...]
@@ -195,9 +202,9 @@ def installed() -> list[Factory]:
     if importlib.util.find_spec(PACKAGE) is not None:
         factories += importlib.import_module(PACKAGE).PARTS
     if config.setup().flashcards is not None:
-        from cockpit import flashcards
+        from cockpit import flashcards_part
 
-        factories.append(flashcards.part)
+        factories.append(flashcards_part.part)
     return factories
 
 

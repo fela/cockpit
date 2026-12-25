@@ -27,6 +27,7 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from html import escape
+from itertools import chain
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -320,33 +321,46 @@ def step_markdown_html(text: str, revisions: dict[int, int], refs: Refs) -> str:
     return _html(text, "step", refs, revisions)
 
 
+# A cache smaller than one pass over the board evicts each fragment before the next refresh reaches it.
+BOARD_FRAGMENTS = 1024
+
+
+@lru_cache(maxsize=BOARD_FRAGMENTS)
+def _references(text: str) -> tuple[tuple[tuple[int, bool], ...], tuple[int, ...]]:
+    """Only the numbers come from the text. Resolve them against the current board on each read."""
+    # Markdown decodes entities before matching mentions and accepts an escaped colon in figure targets. Mentions are
+    # matched with `_` read as a space, since underscore emphasis ("_item 10_") renders to text that mentions an item.
+    # Plain text (`mentions_html`) is matched as it stands.
+    decoded = unescapeAll(text)
+    mentions: set[tuple[int, bool]] = set()
+    for mention in chain(MENTION.finditer(decoded.replace("_", " ")), MENTION.finditer(text)):
+        is_step = (mention.group("one") or mention.group("many")).lower().startswith("step")
+        numbers = mention.group("single") or mention.group("numbers")
+        mentions.update((int(number), is_step) for number in NUMBER.findall(numbers))
+    pages = {int(number) for target, number in FIGURE.findall(decoded) if target == "page"}
+    return tuple(mentions), tuple(sorted(pages))
+
+
 def _html(text: str, kind: str, refs: Refs, revisions: dict[int, int]) -> str:
     if not text.strip():
         return ""
-    # Retain only this text's references. Copying a whole workspace into every key makes short asks expensive.
-    # Markdown decodes entities before matching mentions and accepts an escaped colon in figure targets. Mentions are
-    # matched with `_` read as a space, since underscore emphasis ("_item 10_") renders to text that mentions an item.
-    decoded = unescapeAll(text)
+    # Large documents render directly so a few reports cannot fill the caches with large strings.
+    cacheable = len(text) <= 32768
+    mentions, pages = _references(text) if cacheable else _references.__wrapped__(text)
     items: dict[int, tuple[str, str]] = {}
     steps: dict[int, int] = {}
-    for mention in MENTION.finditer(decoded.replace("_", " ")):
-        is_step = (mention.group("one") or mention.group("many")).lower().startswith("step")
-        numbers = mention.group("single") or mention.group("numbers")
-        for number in NUMBER.findall(numbers):
-            identifier = int(number)
-            item = _mentioned(identifier, is_step, refs)
-            if item is not None:
-                items[item] = refs.items[item]
-                if is_step:
-                    steps[identifier] = item
-    pages = {int(number) for target, number in FIGURE.findall(decoded) if target == "page"}
-    figures = tuple((page, revisions[page]) for page in sorted(pages) if page in revisions) if kind == "step" else ()
-    # Large documents render directly so a few reports cannot fill the cache with large strings.
-    render = _cached_html if len(text) <= 32768 else _cached_html.__wrapped__
+    for identifier, is_step in mentions:
+        item = _mentioned(identifier, is_step, refs)
+        if item is not None:
+            items[item] = refs.items[item]
+            if is_step:
+                steps[identifier] = item
+    figures = tuple((page, revisions[page]) for page in pages if page in revisions) if kind == "step" else ()
+    render = _cached_html if cacheable else _cached_html.__wrapped__
     return render(text, kind, tuple(sorted(items.items())), tuple(sorted(steps.items())), figures)
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=BOARD_FRAGMENTS)
 def _cached_html(
     text: str, kind: str, items: tuple[tuple[int, tuple[str, str]], ...], steps: tuple[tuple[int, int], ...],
     revisions: tuple[tuple[int, int], ...],
@@ -354,6 +368,8 @@ def _cached_html(
     refs = Refs(dict(items), dict(steps))
     if kind == "inline":
         return _md.renderInline(text, {"refs": refs}) if text.strip() else ""
+    if kind == "mentions":
+        return _md.renderer.render(_mention_tokens(text, refs), _md.options, {"refs": refs})
     if kind == "step":
         return _render(text, _step_md, {"figures": set(), "revisions": dict(revisions), "refs": refs})
     return _render(text, _md, {"refs": refs})
@@ -432,4 +448,4 @@ def markdown_inline_html(text: str, refs: Refs) -> str:
 
 def mentions_html(text: str, refs: Refs) -> str:
     """Plain text, such as an item's summary, as HTML whose mentions of other items are links; the rest stays text."""
-    return _md.renderer.render(_mention_tokens(text, refs), _md.options, {"refs": refs})
+    return _html(text, "mentions", refs, {}) if text.strip() else text

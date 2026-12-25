@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import serve_keyboard
 
-from cockpit import config, flashcards, parts, snooze_words
+from cockpit import config, flashcards, flashcards_part, parts, snooze_words
 
 CARDS = {
     "calendar-years": ("2026-11-05T09:00:00Z", "", "us::founding::calendar", (
@@ -105,7 +105,7 @@ def main(work: Path, cards: list[str]) -> None:
     chosen = config.FlashcardsSetup(cards=repo, unlimited_decks=frozenset({"us-history"}), change_item="note:keyboard-0")
     config.setup = functools.cache(lambda: dataclasses.replace(read, flashcards=chosen))
     snooze_words.read = fake_snooze_read
-    serve_keyboard.parts_fixture = lambda: [flashcards.part]
+    serve_keyboard.parts_fixture = lambda: [flashcards_part.part]
     serve_keyboard.main(work)
 
 

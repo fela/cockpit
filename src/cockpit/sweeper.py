@@ -18,10 +18,11 @@ While the user looks at an empty queue, Cockpit sends the same session a quick
 sweep for work every FILL_EVERY_MINUTES, with no change needed (SPEC SWEEP-7).
 
 Between sweeps, the same session checks the top of the user's queue: whether the
-first one or two steps are still valid against live state. A check is short
+steps in its CHECK_TOP places are still valid against live state (SPEC SWEEP-32, SWEEP-34). A check is short
 (no collecting, no ranking). It runs when the user presses Update, and by itself
 while the user has the page open and a top step's last check is older than
-CHECK_EVERY_MINUTES. A launch, a sweep or a check, goes to the session the last
+CHECK_EVERY_MINUTES. A reorder that runs while sweeps are paused gets one such check after it, so the user comes
+back to checked steps on top. A launch, a sweep or a check, goes to the session the last
 launch reached while that session exists, else to a new one; one launch runs
 at a time.
 
@@ -68,8 +69,8 @@ WAKE_LINES = 30
 # and quotes this many of an item the user added (`cockpit get` lists the whole text).
 DROPPED_QUOTE_CHARS = 60
 ADDED_QUOTE_CHARS = 300
-# A check covers the first this many steps of the user's queue.
-CHECK_TOP = 2
+# A check covers the first this many steps of the user's queue: all its places (SPEC SWEEP-34).
+CHECK_TOP = store.QUEUE_LIMIT
 # A top step is checked again once its last check is this old, while the user is looking.
 CHECK_EVERY_MINUTES = 30
 # The user counts as looking while the page fetched the board this recently.
@@ -146,6 +147,8 @@ STEP_WORDS = {
     "yield": "gave step {id}'s place to a stronger step",
     "reopen": "reopened step {id}",
     "snooze": "snoozed or woke step {id}",
+    "no_mic": "put step {id} to sleep until {user} has a microphone",
+    "no_mic_ended": "woke step {id} from No mic",
     "hand_off": "handed step {id} to an agent",
     "ran": "pressed Run on step {id}, which ran its command and handed the step to its session",
     "allowed": "pressed Allow on step {id}, which added its permission and handed the step to its session",
@@ -409,11 +412,29 @@ def _queue_launch(
              json.dumps({"model": config.SESSION_OPTIONS[provider]["models"][0][0],
                          "effort": config.SESSION_OPTIONS[provider]["effort"]})),
         )
-    db.kv_set(conn, "sweep_launch", {"message_id": cursor.lastrowid, "kind": kind, "step_ids": step_ids})
+    record = {"message_id": cursor.lastrowid, "kind": kind, "step_ids": step_ids}
+    if kind == "check":
+        record["covered"] = sorted({*_covered(conn), *step_ids})
+    db.kv_set(conn, "sweep_launch", record)
     if kind == "sweep":
         # A check's launch replaces `sweep_launch`; wake_due's gap counts sweeps only.
         db.kv_set(conn, "sweep_launched_at", now)
     return cursor.lastrowid  # ty: ignore[invalid-return-type]
+
+
+def _covered(conn: sqlite3.Connection) -> list[int]:
+    """The steps the checks launched since the last sweep or reorder finished covered. A follow-up check while sweeps
+    are paused leaves them out, also those a check gave no verdict on (check_due)."""
+    previous = db.kv_get(conn, "sweep_launch")
+    if previous is None or previous["kind"] != "check":
+        return []
+    sweep = db.kv_get(conn, "last_sweep")
+    # No check starts while a sweep runs (`busy`), and times have whole seconds, so a check launched in the sweep's
+    # last second counts as after it, as in check_due.
+    launched = store.get_message(conn, previous["message_id"])["created_at"]
+    if sweep is not None and (not sweep["finished_at"] or sweep["finished_at"] > launched):
+        return []
+    return previous.get("covered", previous["step_ids"])
 
 
 def request(conn: sqlite3.Connection, actor: str, reason: str) -> None:
@@ -778,7 +799,12 @@ def paused(conn: sqlite3.Connection) -> dict[str, Any] | None:
     return db.kv_get(conn, "sweeps_paused")
 
 
-def pause_text(conn: sqlite3.Connection, steps: list[dict[str, Any]], away_since: datetime, now: datetime) -> str:
+def _top_steps(conn: sqlite3.Connection, now: datetime) -> list[dict[str, Any]]:
+    """Keep each step's place even when only a later step needs a check."""
+    return [step | {"place": i} for i, step in enumerate(store.queue_top(conn, now, CHECK_TOP), start=1)]
+
+
+def pause_text(steps: list[dict[str, Any]], away_since: datetime, now: datetime) -> str:
     lines = [
         (
             f"Cockpit pause: {user_name()} has done nothing on Cockpit since {away_since:%H:%M} UTC, so after this"
@@ -792,7 +818,7 @@ def pause_text(conn: sqlite3.Connection, steps: list[dict[str, Any]], away_since
         ),
         "",
     ]
-    return "\n".join(lines + _step_lines(conn, steps))
+    return "\n".join(lines + _step_lines(steps))
 
 
 def pause_once(conn: sqlite3.Connection, cwd: Path, exists: SessionExists) -> int | None:
@@ -804,11 +830,11 @@ def pause_once(conn: sqlite3.Connection, cwd: Path, exists: SessionExists) -> in
         return None
     if busy(conn, now) is not None:
         return None
-    steps = store.queue_top(conn, now, CHECK_TOP)
+    steps = _top_steps(conn, now)
     message_id = None
     if steps:
         try:
-            text = pause_text(conn, steps, last, now)
+            text = pause_text(steps, last, now)
             message_id = launch(conn, "cockpit", text, cwd, exists, "check", [step["id"] for step in steps])["id"]
         except store.Conflict:
             return None  # a sweep or check started meanwhile
@@ -921,19 +947,54 @@ def sweep_launched_since(conn: sqlite3.Connection, since: datetime) -> bool:
     return launched_at is not None and rank.parse_time(launched_at) > since  # ty: ignore[unsupported-operator]
 
 
-def check_due(conn: sqlite3.Connection, now: datetime) -> list[dict[str, Any]] | None:
-    """The top steps to check by themselves, when the user is looking and one is unchecked or stale; else None."""
-    if not user_present(conn, now):
+def _reorder_while_paused(conn: sqlite3.Connection, pause: dict[str, Any]) -> str | None:
+    """When the last reorder finished, if it finished after sweeps paused; else None."""
+    sweep = db.kv_get(conn, "last_sweep")
+    if sweep is None or not sweep.get("reorder") or not sweep["finished_at"] or sweep["finished_at"] < pause["at"]:
         return None
-    if paused(conn) is not None or busy(conn, now) is not None:
+    return sweep["finished_at"]
+
+
+def _check_failed(conn: sqlite3.Connection, launched: dict[str, Any]) -> bool:
+    return launched["state"] == "failed" or launch_failure(conn, launched) is not None
+
+
+def check_due(conn: sqlite3.Connection, now: datetime) -> list[dict[str, Any]] | None:
+    """The top steps to check by themselves, when one is unchecked or stale; else None. That is while the user is
+    looking, and while sweeps are paused after a reorder, which may have moved a stale step up (SPEC SWEEP-34)."""
+    pause = paused(conn)
+    reordered = None
+    if pause is None:
+        if not user_present(conn, now):
+            return None
+    else:
+        reordered = _reorder_while_paused(conn, pause)
+        if reordered is None:
+            return None
+    if busy(conn, now) is not None:
+        return None
+    stale = (now - timedelta(minutes=CHECK_EVERY_MINUTES)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    top = _top_steps(conn, now)
+    due = [step for step in top if (step["checked_at"] or "") < stale]
+    if not due:
         return None
     launch_record = db.kv_get(conn, "sweep_launch")
-    if launch_record is not None and launch_record["kind"] == "check":
-        launched = store.get_message(conn, launch_record["message_id"])
-        if now - rank.parse_time(launched["created_at"]) < timedelta(minutes=WAKE_GAP_MINUTES):  # ty: ignore[unsupported-operator]
+    if launch_record is None or launch_record["kind"] != "check":
+        return due
+    launched = store.get_message(conn, launch_record["message_id"])
+    # Times have whole seconds, so a check launched in the reorder's last second counts as after it.
+    if reordered is not None and launched["created_at"] >= reordered:
+        # While the user is away, a check after the reorder is followed up only when it moved a step out of the top,
+        # and only for steps no check since the reorder covered, so a step that got no verdict is not sent again.
+        if _check_failed(conn, launched) or {step["id"] for step in top} >= set(launch_record["step_ids"]):
             return None
-    stale = (now - timedelta(minutes=CHECK_EVERY_MINUTES)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    due = [step for step in store.queue_top(conn, now, CHECK_TOP) if (step["checked_at"] or "") < stale]
+        covered = launch_record.get("covered", launch_record["step_ids"])
+        due = [step for step in due if step["id"] not in covered]
+    elif now - rank.parse_time(launched["created_at"]) < timedelta(minutes=WAKE_GAP_MINUTES):  # ty: ignore[unsupported-operator]
+        if _check_failed(conn, launched):
+            return None
+        # A replacement that just reached the top hasn't had a check to retry (SWEEP-32).
+        due = [step for step in due if step["id"] not in launch_record["step_ids"]]
     return due or None
 
 
@@ -979,7 +1040,7 @@ def fill_once(conn: sqlite3.Connection, cwd: Path, exists: SessionExists) -> int
         return None  # a sweep or check started meanwhile
 
 
-def check_text(conn: sqlite3.Connection, steps: list[dict[str, Any]], why: str) -> str:
+def check_text(steps: list[dict[str, Any]], why: str) -> str:
     lines = [
         (
             f"Cockpit check: {why}. Read {config.cockpit_skill_folder()}/SKILL.md and"
@@ -989,15 +1050,11 @@ def check_text(conn: sqlite3.Connection, steps: list[dict[str, Any]], why: str) 
         ),
         "",
     ]
-    return "\n".join(lines + _step_lines(conn, steps))
+    return "\n".join(lines + _step_lines(steps))
 
 
-def _step_lines(conn: sqlite3.Connection, steps: list[dict[str, Any]]) -> list[str]:
-    lines = []
-    for position, step in enumerate(steps, start=1):
-        title = conn.execute("SELECT title FROM items WHERE id = ?", (step["item_id"],)).fetchone()["title"]
-        lines.append(f'- step {step["id"]} (place {position}): "{step["ask"]}", on {title}')
-    return lines
+def _step_lines(steps: list[dict[str, Any]]) -> list[str]:
+    return [f'- step {s["id"]} (place {s["place"]}): "{s["ask"]}", on {s["item"]["title"]}' for s in steps]
 
 
 def check_once(conn: sqlite3.Connection, cwd: Path, exists: SessionExists) -> int | None:
@@ -1005,10 +1062,16 @@ def check_once(conn: sqlite3.Connection, cwd: Path, exists: SessionExists) -> in
     steps = check_due(conn, datetime.now(UTC))
     if steps is None:
         return None
-    why = f"{user_name()} has Cockpit open, and these were last checked over {CHECK_EVERY_MINUTES} minutes ago or never"
+    if paused(conn) is None:
+        why = f"{user_name()} has Cockpit open, and these were last checked over {CHECK_EVERY_MINUTES} minutes ago or never"
+    else:
+        why = (
+            f"while {user_name()} is away, a reorder or a check moved these steps into the top places, and they were"
+            f" last checked over {CHECK_EVERY_MINUTES} minutes ago or never; sweeps stay stopped after this check"
+        )
     step_ids = [step["id"] for step in steps]
     try:
-        return launch(conn, "cockpit", check_text(conn, steps, why), cwd, exists, "check", step_ids)["id"]
+        return launch(conn, "cockpit", check_text(steps, why), cwd, exists, "check", step_ids)["id"]
     except store.Conflict:
         return None  # a sweep or check started meanwhile
 
@@ -1016,11 +1079,11 @@ def check_once(conn: sqlite3.Connection, cwd: Path, exists: SessionExists) -> in
 def update(conn: sqlite3.Connection, cwd: Path, exists: SessionExists, sweep_prompt: str) -> dict[str, Any]:
     """The user pressed Update: check the top of the queue now, or run a full sweep when the queue is empty. A reorder
     that is due goes first, and `check_due` then checks what ended up on top."""
-    steps = store.queue_top(conn, datetime.now(UTC), CHECK_TOP)
+    steps = _top_steps(conn, datetime.now(UTC))
     if not steps:
         return launch(conn, "user", sweep_prompt, cwd, exists, "sweep", [])
     due = _reorder_left(conn, datetime.now(UTC))
     if due is not None:
         return _send_reorder(conn, "user", due, cwd, exists)
-    text = check_text(conn, steps, f"{user_name()} pressed Update")
+    text = check_text(steps, f"{user_name()} pressed Update")
     return launch(conn, "user", text, cwd, exists, "check", [step["id"] for step in steps])

@@ -67,7 +67,7 @@ def test_changes_wake_the_sweeper_once_quiet_and_after_the_gap(world: World) -> 
         assert words in message["text"]
     world.deliverer.send(message["id"])
     args, _ = world.runner.calls[-1]
-    assert args[2:6] == ["--model", "claude-opus-5-5", "--effort", "high"]
+    assert args[2:6] == ["--model", "claude-opus-5-6", "--effort", "high"]
     assert args[-1].startswith("Message from Cockpit itself (automatic, not from Sam or an agent):")
     assert wake(world, lambda session_id: True) is None  # launched, not checked in yet
 
@@ -170,7 +170,7 @@ def test_a_sweeper_moved_to_another_model_gives_way_to_a_new_session(
     sweep_then_request()
     fourth = wake_on_model()
     assert fourth is not None and (fourth["session_id"], fourth["new_name"]) == (None, "Cockpit sweep")
-    assert f"sweeper session {SESSION_B} answered on {other_model} instead of claude-opus-5-5" in caplog.text
+    assert f"sweeper session {SESSION_B} answered on {other_model} instead of claude-opus-5-6" in caplog.text
     assert stop_refusal() is None
 
 
@@ -200,7 +200,7 @@ def test_a_sweeper_started_on_fable_is_replaced_with_opus(world: World, latest_m
         conn.close()
     world.deliverer.send(message_id)
     args, _ = world.runner.calls[-1]
-    assert args[2:6] == ["--model", "claude-opus-5-5", "--effort", "high"]
+    assert args[2:6] == ["--model", "claude-opus-5-6", "--effort", "high"]
 
 
 def put_steps(world: World, count: int) -> list[dict]:
@@ -237,9 +237,9 @@ def check(world: World, exists: sweeper.SessionExists) -> dict | None:
         conn.close()
 
 
-def test_the_top_two_steps_are_checked_while_user_looks_and_their_last_check_is_stale(world: World) -> None:
+def test_the_top_four_steps_are_checked_while_user_looks_and_their_last_check_is_stale(world: World) -> None:
     agent = TestClient(world.client.app, base_url=ORIGIN)
-    steps = put_steps(world, 3)
+    steps = put_steps(world, 5)
     assert all(step["checked_at"] and step["checked_by"] == "agent:app-1" for step in steps)  # writing the ask checks it
     set_checked(world, sweeper.CHECK_EVERY_MINUTES + 1)
     assert check(world, lambda session_id: False) is None  # The user has not opened the page
@@ -249,10 +249,10 @@ def test_the_top_two_steps_are_checked_while_user_looks_and_their_last_check_is_
     assert message is not None and message["author"] == "cockpit"
     assert "Read /srv/cockpit-test/skills/skills/cockpit/SKILL.md and /srv/cockpit-test/skills/skills/cockpit/references/short-runs.md, since they change between sweeps" in message["text"]
     assert f'- step {steps[0]["id"]} (place 1): "Step 0", on Fix the thing' in message["text"]
-    assert f'- step {steps[1]["id"]} (place 2)' in message["text"] and "Step 2" not in message["text"]
+    assert f'- step {steps[3]["id"]} (place 4)' in message["text"] and "Step 4" not in message["text"]
     world.deliverer.send(message["id"])
     state = world.client.get("/api/state").json()
-    assert state["checking"]["step_ids"] == [steps[0]["id"], steps[1]["id"]]
+    assert state["checking"]["step_ids"] == [step["id"] for step in steps[:4]]
     assert (state["sweep_launch"]["message_id"], state["sweep_launch"]["state"]) == (message["id"], "running")
     assert world.client.post("/api/update", headers=world.user()).status_code == 409
 
@@ -260,19 +260,36 @@ def test_the_top_two_steps_are_checked_while_user_looks_and_their_last_check_is_
     verdict =agent.post(f"/api/steps/{steps[0]['id']}/checked", json={"note": "PR 10 still open"}, headers=world.agent())
     assert verdict.status_code == 200
     assert (verdict.json()["checked_by"], verdict.json()["check_note"]) == ("agent:sweep", "PR 10 still open")
-    assert world.client.get("/api/state").json()["checking"]["step_ids"] == [steps[1]["id"]]
+    assert world.client.get("/api/state").json()["checking"]["step_ids"] == [step["id"] for step in steps[1:4]]
+    for step in steps[2:4]:
+        agent.post(f"/api/steps/{step['id']}/checked", json={"note": "still open"}, headers=world.agent()).raise_for_status()
     assert agent.post(f"/api/steps/{steps[1]['id']}/withdraw", json={}, headers=world.agent()).status_code == 200
     state = world.client.get("/api/state").json()
     assert state["checking"] is None  # a closed step needs no verdict
     assert state["sweep_launch"]["state"] == "done"
-    assert check(world, lambda session_id: True) is None  # the top steps were just checked
-
-    long_ago = iso(datetime.now(UTC) - timedelta(minutes=sweeper.CHECK_EVERY_MINUTES + 2))
-    run_sql(world, "UPDATE messages SET created_at = ?, sent_at = ?", (long_ago, long_ago))
-    set_checked(world, sweeper.CHECK_EVERY_MINUTES + 1)
+    # The replacement is stale. It gets its own check on the next poll, even within the retry gap.
     again = check(world, lambda session_id: session_id == SESSION_B)
     assert again is not None and again["session_id"] == SESSION_B  # the same sweeper session
-    assert f"step {steps[2]['id']} (place 2)" in again["text"]  # the next step moved up
+    assert f"step {steps[4]['id']} (place 4)" in again["text"]
+    assert "Step 0" not in again["text"] and "Step 2" not in again["text"]
+    assert world.client.get("/api/state").json()["checking"]["step_ids"] == [steps[4]["id"]]
+
+
+def test_a_failed_check_keeps_the_retry_gap_even_when_a_replacement_moves_up(world: World) -> None:
+    steps = put_steps(world, 3)
+    set_checked(world, sweeper.CHECK_EVERY_MINUTES + 1)
+    world.client.get("/api/state")
+    message = check(world, lambda _: False)
+    assert message is not None
+    run_sql(world, "UPDATE messages SET state = 'failed' WHERE id = ?", (message["id"],))
+    world.client.post(f"/api/steps/{steps[0]['id']}/done", json={}, headers=world.user()).raise_for_status()
+    assert check(world, lambda _: False) is None
+    past = iso(datetime.now(UTC) - timedelta(minutes=sweeper.WAKE_GAP_MINUTES + 1))
+    run_sql(world, "UPDATE messages SET created_at = ? WHERE id = ?", (past, message["id"]))
+    again = check(world, lambda _: False)
+    assert again is not None
+    assert f"step {steps[1]['id']} (place 1)" in again["text"]
+    assert f"step {steps[2]['id']} (place 2)" in again["text"]
 
 
 def test_an_unanswered_check_frees_the_session_after_its_time(world: World) -> None:
@@ -737,7 +754,7 @@ def test_wake_ups_wait_the_slow_gap_once_user_has_been_away_an_hour(world: World
 
 def test_sweeps_stop_after_a_last_check_while_user_is_away_and_start_again_when_user_writes(world: World) -> None:
     agent = TestClient(world.client.app, base_url=ORIGIN)
-    steps = put_steps(world, 3)
+    steps = put_steps(world, 5)
     assert world.client.post("/api/presence", headers=world.user()).json()["sweeps_paused"] is None
     assert agent.post("/api/presence", headers=world.agent()).status_code == 403
     assert pause(world, lambda session_id: False) is None  # The user is here
@@ -750,10 +767,10 @@ def test_sweeps_stop_after_a_last_check_while_user_is_away_and_start_again_when_
     assert 'references/short-runs.md with a file tool and follow the section "Pause"' in message["text"]
     assert "make the first place hold a quick step, one Sam finishes in a minute or two" in message["text"]
     assert f'- step {steps[0]["id"]} (place 1): "Step 0", on Fix the thing' in message["text"]
-    assert f'- step {steps[1]["id"]} (place 2)' in message["text"] and "Step 2" not in message["text"]
+    assert f'- step {steps[3]["id"]} (place 4)' in message["text"] and "Step 4" not in message["text"]
     state = world.client.get("/api/state").json()
     assert state["sweeps_paused"]["away_since"] == away
-    assert state["checking"]["step_ids"] == [steps[0]["id"], steps[1]["id"]]
+    assert state["checking"]["step_ids"] == [step["id"] for step in steps[:4]]
     assert pause(world, lambda session_id: False) is None  # stopped already
 
     # While stopped, nothing wakes or checks: not for an agent's request, not for stale top steps on an open page.
@@ -1004,6 +1021,70 @@ def test_update_right_after_a_reorder_finished_checks_rather_than_reorders(world
     assert due_now(world) is not None  # no poll has run yet
     answer = world.client.post("/api/update", headers=world.user())
     assert answer.status_code == 200 and answer.json()["text"].startswith("Cockpit check")
+
+
+def test_a_reorder_while_sweeps_are_paused_gets_one_check_of_the_stale_top_steps(world: World) -> None:
+    """SPEC SWEEP-34: a reorder while the user is away may move a stale step up, so Cockpit checks the four places
+    after it, once, and sweeps stay stopped."""
+    paused_with_a_step(world)
+    set_checked(world, sweeper.CHECK_EVERY_MINUTES + 1)
+    assert check(world, lambda session_id: False) is None  # paused, and no reorder since
+    run_reorder(world)
+    message = check(world, lambda session_id: False)
+    assert message is not None and message["text"].startswith("Cockpit check: while Sam is away, a reorder")
+    assert '- step 1 (place 1): "Top ask", on Top' in message["text"]
+    run_sql(world, "UPDATE messages SET state = 'failed' WHERE id = ?", (message["id"],))
+    assert check(world, lambda session_id: False) is None  # once per reorder, also when that check failed
+    assert world.client.get("/api/state").json()["sweeps_paused"] is not None
+
+    set_checked(world, 1)
+    long_ago = iso(datetime.now(UTC) - timedelta(minutes=sweeper.WAKE_GAP_MINUTES + 1))
+    run_sql(world, "UPDATE messages SET created_at = ? WHERE id = ?", (long_ago, message["id"]))
+    run_reorder(world)
+    assert check(world, lambda session_id: False) is None  # the step on top is checked
+    set_checked(world, sweeper.CHECK_EVERY_MINUTES + 1)
+    assert check(world, lambda session_id: False) is not None
+
+
+def test_a_step_a_paused_check_takes_out_of_the_top_gets_its_replacement_checked(world: World) -> None:
+    """SPEC SWEEP-34: while the user is away, a check that takes a step out of the four places is followed by a check
+    of the step that took its place, and a step that got no verdict is not sent again."""
+    paused_with_a_step(world)
+    put_steps(world, 5)
+    set_checked(world, sweeper.CHECK_EVERY_MINUTES + 1)
+    run_reorder(world)
+    first = check(world, lambda session_id: False)
+    assert first is not None
+    covered = db.kv_get(db.connect(world.db_path), "sweep_launch")["step_ids"]
+    assert len(covered) == 4
+    long_ago = iso(datetime.now(UTC) - timedelta(minutes=sweeper.CHECK_MINUTES + 1))
+    run_sql(world, "UPDATE messages SET state = 'sent', sent_at = ? WHERE id = ?", (long_ago, first["id"]))
+    assert check(world, lambda session_id: False) is None  # no verdicts, and nothing left the top: no repeat
+
+    agent = agent_of(world)
+    assert agent.post(f"/api/steps/{covered[0]}/withdraw", json={}, headers=world.agent()).status_code == 200
+    # In the launch's second, so the withdrawal does not restart the first check's wait for a verdict.
+    run_sql(world, "UPDATE steps SET withdrawn_at = ? WHERE id = ?", (first["created_at"], covered[0]))
+    run_sql(world, "UPDATE messages SET state = 'failed' WHERE id = ?", (first["id"],))
+    assert check(world, lambda session_id: False) is None  # a failed check is not followed up
+    run_sql(world, "UPDATE messages SET state = 'sent' WHERE id = ?", (first["id"],))
+    second = check(world, lambda session_id: False)
+    assert second is not None
+    assert db.kv_get(db.connect(world.db_path), "sweep_launch")["step_ids"] not in ([], covered)
+    replacement = db.kv_get(db.connect(world.db_path), "sweep_launch")["step_ids"]
+    assert len(replacement) == 1
+    run_sql(world, "UPDATE messages SET state = 'sent', sent_at = ? WHERE id = ?", (long_ago, second["id"]))
+    assert check(world, lambda session_id: False) is None  # the replacement stayed: no further check
+
+    # The second check takes its step out too: the next check sends only the step that moved up, not the three the
+    # first check gave no verdict on.
+    assert agent.post(f"/api/steps/{replacement[0]}/withdraw", json={}, headers=world.agent()).status_code == 200
+    run_sql(world, "UPDATE steps SET withdrawn_at = ? WHERE id = ?", (second["created_at"], replacement[0]))
+    third = check(world, lambda session_id: False)
+    assert third is not None
+    assert len(db.kv_get(db.connect(world.db_path), "sweep_launch")["step_ids"]) == 1
+    assert not set(db.kv_get(db.connect(world.db_path), "sweep_launch")["step_ids"]) & {*covered, *replacement}
+    assert world.client.get("/api/state").json()["sweeps_paused"] is not None
 
 
 def test_an_empty_queue_has_nothing_to_reorder(world: World) -> None:

@@ -1,5 +1,7 @@
 // Saves from another tab and failed saves, using the real offline.js: a hidden tab reads another tab's saves once
 // when shown, many notices make one read, and a failed read or board save is reported once with no unhandled rejection.
+// A page in the back-forward cache stops listening, as a notice would make Chrome drop it, and back from the cache
+// reads what it missed.
 // node tests/browser/offline_other_tab_state.cjs
 "use strict";
 const assert = require("node:assert/strict");
@@ -10,7 +12,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await tick(); };
 
 const stores = { reads: new Map([["/api/state", { path: "/api/state", data: { items: [] }, savedAt: Date.now() }]]), writes: new Map() };
 const calls = { getAll: 0 }, logged = [], rejections = [], dispatched = [];
-let failGetAll = false, failPut = false, gate = null;
+let failGetAll = false, failPut = false, failOpen = false, gate = null;
 process.on("unhandledRejection", (reason) => rejections.push(reason));
 function request(run, fail, wait = null) {
   const req = {};
@@ -47,21 +49,28 @@ const document = {
   addEventListener(type, listener) { (documentListeners[type] ||= []).push(listener); }, dispatchEvent() {},
 };
 let channel = null;
-class BroadcastChannel { constructor() { channel = this; } postMessage() {} }
-const context = vm.createContext({
-  document, navigator: { onLine: true }, location: { origin: "https://cockpit.test", href: "https://cockpit.test/" },
-  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-  indexedDB: { open: () => request(() => database), deleteDatabase: () => request(() => null) },
-  async fetch() { return Response.json({ user: owner, until }); },
-  addEventListener() {}, dispatchEvent: (event) => dispatched.push(event), BroadcastChannel,
-  setTimeout, clearTimeout, setInterval() {},
-  AbortController, AbortSignal, CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
-  Request, Response, URL, Headers, structuredClone, console,
-  logError: (place, error) => logged.push({ place, message: error.message }),
-});
-context.window = context;
-vm.runInContext(fs.readFileSync(path.join(__dirname, "../../src/cockpit/static/offline.js"), "utf8"), context);
-const offline = context.CockpitOffline;
+class BroadcastChannel { constructor() { channel = this; } postMessage() {} close() { this.closed = true; } }
+const storage = new Map();
+let windowListeners = {};
+const fire = async (type, persisted) => { for (const listener of windowListeners[type] || []) listener({ persisted }); await settle(); };
+const load = () => {
+  windowListeners = {};
+  const context = vm.createContext({
+    document, navigator: { onLine: true }, location: { origin: "https://cockpit.test", href: "https://cockpit.test/" },
+    localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)), removeItem: (key) => storage.delete(key) },
+    indexedDB: { open: () => request(() => database, failOpen), deleteDatabase: () => request(() => null) },
+    async fetch() { return Response.json({ user: owner, until }); },
+    addEventListener(type, listener) { (windowListeners[type] ||= []).push(listener); }, dispatchEvent: (event) => dispatched.push(event), BroadcastChannel,
+    setTimeout, clearTimeout, setInterval() {},
+    AbortController, AbortSignal, CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    Request, Response, URL, Headers, structuredClone, console,
+    logError: (place, error) => logged.push({ place, message: error.message }),
+  });
+  context.window = context;
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../../src/cockpit/static/offline.js"), "utf8"), context);
+  return context.CockpitOffline;
+};
+const offline = load();
 const notice = (sent) => channel.onmessage({ data: { user: owner, until, scope: `${owner}-${until}`, kind: "changed", sent } });
 const sentIds = () => dispatched.filter((event) => event.type === "cockpit:offline-sent").map((event) => event.detail.id);
 const show = async (hidden) => { document.hidden = hidden; for (const listener of documentListeners.visibilitychange || []) listener(); await settle(); };
@@ -149,10 +158,64 @@ const show = async (hidden) => { document.hidden = hidden; for (const listener o
   assert.match(offline.status().error || "", /timed out/, "a read that works leaves a later save's warning showing");
   console.log("PASS A read that works clears only its own warning");
 
+  const listening = channel;
+  await fire("pagehide", true);
+  assert.ok(listening.closed, "a page going into the back-forward cache stops listening to other tabs");
+  before = calls.getAll;
+  await fire("pageshow", true);
+  assert.ok(channel !== listening && !channel.closed, "back from the cache the page listens again");
+  assert.equal(calls.getAll - before, 2, "back from the cache the page reads other tabs' saves once");
+  assert.equal(offline.status().stopped, false);
+  await fire("pagehide", false);
+  assert.ok(!channel.closed, "a page that is unloaded rather than cached keeps its channel to the end");
+  console.log("PASS A page in the back-forward cache stops listening, and back from it reads what other tabs saved");
+
   await show(true);
   notice({ id: 7, path: "/api/part/edit" });
   await offline.forget();
   await show(false);
   assert.ok(!sentIds().includes(7), "after sign-out the tab drops news of edits another tab sent");
   console.log("PASS After sign-out a hidden tab passes on no edits when shown");
+
+  // Another sign-in while the page was in the cache took this sign-in's place on the device; the page missed its notice.
+  const cached = load();
+  await cached.ready;
+  await settle();
+  assert.equal(cached.status().stopped, false);
+  await fire("pagehide", true);
+  storage.set("cockpit.offline-owner", `${"b".repeat(64)}-${until}`);
+  await fire("pageshow", true);
+  assert.equal(cached.status().stopped, true, "back from the cache, a page whose sign-in another took over clears its copy");
+  console.log("PASS Back from the cache, a page whose sign-in was replaced meanwhile clears its copy");
+
+  // A page whose storage failed after it took the device still learns, back from the cache, of a sign-out meanwhile.
+  failOpen = true;
+  storage.clear();
+  const broken = load();
+  await broken.ready;
+  await settle();
+  failOpen = false;
+  assert.equal(broken.status().stopped, true);
+  await fire("pagehide", true);
+  await fire("pageshow", true);
+  const cleared = () => dispatched.filter((event) => event.type === "cockpit:offline-cleared" && event.detail.scope === `${owner}-${until}`).length;
+  const clearedBefore = cleared();
+  await fire("pagehide", true);
+  storage.delete("cockpit.offline-owner");
+  await fire("pageshow", true);
+  assert.equal(cleared() - clearedBefore, 1, "back from the cache, a page with failed storage whose sign-in ended locks");
+  console.log("PASS Back from the cache, a page whose storage failed locks after a sign-out meanwhile");
+
+  // A sign-out whose storage deletion did not finish leaves the device's owner in place, and records the ended sign-in.
+  storage.clear();
+  const kept = load();
+  await kept.ready;
+  await settle();
+  assert.equal(kept.status().stopped, false);
+  await fire("pagehide", true);
+  storage.set("cockpit.offline-ended", `${owner}-${until}`);
+  assert.equal(storage.get("cockpit.offline-owner"), `${owner}-${until}`);
+  await fire("pageshow", true);
+  assert.equal(kept.status().stopped, true, "back from the cache, a page whose sign-out left the owner in place kept its copy");
+  console.log("PASS Back from the cache, a page locks after a sign-out that left the device's owner in place");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

@@ -373,6 +373,12 @@ RM_OPTIONS = frozenset({"--recursive", "--force", "--verbose", "--dir"})
 # rm, cd, pushd or popd as a word of its own; rm also at the end of a path such as /bin/rm.
 RM_WORD = re.compile(r"(?<![\w.-])rm(?![\w./-])")
 CD_WORD = re.compile(r"(?<![\w./-])(?:cd|pushd|popd)(?![\w./-])")
+# Claude Code's own check on a command that may delete files: in auto mode its dialog counts down two minutes and
+# then refuses the call by itself, and Claude Code may ignore a hook's approval of it. Its request looks like any
+# other dialog's, so a card for a command with rm or rmdir in it waits out the countdown off the page (SPEC PERM-34).
+DELETE_WORD = re.compile(r"(?<![\w.-])(?:rm|rmdir)(?![\w./-])")
+DELETE_CHECK_SECONDS = 130
+DELETE_CHECK_CLOSES_SECONDS = (115, 130)  # when the countdown's refusal reaches Cockpit after the dialog came
 
 # What a blocked call does, for the suggested auto-mode sentences (SPEC PERM-4).
 CLAUDE_TMP = f"/tmp/claude-{os.getuid()}"  # Claude Code's task output files
@@ -1516,7 +1522,7 @@ def review(conn: sqlite3.Connection, days: int, now: datetime) -> dict[str, Any]
 
     `requests` has one entry per request: what stopped it (`stopped_as`: auto mode's label or reason, or "dialog"),
     the head of its call, how it ended, who answered when an event says so ("terminal" for a dialog answered in its
-    session), the minutes it stayed open, and the words of the explanation the user had to read. `user_answers`
+    session, "delete check" for one Claude Code's delete check closed by its timing, PERM-34), the minutes it stayed open, and the words of the explanation the user had to read. `user_answers`
     counts the user's presses on permission cards and `step_presses` their Run and Allow presses on steps.
     `repeats` names each kind of stop seen patterns.REPEAT_AT times or more, counting every retry of the same call.
     """
@@ -1539,10 +1545,12 @@ def review(conn: sqlite3.Connection, days: int, now: datetime) -> dict[str, Any]
     ):
         by = answered_by.get(request["id"])
         if by is None and request["state"] == "answered" and request["message_id"] is None:
-            by = "terminal"
+            by = "delete check" if closed_by_delete_check(request) else "terminal"
         resolved = rank.parse_time(request["resolved_at"])
-        # An explanation that failed holds only its error (explain._failure): the user had nothing to read.
-        explanation = None if "error" in (request["explanation"] or {}) else request["explanation"]
+        # An explanation that failed holds only its error (explain._failure), and a card the delete check closed while
+        # it waited off the page never showed: either way the user had nothing to read.
+        hidden = "error" in (request["explanation"] or {}) or delete_check_hid(request)
+        explanation = None if hidden else request["explanation"]
         call = call_summary(request["tool_name"], request["tool_input"])
         requests.append({
             "id": request["id"],
@@ -1997,7 +2005,8 @@ def open_requests(
 
 def open_rows(conn: sqlite3.Connection, now: datetime, dialogs: dict[str, datetime]) -> list[dict[str, Any]]:
     """Open requests the user can still act on, waiting dialogs first, each with `held` (true for a refusal younger
-    than HOLD_SECONDS, or HOLD_MAX_SECONDS while Claude has not read it), `moved_past` (true for a refusal the session
+    than HOLD_SECONDS, or HOLD_MAX_SECONDS while Claude has not read it, and for a delete dialog younger than
+    DELETE_CHECK_SECONDS, PERM-34), `moved_past` (true for a refusal the session
     got past without the user) (SPEC PERM-18) and `settled` (true for a dialog that closed in its session without the
     user's answer in the last SETTLED_SHOWN_SECONDS, which the page shows closed, PERM-23), without what a card shows
     beside them, which takes far longer to work out. `dialogs`: session UUID to when its open dialog came
@@ -2026,7 +2035,8 @@ def open_rows(conn: sqlite3.Connection, now: datetime, dialogs: dict[str, dateti
             **no_verdict_flags(request, now, retries),
         }
         for request in requests
-        if request["state"] == "answered" or on_page(conn, request, now, dialogs)
+        if (request["state"] == "answered" and not delete_check_hid(request))
+        or (request["state"] != "answered" and on_page(conn, request, now, dialogs))
     ]
 
 
@@ -2046,13 +2056,44 @@ def no_verdict_flags(request: dict[str, Any], now: datetime, retries: dict[int, 
 
 
 def held(request: dict[str, Any], now: datetime) -> bool:
-    """A refusal waits before it shows: HOLD_SECONDS, and until Claude has read it, at most HOLD_MAX_SECONDS."""
+    """A refusal waits before it shows: HOLD_SECONDS, and until Claude has read it, at most HOLD_MAX_SECONDS. A delete
+    dialog waits out Claude Code's own countdown on it (SPEC PERM-34)."""
+    if request["kind"] == "asked":
+        return deletes(request) and now - datetime.fromisoformat(request["created_at"]) < timedelta(
+            seconds=DELETE_CHECK_SECONDS
+        )
     if request["kind"] != "denied":
         return False
     age = now - datetime.fromisoformat(request["created_at"])
     return age < timedelta(seconds=HOLD_SECONDS) or (
         request["explanation"] is None and age < timedelta(seconds=HOLD_MAX_SECONDS)
     )
+
+
+def deletes(request: dict[str, Any]) -> bool:
+    """A dialog for a Bash command with rm or rmdir in it, which Claude Code's delete check may have asked."""
+    if request["kind"] != "asked" or request["tool_name"] != "Bash":
+        return False
+    # The shell reads `r''m` as rm too.
+    return DELETE_WORD.search(re.sub(r"['\"\\]", "", str(request["tool_input"].get("command", "")))) is not None
+
+
+def delete_check_hid(request: dict[str, Any]) -> bool:
+    """A delete dialog that closed in its session while its card waited off the page (SPEC PERM-34)."""
+    return deletes(request) and request["state"] == "answered" and (
+        datetime.fromisoformat(request["resolved_at"]) - datetime.fromisoformat(request["created_at"])
+        < timedelta(seconds=DELETE_CHECK_SECONDS)
+    )
+
+
+def closed_by_delete_check(request: dict[str, Any]) -> bool:
+    """A delete dialog that closed in its session as Claude Code's countdown ends, which the user did not answer
+    (SPEC PERM-34). The request alone cannot tell; the timing is the sign."""
+    if not (deletes(request) and request["state"] == "answered"):
+        return False
+    open_for = datetime.fromisoformat(request["resolved_at"]) - datetime.fromisoformat(request["created_at"])
+    earliest, latest = DELETE_CHECK_CLOSES_SECONDS
+    return timedelta(seconds=earliest) <= open_for < timedelta(seconds=latest)
 
 
 def moved_past(request: dict[str, Any]) -> bool:

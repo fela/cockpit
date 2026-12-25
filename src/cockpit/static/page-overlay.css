@@ -34,6 +34,15 @@
 .page-overlay-close:hover { background: var(--hover); }
 .page-overlay-close:focus-visible { outline: 2px solid var(--field-focus); outline-offset: 2px; }
 html.page-overlay-open { overflow: hidden; }
+/* Offline, the offline band sits above the page, which takes the rest of the window with all that lies over it: the
+   loading sheet, the loading line, the X and a page loading to take its place (app.js renderOfflineBands). */
+.page-overlay[open]:has(> .page-overlay-offline:not(:empty)) {
+  display: grid;
+  grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+}
+.page-overlay[open]:has(> .page-overlay-offline:not(:empty)) > :not(.page-overlay-offline) { grid-area: 2 / 1; }
+.page-overlay-offline > .offline-band { padding: 10px 24px; }
+@media (max-width: 640px) { .page-overlay-offline > .offline-band { padding: 10px 16px; } }
 
 /* Beside the step: the page takes the window's right part, edge to edge and not modal, with a shadow on
    its left edge so it reads as lying over Cockpit's page; the step's card is the column at its left. */

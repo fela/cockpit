@@ -1354,11 +1354,11 @@ def test_a_stopped_session_whose_conversation_remains_is_resumed(
 
 def test_an_answer_with_a_claude_model_picked_takes_over_a_gone_session(world: World) -> None:
     _, step = gone_session_step(world)
-    sent = send(world, {"step_id": step["id"], "model": "claude-sonnet-5-5"}, "Go with B")
+    sent = send(world, {"step_id": step["id"], "model": "claude-sonnet-5-6"}, "Go with B")
     assert sent["provider"] == "claude"
     assert sent["state"] == "sent" and sent["via"] == "new" and sent["session_id"] == SESSION_B
     [(args, _)] = world.runner.calls
-    assert args[:4] == ["claude", "--bg", "--model", "claude-sonnet-5-5"]
+    assert args[:4] == ["claude", "--bg", "--model", "claude-sonnet-5-6"]
     assert f"Claude session {SESSION_A}, is gone from this machine" in args[-1]
 
 
@@ -1452,7 +1452,7 @@ def test_new_session_is_started_and_linked(world: World) -> None:
     assert sent["state"] == "sent" and sent["via"] == "new"
     assert sent["session_id"] == SESSION_B
     args, cwd = world.runner.calls[0]
-    assert args[:8] == ["claude", "--bg", "--model", "claude-opus-5-5", "--effort", "high", "--name", "Fix the thing"]
+    assert args[:8] == ["claude", "--bg", "--model", "claude-opus-5-6", "--effort", "high", "--name", "Fix the thing"]
     assert cwd == world.checkout
     state = world.client.get("/api/state").json()
     linked = next(entry for entry in state["items"] if entry["id"] == item["id"])
@@ -1467,25 +1467,25 @@ def test_a_session_started_on_the_default_keeps_that_model_as_intended_after_the
     monkeypatch.setattr(config, "MAIN_MODEL", "claude-next-6")
     conn = db.connect(world.db_path)
     try:
-        assert store.started_models(conn, [SESSION_B])[SESSION_B] == "claude-opus-5-5"
+        assert store.started_models(conn, [SESSION_B])[SESSION_B] == "claude-opus-5-6"
         assert store.chosen_effort(conn, SESSION_B) == "low"
     finally:
         conn.close()
 
 
 def test_a_new_session_starts_on_the_model_and_effort_the_user_picked(world: World) -> None:
-    sent = send(world, {"new_cwd": str(world.checkout), "model": "claude-sonnet-5-5", "effort": "low"})
+    sent = send(world, {"new_cwd": str(world.checkout), "model": "claude-sonnet-5-6", "effort": "low"})
     assert sent["state"] == "sent"
     args, _ = world.runner.calls[0]
-    assert args[:6] == ["claude", "--bg", "--model", "claude-sonnet-5-5", "--effort", "low"]
-    assert sent["detail"].endswith("claude-sonnet-5-5 at low effort")
+    assert args[:6] == ["claude", "--bg", "--model", "claude-sonnet-5-6", "--effort", "low"]
+    assert sent["detail"].endswith("claude-sonnet-5-6 at low effort")
 
 
 def test_session_picks_are_checked(world: World) -> None:
     for target, problem in (
         ({"new_cwd": str(world.checkout), "model": "gpt-6.2-sol"}, "claude offers no model gpt-6.2-sol"),
-        ({"new_cwd": str(world.checkout), "effort": "huge"}, "claude model claude-opus-5-5 offers no effort huge"),
-        ({"new_cwd": str(world.checkout), "model": "claude-opus-5-5", "effort": "ultra"}, "offers no effort ultra"),
+        ({"new_cwd": str(world.checkout), "effort": "huge"}, "claude model claude-opus-5-6 offers no effort huge"),
+        ({"new_cwd": str(world.checkout), "model": "claude-opus-5-6", "effort": "ultra"}, "offers no effort ultra"),
         ({"new_cwd": str(world.checkout), "account": "nobody"}, "no Claude account nobody"),
         ({"new_cwd": str(world.checkout), "provider": "codex"}, "provider codex is not enabled"),
         ({"session_id": SESSION_A, "model": "gpt-6.2-sol"}, "claude offers no model gpt-6.2-sol"),
@@ -1555,7 +1555,7 @@ def test_picks_made_on_add_for_an_agent_since_turned_off_start_at_the_defaults(w
     item_id = kept_from_add(world, {"provider": "codex", "model": "gpt-6.1-terra", "effort": "xhigh", "account": None})
     assert send_as_agent(world, {"item_id": item_id, "new_cwd": str(world.checkout)})["state"] == "sent"
     assert [args[:6] for args, _ in world.runner.calls] == [
-        ["claude", "--bg", "--model", "claude-opus-5-5", "--effort", "high"]]
+        ["claude", "--bg", "--model", "claude-opus-5-6", "--effort", "high"]]
 
 
 def test_an_account_since_signed_out_starts_on_the_picked_one_and_keeps_the_other_picks_made_on_add(world: World) -> None:
@@ -1564,14 +1564,14 @@ def test_an_account_since_signed_out_starts_on_the_picked_one_and_keeps_the_othe
     assert send_as_agent(world, {"item_id": item_id, "new_cwd": str(world.checkout)})["state"] == "sent"
     assert world.runner.accounts == ["personal"]
     assert [args[:6] for args, _ in world.runner.calls] == [
-        ["claude", "--bg", "--model", "claude-opus-5-5", "--effort", "low"]]
+        ["claude", "--bg", "--model", "claude-opus-5-6", "--effort", "low"]]
 
 
 def test_a_model_since_taken_out_starts_at_the_default_and_keeps_the_other_picks_made_on_add(world: World) -> None:
     item_id = kept_from_add(world, {"provider": None, "model": "claude-gone-4", "effort": "low", "account": None})
     assert send_as_agent(world, {"item_id": item_id, "new_cwd": str(world.checkout)})["state"] == "sent"
     assert [args[:6] for args, _ in world.runner.calls] == [
-        ["claude", "--bg", "--model", "claude-opus-5-5", "--effort", "low"]]
+        ["claude", "--bg", "--model", "claude-opus-5-6", "--effort", "low"]]
 
 
 def test_a_session_the_user_started_at_extra_high_stays_there(world: World, tmp_path: Path, monkeypatch) -> None:
@@ -1651,6 +1651,64 @@ def test_a_hand_off_carries_images_on_the_steps_item(world: World) -> None:
     # Take back hands the images back with the words, for the box to send them again.
     taken = world.client.post(f"/api/steps/{step['id']}/return", json={}, headers=world.user()).json()
     assert (taken["unsent"], taken["unsent_images"]) == ("Like this", [image])
+
+
+def test_an_offered_answer_tells_the_session_it_was_a_pick_and_how_long_the_card_took(world: World) -> None:
+    # SPEC MSG-21: the session learns that the words were an offered answer, which one, and how long the card was open.
+    put_item(world, sessions=[SESSION_A])
+    step = put_step(world, answers=["Approve it", "Hold it", "Ask the author"])["step"]
+    run_sql(world, "INSERT INTO time_spans (step_id, started_at, ended_at, ended_by) VALUES (?, ?, ?, 'switch')",
+            (step["id"], "2026-12-20T10:00:00Z", "2026-12-20T10:00:14Z"))
+    handed = world.client.post(f"/api/steps/{step['id']}/hand-off", json={"text": "Hold it"}, headers=world.user())
+    assert handed.status_code == 200, handed.text
+    picked = message(world, handed.json()["id"])
+    assert picked["answer_pick"] == {"number": 2, "offered": ["Approve it", "Hold it", "Ask the author"], "seconds": 14}
+    conn = db.connect(world.db_path)
+    try:
+        text = delivery.compose(conn, store.get_message(conn, picked["id"]))
+    finally:
+        conn.close()
+    assert text.startswith("Message from Sam via Cockpit:\n\nHold it\n")
+    assert (
+        'Sam\'s reply "Hold it" is, word for word, answer 2 of the 3 the step offered (1 "Approve it"; 2 "Hold it";'
+        ' 3 "Ask the author"), so most likely a pressed answer button, sent after 14 seconds on the card by the'
+        " step's timer. Weigh that reply as a quick pick among your options, weaker than words Sam came up with; any"
+        " other words in this message are Sam's own."
+    ) in text
+
+
+def test_words_added_to_a_picked_answer_keep_their_own_weight(world: World) -> None:
+    # The line names the picked answer alone, so a condition added before delivery is not taken for part of the pick.
+    put_item(world, sessions=[SESSION_A])
+    step = put_step(world, answers=["Approve it", "Hold it"])["step"]
+    handed = world.client.post(f"/api/steps/{step['id']}/hand-off", json={"text": "Approve it"}, headers=world.user())
+    assert handed.status_code == 200, handed.text
+    added = world.client.post(f"/api/messages/{handed.json()['id']}/follow-up",
+                              json={"text": "Only after the tests pass."}, headers=world.user())
+    assert added.status_code == 200, added.text
+    assert added.json()["joined"]
+    conn = db.connect(world.db_path)
+    try:
+        text = delivery.compose(conn, store.get_message(conn, handed.json()["id"]))
+    finally:
+        conn.close()
+    assert text.startswith("Message from Sam via Cockpit:\n\nApprove it\n\nOnly after the tests pass.\n")
+    assert 'Sam\'s reply "Approve it" is, word for word, answer 1 of the 2' in text
+    assert "any other words in this message are Sam's own." in text
+
+
+def test_words_of_the_users_own_carry_no_pick(world: World) -> None:
+    put_item(world, sessions=[SESSION_A])
+    step = put_step(world, answers=["Approve it", "Hold it"])["step"]
+    handed = world.client.post(f"/api/steps/{step['id']}/hand-off", json={"text": "Hold it until Monday"},
+                               headers=world.user())
+    assert handed.status_code == 200, handed.text
+    assert message(world, handed.json()["id"])["answer_pick"] is None
+    conn = db.connect(world.db_path)
+    try:
+        assert "word for word, answer" not in delivery.compose(conn, store.get_message(conn, handed.json()["id"]))
+    finally:
+        conn.close()
 
 
 def test_more_words_for_a_to_do_carry_their_images_to_its_session(world: World) -> None:
@@ -2126,7 +2184,7 @@ def test_new_session_whose_uuid_is_not_found_is_sent_but_unlinked(world: World, 
     assert sent["state"] == "sent" and sent["session_id"] is None
     assert sent["detail"] == (
         f"started background session abcd1234 in {world.checkout} on the personal account (the only account in use),"
-        " claude-opus-5-5 at high effort. Its UUID was not found within 0 s (it is not in the personal account's `claude agents`), so the session"
+        " claude-opus-5-6 at high effort. Its UUID was not found within 0 s (it is not in the personal account's `claude agents`), so the session"
         " is not linked to the item."
     )
 
@@ -2163,7 +2221,7 @@ def test_new_session_found_on_a_later_lookup_is_linked(world: World, monkeypatch
     assert sent["state"] == "sent" and sent["session_id"] == SESSION_B
     assert sent["detail"] == (
         f"started background session abcd1234 in {world.checkout} on the personal account (the only account in use),"
-        " claude-opus-5-5 at high effort"
+        " claude-opus-5-6 at high effort"
     )
     assert world.client.get("/api/state").json()["warnings"] == []
 
@@ -2268,7 +2326,7 @@ def test_a_fork_counts_as_started_on_its_first_sessions_model_and_effort(world: 
     # fork started on.
     project = transcripts / "-p"
     project.mkdir(parents=True)
-    entry = {"type": "assistant", "message": {"id": "m1", "model": "claude-sonnet-5-5", "content": []}}
+    entry = {"type": "assistant", "message": {"id": "m1", "model": "claude-sonnet-5-6", "content": []}}
     (project / f"{SESSION_A}.jsonl").write_text(json.dumps(entry) + "\n")
     agent = TestClient(world.client.app, base_url=ORIGIN)
     item = agent.put("/api/items", json={"key": "note:a", "title": "Fix the thing", "sessions": [SESSION_A]},
@@ -2280,10 +2338,10 @@ def test_a_fork_counts_as_started_on_its_first_sessions_model_and_effort(world: 
                                  headers=world.user())
     assert response.status_code == 200, response.text
     assert message(world, response.json()["message"]["id"])["session_id"] == FORKED
-    assert "claude-sonnet-5-5" in world.runner.calls[-1][0]
+    assert "claude-sonnet-5-6" in world.runner.calls[-1][0]
     conn = db.connect(world.db_path)
     try:
-        assert store.started_models(conn, [FORKED])[FORKED] == "claude-sonnet-5-5"
+        assert store.started_models(conn, [FORKED])[FORKED] == "claude-sonnet-5-6"
         assert store.chosen_effort(conn, FORKED) == "xhigh"
     finally:
         conn.close()

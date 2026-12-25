@@ -577,6 +577,8 @@ class StepPut(Body):
     # An early result or question while the session works on (SPEC NEXT-42): it takes a place only when no other
     # step waits for one.
     early: bool | None = None
+    # The user needs a microphone for it, so a No mic hold puts it to sleep (SPEC VIEW-38).
+    needs_mic: bool | None = None
     # The time after which the step is of no use, such as when its sign-in link stops working (SPEC NEXT-60); null
     # clears it.
     expires_at: str | None = None
@@ -811,6 +813,17 @@ class WrongModelDismissal(Body):
 class WrongModelInvestigation(Body):
     session_id: str
     model: str
+
+
+class NoMic(Body):
+    nullable = frozenset({"until"})
+
+    until: str | None  # null ends the hold
+    # The unmarked step the user pressed No mic on, and the mark it gets: true on the press, false on its Undo.
+    step_id: int | None = None
+    needs_mic: bool = True
+
+    _until = field_validator("until")(_utc_time)
 
 
 class WarningSnooze(Body):
@@ -2153,6 +2166,7 @@ def create_app(
         unknown = sorted(set(part.page_tags) - set(PART_PAGES))
         if unknown:
             raise ValueError(f"a part has tags for pages that take none: {', '.join(unknown)}")
+    page_fields = app.state.page_fields = [part.page_fields for part in built if part.page_fields is not None]
     index_tags = [part.page_tags["index.html"] for part in built if "index.html" in part.page_tags]
 
     def cockpit_page(request: Request) -> HTMLResponse:
@@ -2364,13 +2378,14 @@ def create_app(
     ) -> list[str]:
         """Of the sessions `waiting` at a dialog, those Blocked and waiting lists: a session at a dialog that came to
         Cockpit shows once, as that request with its answers; once the user answered it, not at all while the answer
-        reaches the dialog."""
+        reaches the dialog. `permission_requests` holds the cards held off the page too: a session whose dialog
+        waits out Claude Code's delete check shows no Restart card meanwhile (SPEC PERM-34)."""
         asking = {request["session_id"] for request in permission_requests if request["kind"] == "asked"}
         asking |= permissions.just_answered(conn, now, dialogs)
         return [session_id for session_id in waiting if session_id not in asking]
 
     def opened_items(request: Request) -> set[int]:
-        """?opened=12,40: the items a part keeps off the main page that the page opened by their id."""
+        """?opened=12,40: the items the page opened by their id, which `page_state` lists though All work does not."""
         opened = request.query_params.get("opened", "")
         if not re.fullmatch(r"(\d+(,\d+)*)?", opened):
             raise store.Invalid(f"opened is a comma-separated list of item ids, not {opened!r}")
@@ -2391,16 +2406,16 @@ def create_app(
         waiting = [session.session_id for session in store.at_dialogs(sessions)]
         return {
             "steps": store.listed_steps(conn, now, opened),
-            # All work, including items a part keeps off the main page only when opened by their id.
+            # All work, and the items the page opened by their id (`page_state`).
             "items": [
                 row["id"] for row in db.rows(conn.execute(
                     "SELECT id, archived, stage, updated_at, done_at, pinned_at FROM items WHERE archived = 0"
                 ).fetchall())
-                if store.on_all_work(row, now) and (row["id"] not in hidden or row["id"] in opened)
+                if row["id"] in opened or (store.on_all_work(row, now) and row["id"] not in hidden)
             ],
             **{key: [card["id"] for card in cards] for key, cards in blocked.items()},
             "codex_requests": [request["id"] for request in deliverer.codex.requests()] if deliverer.codex is not None else [],
-            "waiting_sessions": dialog_waiters(conn, now, dialogs, waiting, blocked["permission_requests"]),
+            "waiting_sessions": dialog_waiters(conn, now, dialogs, waiting, blocked["permission_requests"] + blocked["held_requests"]),
         }
 
     @app.get("/api/timer")
@@ -2454,6 +2469,7 @@ def create_app(
         # The page worker builds the items and steps while this thread reads the figures that need none of them.
         pending = page_read(
             settings.db_path, request.state.me, sessions, warnings, settings.checkouts_dir, opened_items(request),
+            page_fields if request.state.me == "user" else [],
         )
         extra: dict[str, Any] = blocked_lists(conn, now, dialogs)
         extra["account_problems"] = [
@@ -2544,6 +2560,7 @@ def create_app(
         checkpoint("model-warnings")
         extra["snoozed_warnings"] = store.snoozed_warnings(conn, now)
         extra["snooze_reads"] = store.snooze_reads(conn, now)
+        extra["no_mic"] = store.no_mic(conn, now)
         extra["handed_warnings"] = store.handed_warnings(conn)
         extra["top_cards"] = top_cards.showing(conn, now)
         waiting = claude_sign_in.waiting()
@@ -2579,7 +2596,7 @@ def create_app(
         result["counts"]["blocked"] = len(result["permission_requests"]) + bool(result["checker_refusals"])
         shown = set(dialog_waiters(
             conn, now, dialogs, [session["session_id"] for session in result["waiting_sessions"]],
-            result["permission_requests"],
+            result["permission_requests"] + result["held_requests"],
         ))
         result["waiting_sessions"] = [session for session in result["waiting_sessions"] if session["session_id"] in shown]
         result["counts"]["sessions_waiting"] = len(result["waiting_sessions"])
@@ -2638,15 +2655,21 @@ def create_app(
         checkpoint("session-settings")
         # Each part's own time, by its module, so a slow build names the part behind a slow "parts" phase.
         part_timings = []
+
+        def add_fields(fields: dict[str, Any]) -> None:
+            taken = sorted(fields.keys() & result.keys())
+            if taken:
+                raise ValueError(f"a part's state fields are already in the state: {', '.join(taken)}")
+            result.update(fields)
+
+        for fields in view.part_fields:
+            add_fields(fields)
         for part in built:
             started = time.perf_counter()
             fields = part.state(now, request.state.me == "user")
             taken_ms = round((time.perf_counter() - started) * 1000)
             part_timings.append((part.state.__module__.removeprefix("cockpit."), taken_ms))
-            taken = sorted(fields.keys() & result.keys())
-            if taken:
-                raise ValueError(f"a part's state fields are already in the state: {', '.join(taken)}")
-            result |= fields
+            add_fields(fields)
         if request.state.me != "user":
             # Command lines can hold a private argument or a credential, and an agent's read lands in its transcript;
             # only the user's page shows them, in Waiting's hover.
@@ -3960,6 +3983,13 @@ def create_app(
         background.add_task(deliverer.send, message["id"])
         return {"item": item, "handed_warnings": store.handed_warnings(conn)}
 
+    # The user has no microphone for a while (SPEC VIEW-38): the steps that need one sleep until then.
+    @app.post("/api/no-mic", dependencies=[Depends(user_only)])
+    def set_no_mic(body: NoMic, conn: Conn) -> dict[str, Any]:
+        now = datetime.now(UTC)
+        store.set_no_mic(conn, body.until, body.step_id, body.needs_mic, now)
+        return {"no_mic": store.no_mic(conn, now)}
+
     # The user's snooze on a warning in Inbox (SPEC UI-72): it stays away until its time, on every page.
     @app.post("/api/warnings/snooze", dependencies=[Depends(user_only)])
     def snooze_warning(body: WarningSnooze, background: BackgroundTasks, conn: Conn) -> dict[str, Any]:
@@ -4165,11 +4195,12 @@ def create_app(
         listing = session_cache.snapshot(wait=False)
         dialogs = store.open_dialogs(listing.sessions)
         warnings = listing.warnings + schedules.warnings(conn)
-        requests = blocked_lists(conn, now, dialogs)["permission_requests"]
+        blocked = blocked_lists(conn, now, dialogs)
+        requests = blocked["permission_requests"]
         board = store.sweep_board(conn, now)
         page = store.sweep_state(conn, listing.sessions, now)
         shown = set(dialog_waiters(
-            conn, now, dialogs, [session["session_id"] for session in page["waiting_sessions"]], requests,
+            conn, now, dialogs, [session["session_id"] for session in page["waiting_sessions"]], requests + blocked["held_requests"],
         ))
         page = page | {
             "waiting_sessions": [session for session in page["waiting_sessions"] if session["session_id"] in shown],

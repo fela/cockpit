@@ -143,9 +143,10 @@ def test_the_call_is_read_as_bash_reads_it(tmp_path: Path) -> None:
         (f"gh pr comment 10 --body \"$(printf Unsigned)\"; cat <<'EOF'\n{SIGNED}\nEOF", "a `$` or a backtick"),
         ("gh pr comment 10 --body \"Unsigned$(printf '\\n')**[Claude Code]**\"", "a `$` or a backtick"),
         (f"gh pr comment 10 --body-file - <<EOF\n$(printf 'x\\n'){SIGNED}\nEOF", "cannot split"),
+        # A quoted heredoc posts its `$(...)` as written, before the mark.
+        (f"gh pr comment 10 --body-file - <<'EOF'\n$(printf 'x\\n'){SIGNED}\nEOF", "first line"),
     ):
         assert reason in refusal(bash(command)), command
-    assert refusal(bash(f"gh pr comment 10 --body-file - <<'EOF'\n$(printf 'x\\n'){SIGNED}\nEOF")) is None
     for command in (
         f"gh pr comment 10 --body-file - <<'A' <<'B'\n{SIGNED}\nA\nUnsigned\nB",
         f"gh pr comment 10 --body-file - <<'EOF' < /dev/null\n{SIGNED}\nEOF",
@@ -535,6 +536,160 @@ def test_a_comment_whose_text_names_delete_last_is_still_checked() -> None:
 
 def test_review_without_text_is_refused() -> None:
     assert "no text" in refusal(bash("gh pr review 10 --approve"))
+
+
+@pytest.mark.parametrize("command", [
+    "gh pr create --title 'Fix the hook' --body {text}",
+    "gh pr create -t 'Fix the hook' -b {text} --base main",
+    "gh pr create --fill --body {text}",
+    "gh pr create -tFix -B main -b {text}",
+    "gh pr create -dtFix -b {text}",
+    "gh pr edit 10 --body {text}",
+    "gh pr edit 10 --title 'Fix the hook' -b {text}",
+    "gh issue create --title 'The hook misses descriptions' --body {text}",
+    "gh issue create -t Bug -l bug -b {text}",
+    "gh issue edit 40 --body={text}",
+    "gh api repos/example-org/app/pulls -f title='Fix the hook' -f head=fix -f base=main -f body={text}",
+    "gh api repos/example-org/app/issues -f title=Bug -f body={text}",
+    "gh api -X PATCH repos/example-org/app/pulls/10 -f body={text}",
+    "gh api -X PATCH repos/example-org/app/issues/40 -f title=Bug -f body={text}",
+    "gh api -X PATCH \"repos/example-org/app/pulls/$pr\" -f body={text}",
+    "gh pr new --title Fix --body {text}",
+    "gh issue new -t Bug -b {text}",
+    "gh pr edit \"$(gh pr view --json number -q .number)\" --body {text}",
+    "gh pr edit $(gh pr view --json number -q .number) --body {text}",
+    "gh pr edit `gh pr view --json number -q .number` --body {text}",
+    "gh pr edit 23 --title=$(git rev-parse --short HEAD) --body {text}",
+    "gh pr create --title -bug --body {text}",
+    "gh api -X PATCH repos/example-org/app/pulls/$(gh pr view --json number -q .number) -f body={text}",
+])
+def test_a_pull_request_or_issue_description_needs_the_attribution_first(command: str) -> None:
+    assert refusal(bash(command.format(text=shlex.quote(SIGNED)))) is None
+    assert "first line" in refusal(bash(command.format(text=shlex.quote(UNSIGNED))))
+
+
+@pytest.mark.parametrize("command", [
+    "gh pr edit 10 $(cat options.txt)",
+    "gh pr edit 10 --add-label bug `cat options.txt`",
+    "gh issue edit --title Fix 40 $(cat options.txt)",
+    "gh pr edit 10 --remove-milestone $(cat options.txt)",
+    f"gh pr edit 10 --body {shlex.quote(SIGNED)} $(cat options.txt)",
+    f"gh pr comment 10 --body {shlex.quote(SIGNED)} $(cat options.txt)",
+])
+def test_an_edit_that_takes_words_from_a_command_is_refused(command: str) -> None:
+    assert "takes words from a command" in refusal(bash(command))
+
+
+@pytest.mark.parametrize("address", [
+    "pulls/$(cat /tmp/number)",
+    "issues/`cat /tmp/number`",
+    "issues/comments/$(cat /tmp/comment)",
+    "pulls/10/reviews/$(cat $(ls /tmp/review))",
+    "issues/$(jq '.number?' /tmp/issue.json)/comments",
+    "issues/$(jq -r '.[] | select(.active) | .number' /tmp/issues.json)",
+])
+def test_a_quoted_gh_api_address_with_a_path_in_its_command_needs_the_attribution_first(address: str) -> None:
+    command = f'gh api -X PATCH "repos/example-org/app/{address}" -f body='
+    assert refusal(bash(command + shlex.quote(SIGNED))) is None
+    assert "first line" in refusal(bash(command + shlex.quote(UNSIGNED)))
+
+
+def test_a_description_from_a_file_or_heredoc_needs_the_attribution_first(tmp_path: Path) -> None:
+    signed, unsigned = tmp_path / "signed.md", tmp_path / "unsigned.md"
+    signed.write_text(SIGNED)
+    unsigned.write_text(UNSIGNED)
+    assert refusal(bash(f"gh pr create --title Fix --body-file {signed}")) is None
+    assert "first line" in refusal(bash(f"gh pr create --title Fix -F {unsigned}"))
+    assert "first line" in refusal(bash(f"gh pr edit 10 -F{unsigned}"))
+    assert refusal(bash(f"gh pr create --title Fix --body-file - <<'EOF'\n{SIGNED}\nEOF")) is None
+    assert "first line" in refusal(bash(f"gh issue create --title Bug -F - <<'EOF'\n{UNSIGNED}\nEOF"))
+    assert "cannot split" in refusal(bash("gh pr create --title Fix --body 'unended"))
+
+
+@pytest.mark.parametrize("command", [
+    "gh pr create --fill",
+    "gh pr create -f",
+    "gh pr create --fill-first --draft",
+    "gh pr create --title Fix --template .github/pull_request_template.md",
+    "gh pr create --title Fix",
+    "gh issue create --title Bug --label bug",
+    "gh api repos/example-org/app/issues -f title=Bug",
+    "gh pr new --fill",
+])
+def test_a_new_pull_request_or_issue_without_text_the_hook_reads_is_refused(command: str) -> None:
+    assert "no text" in refusal(bash(command))
+
+
+@pytest.mark.parametrize("command", [
+    "gh pr edit 10 --title 'Fix the hook' --add-label bug",
+    "gh pr edit 10 -tFix -B main",
+    "gh pr edit 10 -t -bad-title",
+    "gh issue edit 40 --add-assignee @me -m v2",
+    "gh pr create --help",
+    "gh api -X PATCH repos/example-org/app/issues/40 -f state=closed",
+    "gh api repos/example-org/app/pulls/10",
+    "gh api repos/example-org/app/pulls -X GET -f state=open",
+    "gh api -X PATCH \"repos/example-org/app/pulls/$pr\" -f state=closed",
+    "gh api graphql -f query='query { repository(owner: \"o\", name: \"r\") { pullRequest(number: 1) { title } } }'",
+    "gh pr edit $(gh pr view --json number -q .number) --title Fix",
+    "gh pr edit `gh pr view --json number -q .number` --add-label bug",
+    "gh pr edit 10 --title 'Costs 5 $'",
+    "gh pr edit 10 --title $(git rev-parse --short HEAD)",
+    "gh pr edit --add-label bug $(gh pr view --json number -q .number)",
+    "gh issue edit 40 --parent $(cat parent.txt)",
+    "gh issue edit --add-label bug -- 23 $(cat number.txt)",
+    "gh api -X PATCH \"repos/example-org/app/issues/$(cat /tmp/number)\" -f state=closed",
+    "gh pr edit 10 --title -bug",
+    "gh pr edit 10 --title \"-bug\" --add-label=-x",
+    "gh api repos/example-org/app/issues/$(gh pr view --json number -q .number)/comments",
+    "gh api -X PATCH repos/example-org/app/issues/$(gh pr view --json number -q .number) -f state=closed",
+    "gh api graphql -f query='mutation { updatePullRequest(input: {pullRequestId: \"X\", title: \"Fix\"}) { clientMutationId } }'",
+    "gh api graphql -F id=X -f query='mutation($id: ID!) { updateIssue(input: {id: $id, state: CLOSED}) { clientMutationId } }'",
+    "gh api -X PATCH repos/example-org/app/pulls/10 --input - <<'EOF'\n{\"state\": \"closed\"}\nEOF",
+])
+def test_an_edit_that_leaves_the_description_and_reads_pass(command: str) -> None:
+    assert refusal(bash(command)) is None
+
+
+@pytest.mark.parametrize("mutation", ["createPullRequest", "updatePullRequest", "createIssue", "updateIssue"])
+def test_a_graphql_mutation_that_writes_a_description_from_an_input_object_is_refused(mutation: str) -> None:
+    query = f"mutation($input: {mutation[0].upper()}{mutation[1:]}Input!) {{ {mutation}(input: $input) {{ clientMutationId }} }}"
+    request = json.dumps({"query": query, "variables": {"input": {"body": "unsigned"}}})
+    assert refusal(bash(f"gh api graphql --input - <<'EOF'\n{request}\nEOF")) is not None
+
+
+@pytest.mark.parametrize("command", [
+    "gh api -X PATCH repos/example-org/app/pulls/10 --input - <<'EOF'\n{request}\nEOF",
+    "gh api repos/example-org/app/issues/40 --method PATCH --input - <<'EOF'\n{request}\nEOF",
+])
+def test_a_gh_api_edit_of_a_description_from_input_needs_the_attribution_first(command: str) -> None:
+    assert refusal(bash(command.format(request=json.dumps({"state": "open", "body": SIGNED})))) is None
+    assert "first line" in refusal(bash(command.format(request=json.dumps({"state": "open", "body": UNSIGNED}))))
+    assert "no text" in refusal(bash(command.format(request="{")))
+
+
+@pytest.mark.parametrize("text", [
+    "Unsigned [Claude Code]",
+    "Unsigned **[Claude Code]** _written and posted by Claude Code_",
+    "- [Claude Code] note",
+])
+def test_the_mark_must_start_the_first_line(text: str) -> None:
+    assert "first line" in refusal(bash(f"gh pr comment 10 --body {shlex.quote(text)}"))
+
+
+@pytest.mark.parametrize("text", [SIGNED, "[Claude Code] by Claude", f"> {SIGNED}", f"## {SIGNED}", f"__[Claude Code]__ by Claude"])
+def test_markdown_around_the_mark_passes(text: str) -> None:
+    assert refusal(bash(f"gh pr comment 10 --body {shlex.quote(text)}")) is None
+
+
+@pytest.mark.parametrize("address", [
+    "repos/example-org/app/issues/$(gh pr view --json number -q .number)/comments",
+    "repos/example-org/app/issues/`gh pr view --json number -q .number`/comments",
+    "repos/example-org/app/pulls/$(gh pr view --json number -q .number)/reviews",
+])
+def test_a_gh_api_post_whose_address_runs_a_command_needs_the_attribution_first(address: str) -> None:
+    assert refusal(bash(f"gh api {address} -f body={shlex.quote(SIGNED)}")) is None
+    assert "first line" in refusal(bash(f"gh api {address} -f body={shlex.quote(UNSIGNED)}"))
 
 
 REPLY = "gh api repos/example-org/app/pulls/10/comments/20/replies"

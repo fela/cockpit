@@ -205,6 +205,8 @@ def test_linux_worker_uses_separate_service_and_inherits_provider_config(world, 
     args, replacement = calls
     assert args[:2] == ["systemd-run", "--user"]
     assert "--scope" not in args
+    # One process killed for memory leaves the worker and its other sessions running.
+    assert "--property=OOMPolicy=continue" in args
     assert "--setenv=CODEX_HOME" in args and "--setenv=PATH" in args
     assert "/private/provider-codex-home" not in args
     assert args[-3:] == [str(world.db_path), "codex", str(SRC / "cockpit")]

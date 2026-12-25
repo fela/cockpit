@@ -52,7 +52,7 @@ echo '{"type":"turn.completed","usage":{}}'
 """
 
 # What a Claude message sends besides its words and account: the agent, model and effort picked on the page.
-CLAUDE = {"provider": "claude", "model": "claude-opus-5-5", "effort": "high"}
+CLAUDE = {"provider": "claude", "model": "claude-opus-5-6", "effort": "high"}
 
 
 @pytest.fixture
@@ -116,7 +116,7 @@ def test_user_sends_a_message_on_the_account_they_pick_and_reads_the_reply(world
         {"kind": "says", "text": "Cockpit is running again."},
     ]
     args = Path(f"{fake_claude}.args").read_text()
-    assert f"--session-id {session_id}" in args and "--model claude-opus-5-5" in args
+    assert f"--session-id {session_id}" in args and "--model claude-opus-5-6" in args
     folder, flag = Path(f"{fake_claude}.env").read_text().split()
     assert folder == str(config.account("work").folder) and flag == "1"
 
@@ -244,7 +244,10 @@ def test_in_a_systemd_unit_close_and_a_damaged_state_file_end_every_process_of_t
         return False
 
     pid = started("escapes")
-    assert emergency._read_state()["turns"][0]["unit"].startswith(emergency._unit_prefix())
+    unit = emergency._read_state()["turns"][0]["unit"]
+    assert unit.startswith(emergency._unit_prefix())
+    # One command killed for memory leaves the turn running.
+    assert emergency._systemctl("show", "--property=OOMPolicy", "--value", f"{unit}.scope").stdout.strip() == "continue"
     assert close(world).status_code == 200
     assert ended(pid)
     pid = started("escapes")
@@ -504,7 +507,7 @@ def test_a_damaged_state_file_stays_while_its_turns_cannot_be_ended(
 
 def test_a_message_that_is_not_valid_text_is_refused(world: World, fake_claude: Path) -> None:
     refused = world.client.post(
-        "/api/emergency/send", content='{"session_id": null, "count": 0, "text": "\\ud800", "account": "work", "provider": "claude", "model": "claude-opus-5-5", "effort": "high"}',
+        "/api/emergency/send", content='{"session_id": null, "count": 0, "text": "\\ud800", "account": "work", "provider": "claude", "model": "claude-opus-5-6", "effort": "high"}',
         headers={**world.user(), "content-type": "application/json"},
     )
     assert refused.status_code in (400, 422)
@@ -561,12 +564,12 @@ def codex_on(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_each_message_runs_on_the_model_and_effort_the_user_picks(world: World, fake_claude: Path) -> None:
     sent = world.client.post("/api/emergency/send", headers=world.user(), json={**seen(world),
-        "text": "first", "account": "work", "provider": "claude", "model": "claude-sonnet-5-5", "effort": "low"})
+        "text": "first", "account": "work", "provider": "claude", "model": "claude-sonnet-5-6", "effort": "low"})
     assert sent.status_code == 200
     view = wait_until_answered(world)
     args = Path(f"{fake_claude}.args").read_text()
-    assert "--model claude-sonnet-5-5" in args and "--effort low" in args
-    assert (view["turns"][0]["model"], view["turns"][0]["effort"]) == ("claude-sonnet-5-5", "low")
+    assert "--model claude-sonnet-5-6" in args and "--effort low" in args
+    assert (view["turns"][0]["model"], view["turns"][0]["effort"]) == ("claude-sonnet-5-6", "low")
     assert view["provider"] == "claude" and list(view["options"]) == ["claude"]
     refused = world.client.post("/api/emergency/send", headers=world.user(), json={**seen(world),
         "text": "second", "account": "work", "provider": "claude", "model": "gpt-6.2-sol", "effort": "low"})
@@ -671,8 +674,8 @@ def test_a_page_loaded_before_agents_and_models_still_sends_on_claude(world: Wor
     sent = world.client.post("/api/emergency/send", json={**seen(world), "text": "hi", "account": "work"}, headers=world.user())
     assert sent.status_code == 200, sent.text
     [turn] = wait_until_answered(world)["turns"]
-    assert (turn["model"], turn["effort"], turn["account"]) == ("claude-opus-5-5", "high", "work")
-    half = world.client.post("/api/emergency/send", json={**seen(world), "text": "hi", "account": "work", "model": "claude-sonnet-5-5"},
+    assert (turn["model"], turn["effort"], turn["account"]) == ("claude-opus-5-6", "high", "work")
+    half = world.client.post("/api/emergency/send", json={**seen(world), "text": "hi", "account": "work", "model": "claude-sonnet-5-6"},
                              headers=world.user())
     assert half.status_code == 400 and "go together" in half.json()["detail"]
 

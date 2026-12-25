@@ -88,6 +88,57 @@ window.PageComments = (() => {
     return replyData(await sendAction(path, options, TRY_MS, null));
   }
 
+  // The Comment button under the words selected in a page's frame. `shows()`: whether it may show now.
+  // `onPress(anchor)`: takes the selected words, which then lose their selection.
+  function selectionButton({ frame, shows, onPress }) {
+    let selection = null;
+    const float = h("button", { class: "button small primary pc-float", type: "button", hidden: true, onmousedown: (event) => event.preventDefault(), onclick: press },
+      Icons.icon("chat"), "Comment");
+    document.body.append(float);
+
+    function place() {
+      const box = selection && shows() ? selection.box : null;
+      float.hidden = !box;
+      if (!box) return;
+      const rect = frame.getBoundingClientRect();
+      const top = rect.top + box.bottom + 6;
+      const visible = box.bottom > 0 && box.top < rect.height;
+      float.hidden = !visible;
+      float.style.top = `${Math.min(top, rect.bottom - 34)}px`;
+      float.style.left = `${Math.max(rect.left + 4, Math.min(rect.left + box.left, rect.right - 110))}px`;
+    }
+
+    function press() {
+      if (!selection) return;
+      const { anchor } = selection;
+      selection = null;
+      if (frame.contentWindow) frame.contentWindow.postMessage({ cockpitComments: { type: "unselect" } }, "*");
+      place();
+      onPress(anchor);
+    }
+
+    function onMessage(event) {
+      if (event.source !== frame.contentWindow || !event.data || !event.data.cockpitPage || event.data.cockpitPage.type !== "select") return;
+      const anchor = validAnchor(event.data.cockpitPage.anchor);
+      const box = validBox(event.data.cockpitPage.box);
+      selection = anchor && anchor.kind === "text" && box ? { anchor, box } : null;
+      place();
+    }
+
+    addEventListener("message", onMessage);
+    addEventListener("scroll", place, { passive: true, capture: true });
+    addEventListener("resize", place);
+    return {
+      place,
+      detach() {
+        removeEventListener("message", onMessage);
+        removeEventListener("scroll", place, { capture: true });
+        removeEventListener("resize", place);
+        float.remove();
+      },
+    };
+  }
+
   // The column for one frame. `frame`: the page's iframe, loaded with `?comments=1`. `page`: {id, revision, title}.
   // `stepId`: the open step whose answer the comments go with, or null. `column`: the element the column draws in.
   // `onChange(comments)`: after the comments load or change. `onStale(text)`: Cockpit refused a comment because the
@@ -105,7 +156,6 @@ window.PageComments = (() => {
     // What the frame last reported: `ids`, the comments it found on the page as it is now, in page order, out of
     // `looked`, the ones it looked for. A comment it has not looked for yet (just loaded or saved) counts as found.
     let found = { ids: [], looked: new Set() };
-    let selection = null;
     let draft = kept ? { anchor: kept.anchor, text: kept.text } : null;
     // Once the column goes, a reply still on its way changes nothing: the page keeps no marks.
     let detached = false;
@@ -116,9 +166,7 @@ window.PageComments = (() => {
     // The refused comment's text, until a new comment takes it up; another new version carries it on again.
     let waiting = carried || "";
     let saving = false;
-    const float = h("button", { class: "button small primary pc-float", type: "button", hidden: true, onmousedown: (event) => event.preventDefault(), onclick: startDraft },
-      Icons.icon("chat"), "Comment");
-    document.body.append(float);
+    const float = selectionButton({ frame, shows: () => !picking && !draft, onPress: startDraft });
 
     // The user's own comments here: unsent, and going with this step's answer (or, without a step, with no
     // step that still takes them).
@@ -136,31 +184,14 @@ window.PageComments = (() => {
       tell({ type: "marks", marks });
     }
 
-    function placeFloat() {
-      const box = selection && !picking && !draft ? selection.box : null;
-      float.hidden = !box;
-      if (!box) return;
-      const rect = frame.getBoundingClientRect();
-      const top = rect.top + box.bottom + 6;
-      const visible = box.bottom > 0 && box.top < rect.height;
-      float.hidden = !visible;
-      float.style.top = `${Math.min(top, rect.bottom - 34)}px`;
-      float.style.left = `${Math.max(rect.left + 4, Math.min(rect.left + box.left, rect.right - 110))}px`;
-    }
-
-    function startDraft() {
-      if (!selection) return;
+    function startDraft(anchor) {
       if (onPlace) {
-        onPlace(selection.anchor);
-        selection = null;
-        tell({ type: "unselect" });
+        onPlace(anchor);
         draw(false);
         return;
       }
-      draft = { anchor: selection.anchor, text: waiting };
+      draft = { anchor, text: waiting };
       waiting = "";
-      selection = null;
-      tell({ type: "unselect" });
       draw(true);
     }
 
@@ -283,7 +314,7 @@ window.PageComments = (() => {
       if (detached) return;
       const message = error || loadError;
       sendMarks();
-      placeFloat();
+      float.place();
       // A comment found on the page shows in page order; the user's own ones that are not found go in a list of
       // their own, and anyone else's that are not found leave the column (their words left the page).
       const byId = new Map(comments.map((comment) => [comment.id, comment]));
@@ -334,11 +365,6 @@ window.PageComments = (() => {
         if (JSON.stringify(next.ids) === JSON.stringify(found.ids) && JSON.stringify([...next.looked]) === JSON.stringify([...found.looked])) return;
         found = next;
         draw(false);
-      } else if (message.type === "select") {
-        const anchor = validAnchor(message.anchor);
-        const box = validBox(message.box);
-        selection = anchor && anchor.kind === "text" && box ? { anchor, box } : null;
-        placeFloat();
       } else if (message.type === "part") {
         // Only the pick the user started; the page's own scripts can post this message at any time.
         if (!picking) return;
@@ -385,10 +411,7 @@ window.PageComments = (() => {
       draw(false);
     }
 
-    const reposition = () => placeFloat();
     addEventListener("message", onMessage);
-    addEventListener("scroll", reposition, { passive: true, capture: true });
-    addEventListener("resize", reposition);
     // A comment brought back shows at once, before the comments load.
     draw(false);
     refresh();
@@ -418,12 +441,10 @@ window.PageComments = (() => {
         tell({ type: "pick", on: false });
         tell({ type: "marks", marks: [] });
         removeEventListener("message", onMessage);
-        removeEventListener("scroll", reposition, { capture: true });
-        removeEventListener("resize", reposition);
-        float.remove();
+        float.detach();
       },
     };
   }
 
-  return { attach, onWords, settled };
+  return { attach, onWords, selectionButton, settled };
 })();

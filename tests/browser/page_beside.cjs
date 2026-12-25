@@ -406,6 +406,10 @@ async function swapsAndRedraws({ page, at, makeStep, goTo, layerShown, check }) 
   }));
   const allClosed = (value) => value.layers === 0 && !value.beside && value.marked === 0 && !value.open;
 
+  // A page opened before waits hidden to open again at once; without its layer it loads anew, in a swap.
+  const forget = (id) => page.evaluate((each) => document.querySelectorAll(`dialog.page-overlay-preload:has(iframe[src*="id=${each}&"])`)
+    .forEach((layer) => layer.remove()), id);
+
   // A quote and a comment written in the card's reply box stay there through a swap to another page, also what was
   // typed while the other page loaded.
   await linkTo(ids.report).click();
@@ -452,6 +456,7 @@ async function swapsAndRedraws({ page, at, makeStep, goTo, layerShown, check }) 
   let release;
   const held = new Promise((resolve) => { release = resolve; });
   const hold = async (route) => { await held; await route.continue().catch(() => {}); };
+  await forget(ids.other);
   await page.route(`**/pages/${ids.other}/figure*`, hold);
   await linkTo(ids.other).click();
   await page.locator("iframe.page-overlay-next").waitFor({ state: "attached" });
@@ -470,6 +475,7 @@ async function swapsAndRedraws({ page, at, makeStep, goTo, layerShown, check }) 
   let release2;
   const held2 = new Promise((resolve) => { release2 = resolve; });
   const hold2 = async (route) => { await held2; await route.continue().catch(() => {}); };
+  await forget(ids.other);
   await page.route(`**/pages/${ids.other}/figure*`, hold2);
   await linkTo(ids.other).click();
   await page.locator("iframe.page-overlay-next").waitFor({ state: "attached" });

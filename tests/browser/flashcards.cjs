@@ -396,8 +396,9 @@ async function main() {
         return [one.querySelector(".menu-label").textContent, ...choices];
       })));
     // With a new card's answer showing, Drop sits beside Ask for a change, so the ⋯ leaves it out.
-    check("the ⋯ offers Snooze with a step's times, Snooze the card's deck, a tag and all cards",
+    check("the ⋯ offers Snooze with a step's times, No mic, Snooze the card's deck, a tag and all cards",
       JSON.stringify(groups) === JSON.stringify([[["Snooze", "12 hours", "2 hours", "3 days", "5 minutes", "Other time…", "Rest of today"],
+        ["No mic", "1 hour", "12 hours", "3 days", "3 hours"],
         ["Snooze US history cards", "1 week", "3 days", "Rest of today"],
         ["Snooze a tag for 3 days", "us", "us › founding", "us › founding › calendar"],
         ["Snooze all cards", "2 hours", "30 minutes", "Rest of today"]]]), JSON.stringify(groups));
@@ -1167,7 +1168,14 @@ async function main() {
     await keptCard.locator(".fc-answer textarea").fill(keptAnswer);
     await page.evaluate(() => document.activeElement?.blur());
     const refuseWith = (route) => route.fulfill({ status: 409, contentType: "application/json", body: '{"detail": "test refusal"}' });
-    await page.route("**/api/flashcards/drop", refuseWith);
+    // A route can start a moment after `page.route` answers, so the press waits until a request with no body is refused.
+    const refuseCalls = async (address) => {
+      await page.route(`**${address}`, refuseWith);
+      if (!await until(() => page.evaluate(async (url) => (await fetch(url, { method: "POST" })).status === 409, address), 10e3)) {
+        throw new Error(`${address} is not refused`);
+      }
+    };
+    await refuseCalls("/api/flashcards/drop");
     await page.keyboard.press("d");
     await page.locator("#toast", { hasText: "Couldn't drop the card" }).waitFor({ timeout: 10e3 });
     await keptRow.click();
@@ -1177,7 +1185,7 @@ async function main() {
     await page.unroute("**/api/flashcards/drop");
     await keptCard.getByRole("button", { name: /Show answer/ }).click();
     await keptCard.locator(".fc-back").waitFor({ timeout: 5e3 });
-    await page.route("**/api/flashcards/review", refuseWith);
+    await refuseCalls("/api/flashcards/review");
     await keptCard.locator(".fc-rate .good").click();
     await page.locator("#toast", { hasText: "Couldn't save the rating" }).waitFor({ timeout: 10e3 });
     await keptRow.click();

@@ -568,7 +568,10 @@ def send(
         # launcher that has not yet made its unit then ends with Cockpit, as systemd stops the service's whole
         # control group (KillMode=control-group).
         _write_state(state)
-        scope = ["systemd-run", "--user", "--scope", "--collect", "--quiet", f"--unit={unit}", "--"] if unit else []
+        # OOMPolicy=continue: one command killed for memory leaves the turn running.
+        scope = [
+            "systemd-run", "--user", "--scope", "--collect", "--quiet", "-p", "OOMPolicy=continue", f"--unit={unit}", "--",
+        ] if unit else []
         args = [*scope, *command]
         try:
             with prompt.open() as message, output.open("w") as out:

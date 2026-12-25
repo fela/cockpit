@@ -163,6 +163,26 @@ async function main() {
     check("Undo ends the tag's snooze", await until(async () => !(await listed()).tag_snoozes["language::spanish::grammar"], 5e3),
       JSON.stringify((await listed()).tag_snoozes));
 
+    // No mic rests the cards tagged needs::audio-in, a tag this page keeps to itself.
+    const mood = path.join(repo, "cards", "spanish", "es-mood.md");
+    const unmarked = fs.readFileSync(mood, "utf8");
+    fs.writeFileSync(mood, unmarked.replace("tags: [", "tags: [needs::audio-in, "));
+    const noMic = (until) => page.evaluate(async (time) => (await fetch("/api/no-mic", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ until: time }),
+    })).status, until);
+    const started = await noMic(new Date(Date.now() + 3600e3).toISOString().replace(/\.\d+Z$/, "Z"));
+    const other = await context.newPage();
+    await other.goto(origin + "/cards");
+    await other.locator('.deck[data-deck="spanish"] .deck-name').click();
+    const resting = other.locator('.deck[data-deck="spanish"] li[data-card="es-mood"]');
+    check("a card that needs the microphone shows as snoozed while No mic runs, without its tag",
+      started === 200 && /Snoozed/.test(await resting.innerText())
+        && !/needs|audio/i.test(await other.locator('.deck[data-deck="spanish"]').innerText()),
+      `${started} ${await other.locator('.deck[data-deck="spanish"]').innerText()}`);
+    await other.close();
+    await noMic(null);
+    fs.writeFileSync(mood, unmarked);
+
     await deck("us-history").locator(".deck-name").click();
 
     // A tag two levels below a picked one gets its own row of chips, and its own Less often.
@@ -265,20 +285,23 @@ async function main() {
     // A deck's notice takes its own line on a phone, below the deck's buttons.
     const spanish = small.locator('.deck[data-deck="spanish"]');
     await spanish.locator('[data-act="deck-menu"]').click();
-    // Once saved, the page reads the cards again and draws the deck anew, so the screenshot waits for that.
-    const redrawn = small.waitForResponse((response) => response.request().method() === "GET"
-      && response.url().endsWith("/api/flashcards/cards"));
-    await small.locator("#pop button", { hasText: "Rest of today" }).click();
-    await redrawn;
-    await small.waitForTimeout(300);
+    // Once a press is saved, the page reads the cards again and draws the deck anew, so what follows waits for that.
+    const pressed = async (button) => {
+      const redrawn = small.waitForResponse((response) => response.request().method() === "GET"
+        && response.url().endsWith("/api/flashcards/cards"));
+      await button.click();
+      await redrawn;
+      await small.waitForTimeout(300);
+    };
+    await pressed(small.locator("#pop button", { hasText: "Rest of today" }));
     await spanish.locator(".done-note").waitFor();
     check("a deck's notice on a phone keeps the page from scrolling sideways",
       await small.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth),
       await small.evaluate(() => document.documentElement.scrollWidth));
     await spanish.screenshot({ path: path.join(work, "cards-phone-notice.png") });
-    await spanish.locator('[data-act="undo"]').click();
+    await pressed(spanish.locator('[data-act="undo"]'));
     await spanish.locator(".done-note").waitFor({ state: "detached" });
-    await spanish.locator('[data-act="less"][data-kind="deck"]').click();
+    await pressed(spanish.locator('[data-act="less"][data-kind="deck"]'));
     await spanish.locator('[data-act="toggle"]').click();
     await spanish.locator('.chip[data-group="language::spanish::grammar"]').click();
     await spanish.locator(".group-line .less-line").waitFor();

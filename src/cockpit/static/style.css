@@ -271,6 +271,7 @@
   --picked-fail: oklch(0.87 0.08 22);
   --picked-working: oklch(0.8 0.1 255);
   --picked-merge: oklch(0.84 0.12 352);
+  --picked-complete: oklch(0.84 0.11 318);
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -281,6 +282,7 @@
     --picked-fail: oklch(0.42 0.13 27);
     --picked-working: oklch(0.41 0.11 243);
     --picked-merge: oklch(0.43 0.16 354);
+    --picked-complete: oklch(0.43 0.15 318);
   }
 }
 
@@ -963,6 +965,8 @@ summary.button::-webkit-details-marker { display: none; }
 .warn-card.soon::after { animation-duration: 2.8s; }
 @keyframes warn-glow { to { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .warn-card:is(.fail, .soon)::after { animation: none; opacity: .6; } }
+/* Offline can last hours, so its card holds a steady outline (UI-23). */
+.warn-card[data-warning="offline"]::after { animation: none; opacity: .6; }
 /* An account problem: the words first, the paths under a closed Details (SPEC SESSION-19). */
 .warn-detail { margin-top: 6px; }
 .warn-detail > summary { width: fit-content; font-size: var(--fs-meta); }
@@ -3224,7 +3228,7 @@ html:has(body > #add-box:not([hidden])) { overflow: hidden; }
 .history { max-width: var(--measure); margin: 0 0 20px; padding-bottom: 12px; border-bottom: 1px solid var(--line); font-size: var(--fs-meta); line-height: 18px; color: var(--text-2); }
 .row-body > .history { margin-top: 12px; padding-bottom: 0; border-bottom: 0; }
 .hist-list { margin: 0; padding: 0; list-style: none; }
-.hist-list > :is(.hist-entry, .hist-gap, .hist-story) { display: grid; grid-template-columns: 64px minmax(0, 1fr); column-gap: 12px; padding: 6px 0; }
+.hist-list > :is(.hist-entry, .hist-gap, .hist-story) { display: grid; grid-template-columns: 68px minmax(0, 1fr); column-gap: 12px; padding: 6px 0; }
 .hist-when { font: var(--readout); font-variant-numeric: tabular-nums; font-synthesis: none; color: var(--text-3); text-align: right; white-space: nowrap; padding-top: 1px; }
 /* A fresh entry's age sits on green (VIEW-19): strong for its first two minutes, fading on a log scale
    (`freshness` in app.js sets --fresh from 1 to 0) to a faint wash at an hour, and none after. The green
@@ -3298,12 +3302,12 @@ html:has(body > #add-box:not([hidden])) { overflow: hidden; }
 .hist-story-lines > li { display: contents; }
 .hist-story-date { color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .hist-story-text { color: var(--text-2); text-wrap: pretty; }
-.hist-earlier { padding: 0 0 4px 76px; }
+.hist-earlier { padding: 0 0 4px 80px; }
 .hist-fold > summary { color: var(--text-3); cursor: pointer; }
 /* The folded Earlier line's bar, all its exchanges' time in one, a part per kind; its legend shows on hover. */
 .hist-earlier-time { position: relative; display: block; }
 .hist-fold > summary:is(:hover, :focus-visible) .time-totals { visibility: visible; opacity: 1; pointer-events: auto; }
-.hist-fold > .hist-list { margin-left: -76px; }
+.hist-fold > .hist-list { margin-left: -80px; }
 .hist-error { margin: 0 0 12px; font-size: var(--fs-meta); }
 /* A step card's history, folded (NEXT-50, NEXT-52): the task in one sentence, the user's latest message in the
    user's amber, and one line that opens the rest. A rule under it closes it off from the step's content. */
@@ -3328,11 +3332,11 @@ html:has(body > #add-box:not([hidden])) { overflow: hidden; }
 .fold-all > .history { margin: 0; padding: 0; border: 0; }
 
 @media (max-width: 640px) {
-  /* 64 px holds "20 min ago" and the green behind it (VIEW-19). */
-  .hist-list > :is(.hist-entry, .hist-gap, .hist-story) { grid-template-columns: 64px minmax(0, 1fr); column-gap: 8px; }
+  /* 68 px holds "20 min ago" and the green behind it (VIEW-19), also in a wide font such as Linux's DejaVu Sans. */
+  .hist-list > :is(.hist-entry, .hist-gap, .hist-story) { grid-template-columns: 68px minmax(0, 1fr); column-gap: 8px; }
   .hist-when.fresh { margin-right: -4px; padding: 2px 2px 1px; }
-  .hist-earlier { padding-left: 72px; }
-  .hist-fold > .hist-list { margin-left: -72px; }
+  .hist-earlier { padding-left: 76px; }
+  .hist-fold > .hist-list { margin-left: -76px; }
 }
 
 /* Quick questions with Ask (MSG-11), right above the box they were asked from: the working blue of a session at
@@ -3471,7 +3475,10 @@ dialog.model-picker::backdrop { background: oklch(0.14 0.012 258 / .6); animatio
   border-radius: var(--radius); cursor: pointer; user-select: none;
 }
 .model-row.active { background: var(--hover); }
-@media (hover: hover) { .model-row:hover { background: var(--hover); } }
+@media (hover: hover) { .model-row:not(.retired):hover { background: var(--hover); } }
+.model-row.retired { cursor: default; }
+.model-row.retired .model-name { color: var(--text-3); }
+.model-star:disabled { visibility: hidden; }
 .model-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-row.picked .model-name { font-weight: 600; }
 .model-meta { display: flex; align-items: center; gap: 8px; color: var(--text-3); font-size: var(--fs-meta); font-variant-numeric: tabular-nums; }
@@ -3564,8 +3571,34 @@ dialog.model-picker::backdrop { background: oklch(0.14 0.012 258 / .6); animatio
   color: var(--text-2); font-size: var(--fs-body);
 }
 @media (max-width: 1000px) { .offline-note-key { min-width: 44px; min-height: 44px; } }
+/* Offline (SPEC UI-99): an amber band at the foot of the left bar, and above a page opened over Cockpit's. Where the
+   bar is out of view on a phone, the warning key turns amber instead; in the phone's bar it also says "Offline 09:28"
+   (app.js), except while an Undo needs the room. An opened view's head has no room for the words beside its keys. */
+.offline-band {
+  display: flex; flex-direction: column; gap: 2px; padding: 10px 16px;
+  background: var(--accent-bg); color: var(--accent-text); font-size: 13px; line-height: 18px;
+  box-shadow: inset 0 1px 0 0 var(--accent-line), inset 0 -1px 0 0 var(--accent-line);
+}
+.offline-band p { margin: 0; }
+.offline-band-head { display: flex; align-items: center; gap: 8px; }
+.offline-band-head .icon { width: 14px; height: 14px; flex: none; color: inherit; }
+.offline-band strong, .offline-key-words strong { font-weight: 650; }
+.offline-band-more { padding-left: 22px; color: var(--text-2); font-size: 12px; }
+.offline-key-words { display: none; }
+@media (max-width: 1000px) {
+  :root :is(.phone-bar, .center-head) > .offline-note-key.offline {
+    position: relative; isolation: isolate; width: auto; gap: 6px; padding: 0 10px; white-space: nowrap; font-size: 13px;
+  }
+  :is(.phone-bar, .center-head) > .offline-note-key.offline::before {
+    content: ""; position: absolute; inset: 8px 0; z-index: -1; border-radius: 14px;
+    background: var(--accent-bg); box-shadow: inset 0 0 0 1px var(--accent-line);
+  }
+  :is(.phone-bar, .center-head) > .offline-note-key.offline .icon { width: 14px; height: 14px; color: inherit; }
+  .phone-bar > .offline-note-key.offline > .offline-key-words { display: inline; }
+  body[data-layout="sidebar"] .phone-bar:has(.phone-items.holding) > .offline-note-key.offline > .offline-key-words { display: none; }
+}
 .offline-note[hidden] { display: none; }
-.offline-announcement { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.offline-announcement { position: absolute; top: 0; left: 0; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .offline-note p { margin: 0; }
 .offline-refusal { margin: 8px 0; }
 .offline-refusal p { margin-bottom: 8px; }

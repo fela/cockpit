@@ -199,11 +199,13 @@ async function main() {
         const level = "high";
         await head.locator(".step-menu > summary").click();
         await head.locator(".step-menu .menu-opens[data-priority]").click();
-        const levels = await head.locator(".step-menu [role=menuitemradio]").evaluateAll((nodes) => nodes
-          .filter((node) => node.getClientRects().length)
-          .map((node) => `${node.textContent.trim()}:${node.getAttribute("aria-checked")}`));
+        // The press starts the step's timer, whose redraw can replace the card between finding it and reading it.
+        const levels = await settled(head, (el) => {
+          const shown = [...el.querySelectorAll(".step-menu [role=menuitemradio]")].filter((node) => node.getClientRects().length);
+          return shown.length ? shown.map((node) => `${node.textContent.trim()}:${node.getAttribute("aria-checked")}`) : null;
+        });
         check(`${at}: Priority opens four levels, the current checked`,
-          levels.length === 4 && levels.filter((line) => line.endsWith(":true")).length === 1, levels.join(", "));
+          levels.length === 4 && levels.filter((line) => line.endsWith(":true")).length === 1, JSON.stringify(levels));
         await page.screenshot({ path: path.join(work, `head-marks-${width}-menu.png`) });
         await head.locator(".step-menu [role=menuitemradio]", { hasText: level[0].toUpperCase() + level.slice(1) }).click();
         let stored = null;

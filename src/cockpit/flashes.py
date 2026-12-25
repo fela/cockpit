@@ -44,7 +44,7 @@ REQUEST_OUTCOMES = {
 # The user's presses that take a step out of the queue. A snooze takes it out only when it sets the step aside: waking
 # a step records `step.snooze` too, without `aside`.
 STILL_QUEUED = "still in the queue: only the page stopped showing it"
-USER_REMOVALS = frozenset({"step.done", "step.dismiss", "step.hand_off", "step.ran", "step.allowed"})
+USER_REMOVALS = frozenset({"step.done", "step.dismiss", "step.hand_off", "step.ran", "step.allowed", "step.no_mic"})
 
 
 def _time(value: str) -> datetime:

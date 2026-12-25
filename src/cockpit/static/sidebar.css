@@ -74,6 +74,8 @@ body[data-briefing-unread] .rail .brand-mark::before { content: ""; position: ab
 
 
 .rail-foot { display: flex; flex-direction: column; gap: 6px; margin: 0 -8px; padding: 8px; box-shadow: 0 -1px 0 0 var(--margin-line); }
+.rail-offline:empty { display: none; }
+.rail-offline { margin: -8px -8px 0; }
 .rail-line { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-height: 32px; }
 .rail-line > #usage { display: flex; flex: 1 1 140px; flex-wrap: wrap; align-items: center; row-gap: 6px; margin: 0; background: none; box-shadow: none; }
 :root .rail-line > #usage { gap: 10px; }
@@ -558,9 +560,13 @@ body[data-layout="sidebar"] .session-card > .session-log { flex: 1 0 auto; }
   @container (max-width: 160.98px) { .phone-items.holding > .phone-back { padding-right: 4px; } .phone-items.holding > .phone-back > .phone-count { display: none; } }
   @container (max-width: 168.98px) { .phone-items.holding > .phone-back > .phone-count.wide { display: none; } }
   /* An Undo lasts a few seconds and is what the user reaches for next, so while one is on offer Reload and the
-     warning key step aside where the bar would cut it, and come back when it ends. */
+     warning key step aside where the bar would cut it, and come back when it ends. Offline, the key is the only sign
+     of it on this screen (UI-99), so Feedback steps aside in its place. */
   @media (max-width: 409.98px) { body[data-layout="sidebar"] .phone-bar:has(.phone-items.holding) > .phone-reload { display: none; } }
-  @media (max-width: 465.98px) { body[data-layout="sidebar"] .phone-bar:has(.phone-items.holding) > .offline-note-key { display: none; } }
+  @media (max-width: 465.98px) {
+    body[data-layout="sidebar"] .phone-bar:has(.phone-items.holding) > .offline-note-key:not(.offline) { display: none; }
+    body[data-layout="sidebar"] .phone-bar:has(.phone-items.holding):has(> .offline-note-key.offline) > .phone-feedback { display: none; }
+  }
   /* The note of presses waiting to send (CODE-5) shares the room the bar's keys leave with Your items: where it
      cannot stand whole beside the list's icon and count it reads "N waiting", narrower still it steps aside, and while
      an Undo is on offer it steps aside where the Undo would not fit beside it; it comes back when there is room. */
@@ -883,3 +889,8 @@ body[data-layout="sidebar"] .next-card:has(> .resorted-pin) .context-marks::afte
   box-shadow: inset 0 0 0 1px var(--accent-line), 0 8px 24px oklch(0 0 0 / .18);
 }
 .add-flight > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; }
+
+/* The done mark on the row of a card that only confirms finished work (CONTROL-37). */
+.sidebar-finished { display: inline-flex; color: var(--complete-text); }
+body:not(.viewing-settings) .sidebar-list li.sel:not(.warn-row) .sidebar-finished { color: var(--picked-complete); }
+.sidebar-finished .icon { width: 13px; height: 13px; }

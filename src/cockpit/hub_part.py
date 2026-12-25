@@ -131,10 +131,14 @@ def part(context: Context) -> Part:
         return {"hub": hub_read(now, is_user), "page_words": {"/usage": "hub accounts proxy sign in"}}
 
     # Each provider's tightness reading (hub_tightness.py) as last worked out, and when it was asked for. The state asks for
-    # it every few seconds; once it is TIGHTNESS_SECONDS old, a thread works it out again (some seconds of reading the
-    # use records) while the requests go on with the kept one.
+    # it every few seconds; once it is TIGHTNESS_SECONDS old, a thread works it out again while the requests go on with
+    # the kept one.
     tight_lock = threading.Lock()
     tight_kept: dict[str, Any] = {"at": float("-inf"), "found": None, "working": False}
+    # The use per hour (hub_tightness.provider_uses) and the hour it was read in. Reading it goes through every Codex
+    # call on record, which holds up a page being built at the same moment, and the reading counts only hours that have
+    # ended. So it is read once an hour. Only the working thread touches it, and one works at a time.
+    uses_kept: dict[str, Any] = {"hour": None, "uses": None}
 
     def tight(read: dict[str, Any], now: datetime) -> dict[str, Any] | None:
         """The readings as last worked out for the hub's accounts, starting a new working out when they are old; None
@@ -162,11 +166,17 @@ def part(context: Context) -> Part:
             conn = db.connect(context.db_path)
             try:
                 rows = hub_left.rows(conn, now.timestamp())
-                hub_codex = hub_left.codex_weeks(conn)
+                hour = now.replace(minute=0, second=0, microsecond=0)
+                if uses_kept["hour"] != hour:
+                    # After a start the records are still being counted, so what they hold then is not kept.
+                    counted = context.spend_index.ready_at is not None and context.codex_index.ready_at is not None
+                    uses_kept["uses"] = hub_tightness.provider_uses(
+                        context.spend_index, context.codex_index, hub_left.codex_weeks(conn), now)
+                    uses_kept["hour"] = hour if counted else None
             finally:
                 conn.close()
-            uses = hub_tightness.provider_uses(context.spend_index, context.codex_index, hub_codex, now)
-            found = hub_tightness.readings(accounts, rows, uses, config.setup().timezone, now.timestamp())
+            found = hub_tightness.readings(
+                accounts, rows, uses_kept["uses"], config.setup().timezone, now.timestamp())
         except Exception:
             # The page and the sweeper go on without the reading; the error log raises the alert.
             log.exception("hub tightness: could not work out the reading")
@@ -174,7 +184,7 @@ def part(context: Context) -> Part:
             tight_kept["found"] = found
             tight_kept["working"] = False
 
-    return Part(register=register, state=state, first_scripts=(), page_tags={
+    return Part(register=register, state=state, page_fields=None, first_scripts=(), page_tags={
         "index.html": Tags(styles=("hub-foot.css",), scripts=("hub-foot.js",)),
         "usage.html": Tags(styles=("hub-accounts.css", "hub.css", "hub-left.css"),
                            scripts=("hub-accounts.js", "hub-left.js", "hub.js")),

@@ -88,8 +88,10 @@ def launch(db_path: Path, command: str) -> None:
         # particular CODEX_HOME and proxy settings keep the CLI's model routing.
         env = [f"--setenv={key}" for key in os.environ
                if key not in {"NOTIFY_SOCKET", "INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID"}]
+        # OOMPolicy=continue: this service holds every Codex session, and systemd's default (stop) ends them all
+        # when the kernel kills one of their commands for memory.
         args = ["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}",
-                "--property=Type=exec", "--expand-environment=no", *env, "--", *args]
+                "--property=Type=exec", "--property=OOMPolicy=continue", "--expand-environment=no", *env, "--", *args]
         result = subprocess.run(args, capture_output=True, text=True, timeout=15, check=False)
         if result.returncode:
             # The service manager refused the start, so no worker uses this copy.
